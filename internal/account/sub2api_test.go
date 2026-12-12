@@ -1,0 +1,126 @@
+package account
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/5iFish/auto-checkin-hub/internal/provider"
+	"github.com/5iFish/auto-checkin-hub/internal/provider/sub2api"
+	"github.com/5iFish/auto-checkin-hub/internal/storage"
+)
+
+func testSub2Store(t *testing.T) *storage.Store {
+	t.Helper()
+	vault, err := storage.NewVault(bytes.Repeat([]byte{9}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(t.TempDir(), vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	return store
+}
+
+func TestSub2APICredentialsCASPersistEvenAfterDownstreamFailure(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprint(fail), func(t *testing.T) {
+			site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var data any
+				switch r.URL.Path {
+				case "/api/v1/auth/refresh":
+					data = map[string]any{"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600}
+				case "/api/v1/auth/me":
+					if fail {
+						w.WriteHeader(500)
+						return
+					}
+					data = map[string]any{"id": 1, "balance": "1.25"}
+				default:
+					http.NotFound(w, r)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": data})
+			}))
+			defer site.Close()
+			store := testSub2Store(t)
+			service := NewService(store, provider.NewRegistry(sub2api.New(site.Client())), nil, nil)
+			a, err := service.Create(context.Background(), Input{Name: "sub2", SiteType: provider.SiteSub2API, BaseURL: site.URL, Credentials: map[string]string{"access_token": "old-access", "refresh_token": "old-refresh", "access_expires_at": fmt.Sprint(time.Now().Add(-time.Minute).Unix())}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cache, err := service.Refresh(context.Background(), a.ID)
+			if fail && err == nil || !fail && err != nil {
+				t.Fatalf("refresh: %+v %v", cache, err)
+			}
+			for key, want := range map[string]string{"access_token": "new-access", "refresh_token": "new-refresh"} {
+				stored, err := store.GetCredential(context.Background(), a.ID, key)
+				if err != nil || string(stored.Value) != want || stored.Version != 2 {
+					t.Fatalf("CAS persistence for %s: version=%d err=%v", key, stored.Version, err)
+				}
+			}
+		})
+	}
+}
+
+func TestSub2APIRotationRejectsStaleCAS(t *testing.T) {
+	store := testSub2Store(t)
+	var id int64
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/auth/refresh":
+			_, err := store.PutCredential(context.Background(), id, "refresh_token", []byte("other-session"), 1)
+			if err != nil {
+				t.Error(err)
+			}
+			fmt.Fprint(w, `{"code":0,"data":{"access_token":"our-new-access","refresh_token":"our-new-refresh","expires_in":3600}}`)
+		case "/api/v1/auth/me":
+			fmt.Fprint(w, `{"code":0,"data":{"id":1,"balance":1}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer site.Close()
+	service := NewService(store, provider.NewRegistry(sub2api.New(site.Client())), nil, nil)
+	a, err := service.Create(context.Background(), Input{Name: "sub2", SiteType: provider.SiteSub2API, BaseURL: site.URL, Credentials: map[string]string{"access_token": "old", "refresh_token": "old-refresh", "access_expires_at": "1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id = a.ID
+	_, err = service.Refresh(context.Background(), id)
+	if !errors.Is(err, storage.ErrVersionConflict) {
+		t.Fatalf("expected CAS conflict: %v", err)
+	}
+	access, _ := store.GetCredential(context.Background(), id, "access_token")
+	refresh, _ := store.GetCredential(context.Background(), id, "refresh_token")
+	if string(access.Value) != "old" || string(refresh.Value) != "other-session" {
+		t.Fatal("CAS bundle partially persisted or overwrote concurrent credentials")
+	}
+}
+
+func TestSub2APIAccountBindingValidation(t *testing.T) {
+	service := NewService(testSub2Store(t), provider.NewRegistry(sub2api.New(nil)), nil, nil)
+	for _, input := range []Input{
+		{Name: "refresh-only", AuthMode: "token", Credentials: map[string]string{"refresh_token": "refresh"}},
+		{Name: "email", AuthMode: "password", Credentials: map[string]string{"email": "person@example.test", "password": "secret"}},
+		{Name: "browser", AuthMode: "token", CheckInMode: "browser_action", Credentials: map[string]string{"access_token": "token", "checkin_path": "/custom"}},
+	} {
+		input.SiteType = provider.SiteSub2API
+		input.BaseURL = "https://example.test"
+		if _, err := service.Create(context.Background(), input); err != nil {
+			t.Errorf("binding %s: %v", input.Name, err)
+		}
+	}
+	_, err := service.Create(context.Background(), Input{Name: "invalid", SiteType: provider.SiteSub2API, BaseURL: "https://example.test", Credentials: map[string]string{"access_token": "token", "checkin_path": "//evil.test/"}})
+	if err == nil {
+		t.Fatal("untrusted check-in path accepted")
+	}
+}

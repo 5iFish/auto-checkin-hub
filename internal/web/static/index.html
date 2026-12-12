@@ -90,19 +90,24 @@
       <input name="id" type="hidden">
       <div class="editor-grid">
         <label class="field"><span>账号名称</span><input name="name" maxlength="100" required></label>
-        <label class="field"><span>Provider</span><select name="site_type"><option value="newapi">NewAPI</option></select></label>
+        <label class="field"><span>Provider</span><select name="site_type"><option value="newapi">NewAPI</option><option value="sub2api">Sub2API（新 / 老版）</option></select></label>
         <label class="field field-wide"><span>站点地址</span><input name="base_url" type="url" placeholder="https://example.com" required></label>
         <div class="field field-wide probe-row"><p id="probe-message" class="form-message" role="status"></p><button class="button button-quiet" id="probe-site" type="button">探测站点能力</button></div>
         <label class="field"><span>认证方式</span><select name="auth_mode"><option value="token">PAT / 访问令牌</option><option value="password">站点账号密码</option><option value="cookie">站点 Cookie</option><option value="oauth">第三方 OAuth 会话</option></select></label>
-        <label class="field"><span>签到模式</span><select name="checkin_mode"><option value="api">标准接口签到</option><option value="login">登录即签到</option></select></label>
+        <label class="field"><span>签到模式</span><select name="checkin_mode"><option value="api">标准接口签到</option><option value="login">登录即签到</option><option value="browser_action">页面动作签到（Sub2API）</option></select></label>
         <label class="field auth-field" data-auth="token"><span>访问令牌 / PAT</span><input name="access_token" type="password" autocomplete="new-password"></label>
         <label class="field auth-field" data-auth="token"><span>New-Api-User ID（可选）</span><input name="user_id" inputmode="numeric" pattern="[0-9]*"></label>
-        <label class="field auth-field" data-auth="password"><span>站点用户名</span><input name="username" autocomplete="username"></label>
+        <label class="field auth-field" data-auth="password"><span>站点邮箱 / 用户名</span><input name="username" autocomplete="username"></label>
         <label class="field auth-field" data-auth="password"><span>站点密码</span><input name="password" type="password" autocomplete="new-password"></label>
         <label class="field auth-field" data-auth="cookie"><span>站点 Cookie</span><input name="cookie" type="password" autocomplete="new-password"></label>
         <label class="field auth-field" data-auth="cookie"><span>new_api_refresh（可选）</span><input name="refresh_cookie" type="password" autocomplete="new-password"></label>
         <label class="field auth-field" data-auth="oauth"><span>OAuth Provider</span><select name="oauth_provider"><option value="github">GitHub</option><option value="linuxdo">LinuxDO</option></select></label>
         <label class="field auth-field field-wide" data-auth="oauth"><span>第三方 OAuth Cookie</span><input name="oauth_cookie" type="password" autocomplete="new-password"></label>
+        <label class="field sub2api-field"><span>Refresh Token（可选）</span><input name="refresh_token" type="password" autocomplete="new-password"></label>
+        <label class="field sub2api-field"><span>TOTP 密钥（可选，用于自动 2FA）</span><input name="totp_secret" type="password" autocomplete="new-password"></label>
+        <label class="field sub2api-field"><span>2FA TOTP 码（可选，仅本次有效）</span><input name="totp_code" inputmode="numeric" pattern="[0-9]{6}" autocomplete="off"></label>
+        <label class="field sub2api-field"><span>自定义签到 API 路径（可选）</span><input name="checkin_path" placeholder="/api/v1/user/checkin"></label>
+        <label class="field sub2api-field"><span>页面签到路径（可选）</span><input name="checkin_page_path" placeholder="/dashboard"></label>
         <label class="field"><span>每日签到时间</span><input name="checkin_at" type="time" required></label>
         <label class="field"><span>抖动上限（分钟）</span><input name="jitter_minutes" type="number" min="0" max="1440" required></label>
         <label class="field field-wide"><span>IANA 时区</span><input name="timezone" type="text" placeholder="Asia/Shanghai" required></label>

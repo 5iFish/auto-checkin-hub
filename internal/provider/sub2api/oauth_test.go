@@ -1,0 +1,175 @@
+package sub2api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/5iFish/auto-checkin-hub/internal/provider"
+)
+
+func TestOAuthGETPOSTAndCallbackFragmentCompatibility(t *testing.T) {
+	for _, channel := range []string{"github", "linuxdo"} {
+		for _, legacy := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/legacy=%v", channel, legacy), func(t *testing.T) {
+				var base string
+				idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if !strings.Contains(r.Header.Get("Cookie"), "third_party=session") || r.Header.Get("Authorization") != "" || strings.Contains(r.Header.Get("Cookie"), "site_state") {
+						t.Error("IdP credentials not isolated")
+					}
+					http.SetCookie(w, &http.Cookie{Name: "third_party", Value: "rotated", Path: "/"})
+					http.Redirect(w, r, base+"/return?code=authorization-code&state=oauth-state", 302)
+				}))
+				defer idp.Close()
+				posts, gets, callbacks := 0, 0, 0
+				site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/api/v1/auth/oauth/" + channel + "/start":
+						if r.Method == "POST" {
+							posts++
+							if legacy {
+								w.WriteHeader(405)
+								return
+							}
+						} else {
+							gets++
+						}
+						http.SetCookie(w, &http.Cookie{Name: "site_state", Value: "oauth-state", Path: "/api/v1/auth/oauth/" + channel})
+						location := idp.URL + "/authorize?state=oauth-state"
+						if legacy {
+							http.Redirect(w, r, location, 302)
+						} else {
+							reply(w, map[string]any{"authorize_url": location})
+						}
+					case "/api/v1/auth/oauth/" + channel + "/callback":
+						if !legacy && r.Method == "GET" {
+							w.WriteHeader(405)
+							return
+						}
+						callbacks++
+						if !strings.Contains(r.Header.Get("Cookie"), "site_state=oauth-state") || strings.Contains(r.Header.Get("Cookie"), "third_party") {
+							t.Error("missing state cookie or leaked IdP cookie")
+						}
+						code, state := r.URL.Query().Get("code"), r.URL.Query().Get("state")
+						if r.Method == "POST" {
+							var data map[string]string
+							_ = json.NewDecoder(r.Body).Decode(&data)
+							code, state = data["code"], data["state"]
+						}
+						if code != "authorization-code" || state != "oauth-state" {
+							t.Error("callback code/state mismatch")
+						}
+						if legacy {
+							http.Redirect(w, r, "/oauth/callback#access_token=oauth-access&refresh_token=oauth-refresh&expires_in=3600", 302)
+						} else {
+							reply(w, map[string]any{"access_token": "oauth-access", "refresh_token": "oauth-refresh"})
+						}
+					case "/api/v1/auth/me":
+						reply(w, map[string]any{"id": 1, "username": "oauth-user", "balance": 1})
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer site.Close()
+				base = site.URL
+				p := New(site.Client())
+				p.OAuthEndpoints[channel] = OAuthEndpoint{AuthorizeURL: idp.URL + "/authorize"}
+				session := testSession(site.URL, provider.Credentials{"auth_mode": []byte("oauth"), "oauth_provider": []byte(channel), "oauth_cookie": []byte("third_party=session")})
+				profile, err := p.GetProfile(context.Background(), session)
+				if err != nil || profile.Username != "oauth-user" || callbacks != 1 || posts != 1 || legacy && gets != 1 || !legacy && gets != 0 {
+					t.Fatalf("profile=%+v calls=%d/%d/%d err=%v", profile, posts, gets, callbacks, err)
+				}
+				if string(session.Credentials["refresh_token"]) != "oauth-refresh" || !strings.Contains(string(session.Credentials["oauth_cookie"]), "rotated") {
+					t.Fatal("OAuth rotation not retained")
+				}
+			})
+		}
+	}
+}
+
+func TestOAuthConsentWAFAndUnexpectedRedirectChallenges(t *testing.T) {
+	for _, kind := range []string{"consent", "waf", "redirect", "bad-state"} {
+		t.Run(kind, func(t *testing.T) {
+			var base string
+			idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch kind {
+				case "consent":
+					fmt.Fprint(w, "<html>Authorize application</html>")
+				case "waf":
+					w.WriteHeader(403)
+					fmt.Fprint(w, "<html>cf-chl challenge-platform</html>")
+				case "redirect":
+					http.Redirect(w, r, "https://unexpected.example/authorize", 302)
+				case "bad-state":
+					http.Redirect(w, r, base+"/callback?code=code&state=wrong", 302)
+				}
+			}))
+			defer idp.Close()
+			site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/start") {
+					reply(w, map[string]any{"authorize_url": idp.URL + "/authorize?state=expected"})
+					return
+				}
+				t.Error("unexpected callback after challenge")
+			}))
+			defer site.Close()
+			base = site.URL
+			p := New(site.Client())
+			p.OAuthEndpoints["github"] = OAuthEndpoint{AuthorizeURL: idp.URL}
+			_, err := p.GetProfile(context.Background(), testSession(site.URL, provider.Credentials{"auth_mode": []byte("oauth"), "oauth_provider": []byte("github"), "oauth_cookie": []byte("session=private")}))
+			var challenge *ChallengeError
+			if !errors.As(err, &challenge) || !errors.Is(err, provider.ErrChallengeRequired) || challenge.Challenge.Metadata["state"] != "expected" {
+				t.Fatalf("challenge: %v", err)
+			}
+			if kind == "waf" && challenge.Challenge.Type != provider.ChallengeWAF {
+				t.Fatalf("wrong challenge: %+v", challenge.Challenge)
+			}
+		})
+	}
+}
+
+func TestOAuthRejectsUntrustedCookieDestination(t *testing.T) {
+	contacted := false
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { contacted = true }))
+	defer attacker.Close()
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reply(w, map[string]any{"authorize_url": attacker.URL + "/authorize?state=x"})
+	}))
+	defer site.Close()
+	_, err := New(site.Client()).GetProfile(context.Background(), testSession(site.URL, provider.Credentials{"auth_mode": []byte("oauth"), "oauth_provider": []byte("github"), "oauth_cookie": []byte("secret=cookie")}))
+	if !errors.Is(err, provider.ErrChallengeRequired) || contacted {
+		t.Fatalf("untrusted origin contacted=%v err=%v", contacted, err)
+	}
+}
+
+func TestOAuthSolverCodeResumesSavedState(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/callback") {
+			if r.URL.Query().Get("code") != "solver-code" || r.URL.Query().Get("state") != "saved-state" {
+				t.Error("invalid resumed state")
+			}
+			reply(w, map[string]any{"access_token": "resumed"})
+			return
+		}
+		if r.URL.Path == "/api/v1/auth/me" {
+			reply(w, map[string]any{"id": 1, "balance": 1})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer site.Close()
+	ctx := provider.ContextWithChallenge(context.Background(), provider.ChallengeSolution{Code: "solver-code"})
+	_, err := New(site.Client()).GetProfile(ctx, testSession(site.URL, provider.Credentials{"auth_mode": []byte("oauth"), "oauth_provider": []byte("github"), "oauth_state": []byte("saved-state")}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sameOrigin(&url.URL{Scheme: "https", Host: "github.com"}, &url.URL{Scheme: "http", Host: "github.com"}) {
+		t.Fatal("scheme downgrade allowed")
+	}
+}

@@ -214,7 +214,7 @@ func (s *Service) Jobs() []engine.Job {
 	return s.runner.Jobs()
 }
 
-func (s *Service) Refresh(ctx context.Context, id int64) (Cache, error) {
+func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultErr error) {
 	account, err := s.store.GetAccount(ctx, id)
 	if err != nil {
 		return Cache{}, err
@@ -237,6 +237,27 @@ func (s *Service) Refresh(ctx context.Context, id int64) (Cache, error) {
 	}
 	credentials["auth_mode"] = []byte(account.AuthMode)
 	credentials["checkin_mode"] = []byte(account.CheckInMode)
+	// 即使后续用量接口失败，已轮换的双 Token 也必须通过 CAS 落库，避免下一次使用已撤销的旧 Refresh Token。
+	defer func() {
+		changed := map[string][]byte{}
+		expected := map[string]uint64{}
+		for name, value := range credentials {
+			if name == "auth_mode" || name == "checkin_mode" {
+				continue
+			}
+			if old, ok := original[name]; ok && string(old) == string(value) {
+				continue
+			}
+			changed[name] = append([]byte(nil), value...)
+			expected[name] = versions[name]
+		}
+		if len(changed) > 0 {
+			if err := s.store.PutCredentialsCAS(ctx, id, changed, expected); err != nil {
+				result = Cache{}
+				resultErr = fmt.Errorf("persist refreshed credentials: %w", err)
+			}
+		}
+	}()
 	session := provider.Session{Account: provider.SiteAccount{ID: id, Name: account.Name, SiteType: provider.SiteType(account.SiteType), BaseURL: account.BaseURL, Timezone: account.Timezone}, Credentials: credentials}
 	if refresher, ok := p.(provider.Refresher); ok && len(credentials["refresh_cookie"]) > 0 {
 		updated, refreshErr := refresher.Refresh(ctx, session)
@@ -260,30 +281,16 @@ func (s *Service) Refresh(ctx context.Context, id int64) (Cache, error) {
 		stats, err := statsProvider.GetUsageStats(ctx, session)
 		if err == nil {
 			cache.UsageStats = &stats
+		} else if errors.Is(err, provider.ErrChallengeRequired) {
+			return Cache{}, err
 		}
 	}
 	if modelsProvider, ok := p.(provider.ModelProvider); ok {
 		models, err := modelsProvider.GetModels(ctx, session)
 		if err == nil {
 			cache.Models = models
-		}
-	}
-	changed := map[string][]byte{}
-	expected := map[string]uint64{}
-	for name, value := range credentials {
-		old, ok := original[name]
-		if ok && string(old) == string(value) {
-			continue
-		}
-		if name == "auth_mode" || name == "checkin_mode" {
-			continue
-		}
-		changed[name] = append([]byte(nil), value...)
-		expected[name] = versions[name]
-	}
-	if len(changed) > 0 {
-		if err := s.store.PutCredentialsCAS(ctx, id, changed, expected); err != nil {
-			return Cache{}, fmt.Errorf("persist refreshed credentials: %w", err)
+		} else if errors.Is(err, provider.ErrChallengeRequired) {
+			return Cache{}, err
 		}
 	}
 	if err := s.store.SaveUsageCache(ctx, id, cache, cache.RefreshedAt); err != nil {
@@ -359,11 +366,27 @@ func (s *Service) validate(ctx context.Context, in Input) error {
 	if _, err := time.LoadLocation(in.Timezone); err != nil {
 		return fmt.Errorf("invalid timezone")
 	}
-	if in.CheckInMode != "api" && in.CheckInMode != "login" {
+	if in.CheckInMode != "api" && in.CheckInMode != "login" && !(in.SiteType == provider.SiteSub2API && in.CheckInMode == "browser_action") {
 		return ErrInvalidAccount
 	}
 	if in.AuthMode != "token" && in.AuthMode != "password" && in.AuthMode != "cookie" && in.AuthMode != "oauth" {
 		return ErrInvalidAccount
+	}
+	if in.SiteType == provider.SiteSub2API {
+		for _, key := range []string{"checkin_path", "checkin_page_path"} {
+			if path := in.Credentials[key]; path != "" {
+				u, err := url.Parse(path)
+				if err != nil || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.ContainsAny(path, "\\\r\n") || u.Host != "" || u.Fragment != "" || strings.Contains(u.Path, "..") || strings.Contains(u.Path, "\\") || strings.HasPrefix(u.Path, "//") {
+					return errors.New("invalid check-in path")
+				}
+			}
+		}
+		if in.AuthMode == "token" && strings.TrimSpace(in.Credentials["refresh_token"]) != "" {
+			return nil
+		}
+		if in.AuthMode == "password" && in.Credentials["email"] != "" && in.Credentials["password"] != "" {
+			return nil
+		}
 	}
 	return validateSecrets(in.AuthMode, in.Credentials)
 }
