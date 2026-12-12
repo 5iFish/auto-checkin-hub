@@ -18,6 +18,7 @@ import (
 	"github.com/5iFish/auto-checkin-hub/internal/engine"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 	"github.com/5iFish/auto-checkin-hub/internal/provider/newapi"
+	"github.com/5iFish/auto-checkin-hub/internal/provider/sub2api"
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
 	"github.com/5iFish/auto-checkin-hub/internal/web"
 )
@@ -59,7 +60,7 @@ func run(configPath string) error {
 	}
 
 	newAPIProvider := newapi.New(nil)
-	registry := provider.NewRegistry(newAPIProvider)
+	registry := provider.NewRegistry(newAPIProvider, sub2api.New(nil))
 	runner := engine.NewRunner(store, registry, engine.RunnerOptions{})
 	scheduler := engine.NewScheduler(store, runner, cfg.Schedule, engine.SchedulerOptions{})
 	accounts := account.NewService(store, registry, runner, scheduler, cfg.Schedule)

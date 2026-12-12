@@ -56,20 +56,24 @@ func ApplyChallengeHeaders(ctx context.Context, headers http.Header) {
 type SiteType string
 
 const (
-	SiteNewAPI  SiteType = "newapi"
-	SiteSub2API SiteType = "sub2api"
+	SiteNewAPI      SiteType = "newapi"
+	SiteSub2API     SiteType = "sub2api"
+	SiteTypeSub2API          = SiteSub2API
 )
 
 type SiteCapabilities struct {
-	CheckIn          bool `json:"check_in"`
-	Usage            bool `json:"usage"`
-	CookieAuth       bool `json:"cookie_auth"`
-	TokenAuth        bool `json:"token_auth"`
-	OAuth            bool `json:"oauth"`
-	TOTP             bool `json:"totp"`
-	WAFChallenges    bool `json:"waf_challenges"`
-	Turnstile        bool `json:"turnstile"`
-	AutomaticRefresh bool `json:"automatic_refresh"`
+	CheckIn          bool     `json:"check_in"`
+	Usage            bool     `json:"usage"`
+	CookieAuth       bool     `json:"cookie_auth"`
+	TokenAuth        bool     `json:"token_auth"`
+	OAuth            bool     `json:"oauth"`
+	OAuthProviders   []string `json:"oauth_providers,omitempty"`
+	TOTP             bool     `json:"totp"`
+	WAFChallenges    bool     `json:"waf_challenges"`
+	Turnstile        bool     `json:"turnstile"`
+	AutomaticRefresh bool     `json:"automatic_refresh"`
+	Legacy           bool     `json:"legacy,omitempty"`
+	Version          string   `json:"version,omitempty"`
 }
 
 type SiteAccount struct {
@@ -88,13 +92,14 @@ type Session struct {
 }
 
 type AccountProfile struct {
-	UserID    string    `json:"user_id,omitempty"`
-	Username  string    `json:"username,omitempty"`
-	Email     string    `json:"email,omitempty"`
-	Balance   string    `json:"balance,omitempty"`
-	Quota     int64     `json:"quota,omitempty"`
-	UsedQuota int64     `json:"used_quota,omitempty"`
-	CheckedAt time.Time `json:"checked_at"`
+	UserID    string            `json:"user_id,omitempty"`
+	Username  string            `json:"username,omitempty"`
+	Email     string            `json:"email,omitempty"`
+	Balance   string            `json:"balance,omitempty"`
+	Quota     int64             `json:"quota,omitempty"`
+	UsedQuota int64             `json:"used_quota,omitempty"`
+	Metadata  map[string]string `json:"metadata,omitempty"`
+	CheckedAt time.Time         `json:"checked_at"`
 }
 
 type CheckInResult struct {

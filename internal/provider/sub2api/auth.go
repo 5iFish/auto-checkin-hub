@@ -1,0 +1,195 @@
+package sub2api
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base32"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/5iFish/auto-checkin-hub/internal/provider"
+)
+
+func (p *Provider) Refresh(ctx context.Context, session provider.Session) (provider.Credentials, error) {
+	if refresh := credentialsValue(session, "refresh_token"); refresh != "" {
+		data, response, err := p.client.request(ctx, session.Account.BaseURL, http.MethodPost, "/api/v1/auth/refresh", "", credentialsValue(session, "cookie"), map[string]string{"refresh_token": refresh})
+		if err == nil {
+			bundle, err := sessionBundle(data, response)
+			if err == nil {
+				mergeCredentials(session.Credentials, bundle)
+			}
+			return bundle, err
+		}
+		if statusCode(err, response)/100 == 3 {
+			return nil, newChallenge(session.Account.BaseURL+"/login", provider.ChallengeUnknown, nil, "Session refresh redirected; browser renewal required")
+		}
+		if isChallengeError(err) || !errors.Is(err, errUnsupportedResponse) && !unsupportedStatus(statusCode(err, response)) && statusCode(err, response) != http.StatusUnauthorized && statusCode(err, response) != http.StatusBadRequest {
+			return nil, err
+		}
+		// 老版没有刷新端点；无效的 Refresh Token 也只能通过已保存凭据续期。
+	}
+	bundle, err := p.login(ctx, session)
+	if err == nil {
+		if _, ok := bundle["refresh_token"]; !ok {
+			bundle["refresh_token"] = nil
+		}
+		mergeCredentials(session.Credentials, bundle)
+	}
+	return bundle, err
+}
+
+func (p *Provider) login(ctx context.Context, session provider.Session) (provider.Credentials, error) {
+	mode := credentialsValue(session, "auth_mode")
+	if mode == "oauth" || mode != "password" && credentialsValue(session, "oauth_provider") != "" {
+		return p.oauthLogin(ctx, session)
+	}
+	if credentialsValue(session, "password") != "" {
+		return p.passwordLogin(ctx, session)
+	}
+	challenge := newChallenge(session.Account.BaseURL, provider.ChallengeUnknown, nil, "Saved site session expired; renew authentication in the browser")
+	challenge.Challenge.Metadata = map[string]string{"action": "login", "account_id": strconv.FormatInt(session.Account.ID, 10), "base_url": session.Account.BaseURL}
+	return nil, challenge
+}
+
+func (p *Provider) passwordLogin(ctx context.Context, session provider.Session) (provider.Credentials, error) {
+	username := firstNonEmpty(credentialsValue(session, "email"), credentialsValue(session, "username"))
+	password := credentialsValue(session, "password")
+	if username == "" || password == "" {
+		return nil, errors.New("email/username and password are required")
+	}
+	body := map[string]string{"username": username, "email": username, "password": password}
+	addChallengeToken(ctx, body)
+	data, response, err := p.client.request(ctx, session.Account.BaseURL, http.MethodPost, "/api/v1/auth/login", "", credentialsValue(session, "cookie"), body)
+	if err != nil {
+		if statusCode(err, response)/100 == 3 || errors.Is(err, errUnsupportedResponse) && looksLikeHTML(data) {
+			return nil, newChallenge(session.Account.BaseURL+"/login", provider.ChallengeUnknown, nil, "Login requires browser verification")
+		}
+		return nil, err
+	}
+	wire := decodeMap(data)
+	if !requiresTwoFactor(wire) {
+		return sessionBundle(data, response)
+	}
+	code := credentialsValue(session, "totp_code")
+	if secret := credentialsValue(session, "totp_secret"); secret != "" {
+		code, err = totpCode(secret, time.Now())
+	}
+	if solution, ok := provider.ChallengeFromContext(ctx); ok && solution.Code != "" {
+		code = solution.Code
+	}
+	if err != nil {
+		return nil, err
+	}
+	if code == "" {
+		challenge := newChallenge(session.Account.BaseURL+"/login", provider.ChallengeUnknown, nil, "TOTP authentication required")
+		challenge.Challenge.Metadata = map[string]string{"action": "totp", "account_id": strconv.FormatInt(session.Account.ID, 10)}
+		return nil, challenge
+	}
+	second := map[string]string{"totp_code": code, "code": code}
+	for _, key := range []string{"temp_token", "challenge_id", "mfa_token", "two_factor_token"} {
+		if value := valueString(wire[key]); value != "" {
+			second[key] = value
+		}
+	}
+	data, response, err = p.client.request(ctx, session.Account.BaseURL, http.MethodPost, "/api/v1/auth/login/2fa", "", credentialsValue(session, "cookie"), second)
+	if err != nil {
+		if status := statusCode(err, response); !isChallengeError(err) && (status == 400 || status == 401) {
+			challenge := newChallenge(session.Account.BaseURL+"/login", provider.ChallengeUnknown, nil, "TOTP authentication requires automatic renewal")
+			challenge.Challenge.Metadata = map[string]string{"action": "totp"}
+			return nil, challenge
+		}
+		return nil, err
+	}
+	session.Credentials["totp_code"] = nil
+	return sessionBundle(data, response)
+}
+
+func addChallengeToken(ctx context.Context, body map[string]string) {
+	if solution, ok := provider.ChallengeFromContext(ctx); ok && solution.Token != "" {
+		body["turnstile_token"] = solution.Token
+	}
+}
+
+func requiresTwoFactor(object map[string]any) bool {
+	return valueBool(lookup(object, "require_2fa", "requires_2fa", "two_factor_required", "totp_required", "mfa_required"))
+}
+
+func sessionBundle(data json.RawMessage, response *http.Response) (provider.Credentials, error) {
+	wire := decodeMap(data)
+	access := valueString(lookup(wire, "access_token", "accessToken", "token", "jwt"))
+	if access == "" {
+		return nil, errors.New("Sub2API authentication returned no access token")
+	}
+	result := provider.Credentials{"access_token": []byte(access), "access_expires_at": nil}
+	if refresh := valueString(lookup(wire, "refresh_token", "refreshToken")); refresh != "" {
+		result["refresh_token"] = []byte(refresh)
+	}
+	exp := valueInt64(lookup(wire, "access_expires_at", "expires_at"))
+	if exp > 1e12 {
+		exp /= 1000
+	}
+	if exp == 0 {
+		if seconds := valueInt64(wire["expires_in"]); seconds > 0 {
+			exp = time.Now().Unix() + seconds
+		} else {
+			exp = jwtExpiry(access)
+		}
+	}
+	if exp > 0 {
+		result["access_expires_at"] = []byte(strconv.FormatInt(exp, 10))
+	}
+	if response != nil {
+		for _, cookie := range response.Cookies() {
+			if cookie.MaxAge >= 0 && cookie.Name == "refresh_token" {
+				result["refresh_token"] = []byte(cookie.Value)
+			}
+		}
+	}
+	return result, nil
+}
+
+// JWT 的 exp 只用于提前刷新，不用于验证服务端身份或授权。
+func jwtExpiry(token string) int64 {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return 0
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return 0
+	}
+	return valueInt64(decodeMap(payload)["exp"])
+}
+
+func mergeCredentials(target, source provider.Credentials) {
+	if target == nil {
+		return
+	}
+	for key, value := range source {
+		target[key] = append([]byte(nil), value...)
+	}
+}
+
+// 适配器的最小 RFC 6238 实现；不依赖或修改 Phase 4 的 TOTP 包。
+func totpCode(secret string, at time.Time) (string, error) {
+	secret = strings.TrimRight(strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(secret), " ", "")), "=")
+	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(secret)
+	if err != nil || len(key) == 0 {
+		return "", errors.New("invalid TOTP secret")
+	}
+	var message [8]byte
+	binary.BigEndian.PutUint64(message[:], uint64(at.Unix()/30))
+	mac := hmac.New(sha1.New, key)
+	_, _ = mac.Write(message[:])
+	digest := mac.Sum(nil)
+	offset := digest[len(digest)-1] & 0x0f
+	value := binary.BigEndian.Uint32(digest[offset:offset+4]) & 0x7fffffff
+	return strconv.FormatInt(int64(value%1_000_000)+1_000_000, 10)[1:], nil
+}

@@ -85,9 +85,11 @@
     const facts = document.createElement("div");
     facts.className = "account-facts";
     const user = account.profile?.username || "尚未刷新";
-    const balance = account.profile?.balance ? `${account.profile.balance} 配额` : "—";
+    const balance = account.profile?.balance ? `${account.profile.balance} ${account.site_type === "sub2api" ? "USD" : "配额"}` : "—";
     const checkin = account.last_checkin_at ? new Date(account.last_checkin_at).toLocaleString() : "尚无记录";
-    facts.textContent = `${user}　·　余额 ${balance}　·　最近签到 ${checkin}`;
+    const subscription = account.profile?.metadata || {};
+    const allowance = subscription.subscription_quota !== undefined ? `　·　订阅每日额度 ${subscription.subscription_quota} USD（已用 ${subscription.subscription_used_quota || "0"}）${subscription.subscription_expires_at ? `，到期 ${subscription.subscription_expires_at}` : ""}` : "";
+    facts.textContent = `${user}　·　余额 ${balance}${allowance}　·　最近签到 ${checkin}`;
     card.append(facts);
 
     const health = document.createElement("div");
@@ -135,7 +137,7 @@
       if (!result.accounts?.length) {
         const empty = document.createElement("p");
         empty.className = "empty-state";
-        empty.textContent = "还没有账号，添加一个 NewAPI 账号开始使用。";
+        empty.textContent = "还没有账号，添加一个 NewAPI 或 Sub2API 账号开始使用。";
         accountsList.append(empty);
       } else {
         for (const account of result.accounts) accountsList.append(renderAccount(account));
@@ -172,7 +174,17 @@
     if (mode === "password") { add("username"); add("password"); }
     if (mode === "cookie") { add("cookie"); add("refresh_cookie"); }
     if (mode === "oauth") { add("oauth_provider"); add("oauth_cookie"); }
+    if (accountForm.elements.site_type.value === "sub2api") {
+      for (const key of ["refresh_token", "totp_secret", "totp_code", "checkin_path", "checkin_page_path"]) add(key);
+    }
     return credentials;
+  }
+
+  function updateSiteFields() {
+    const sub2api = accountForm.elements.site_type.value === "sub2api";
+    accountForm.querySelectorAll(".sub2api-field").forEach((field) => { field.hidden = !sub2api; });
+    accountForm.elements.checkin_mode.querySelector('[value="browser_action"]').disabled = !sub2api;
+    if (!sub2api && accountForm.elements.checkin_mode.value === "browser_action") accountForm.elements.checkin_mode.value = "api";
   }
 
   function showAccountEditor(account = null) {
@@ -194,6 +206,7 @@
     document.querySelector("#account-editor-title").textContent = account ? "编辑签到账号" : "添加签到账号";
     document.querySelector("#account-form-message").textContent = "";
     document.querySelector("#probe-message").textContent = "";
+    updateSiteFields();
     accountDialog.showModal();
   }
 
@@ -293,6 +306,7 @@
     }
   });
 
+  accountForm.elements.site_type.addEventListener("change", updateSiteFields);
   accountForm.elements.auth_mode.addEventListener("change", () => {
     accountForm.querySelectorAll(".auth-field").forEach((field) => { field.hidden = field.dataset.auth !== accountForm.elements.auth_mode.value; });
   });
@@ -326,7 +340,7 @@
     try {
       const result = await api("/api/v1/providers/probe", { method: "POST", body: JSON.stringify({ site_type: accountForm.elements.site_type.value, base_url: accountForm.elements.base_url.value }) });
       const capabilities = result.capabilities || {};
-      message.textContent = `探测成功：签到 ${capabilities.check_in ? "支持" : "关闭"} · OAuth ${capabilities.oauth ? "支持" : "未启用"} · Turnstile ${capabilities.turnstile ? "检测到" : "未检测到"}`;
+      message.textContent = `探测成功${capabilities.legacy ? "（legacy 兼容模式）" : capabilities.version ? `（${capabilities.version}）` : ""}：签到 ${capabilities.check_in ? "可尝试" : "关闭"} · OAuth ${capabilities.oauth_providers?.join(" / ") || (capabilities.oauth ? "支持" : "未启用")} · Turnstile ${capabilities.turnstile ? "检测到" : "未检测到"}`;
     } catch (error) {
       if (!setAuthError(error)) message.textContent = error.message;
     }
