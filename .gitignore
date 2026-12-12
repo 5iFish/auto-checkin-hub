@@ -1,0 +1,24 @@
+# Binaries & build outputs
+/bin/
+/dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Local data & secrets
+*.db
+*.db-shm
+*.db-wal
+*.key
+.env
+config.local.yaml
+data/
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
