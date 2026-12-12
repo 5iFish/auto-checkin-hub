@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>自动签到中心</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="自动签到中心首页"><span class="brand-mark">签</span><span>自动签到中心</span></a>
+      <button class="button button-quiet" id="logout" type="button" hidden>退出登录</button>
+    </header>
+
+    <section class="intro" aria-labelledby="page-title">
+      <p class="eyebrow">AUTO CHECKIN HUB · PHASE 1</p>
+      <h1 id="page-title">让日常维护，<span>井然有序。</span></h1>
+      <p class="lead">独立运行的公益站签到控制台。查看服务状态，管理排程偏好。</p>
+    </section>
+
+    <section class="dashboard" aria-label="系统控制台">
+      <article class="card status-card">
+        <div class="card-heading">
+          <div><p class="eyebrow">SYSTEM</p><h2>系统状态</h2></div>
+          <span class="status-pill" id="health-status"><span class="status-dot"></span><span id="health-label">正在检查</span></span>
+        </div>
+        <dl class="info-grid">
+          <div><dt>服务版本</dt><dd id="version">—</dd></div>
+          <div><dt>已注册 Provider</dt><dd id="providers">—</dd></div>
+        </dl>
+      </article>
+
+      <article class="card schedule-card">
+        <div class="card-heading">
+          <div><p class="eyebrow">SCHEDULE</p><h2>签到排程</h2></div>
+          <span class="quiet-label">本地时间</span>
+        </div>
+        <form id="settings-form" class="settings-form">
+          <label class="field">
+            <span>每日签到时间</span>
+            <input name="checkin_at" type="time" value="09:00" required>
+          </label>
+          <label class="field">
+            <span>随机延迟（分钟）</span>
+            <input name="jitter_minutes" type="number" min="0" max="1440" value="10" required>
+          </label>
+          <label class="field">
+            <span>时区</span>
+            <input name="timezone" type="text" value="Asia/Shanghai" placeholder="Asia/Shanghai" required>
+          </label>
+          <div class="form-footer">
+            <p id="settings-message" class="form-message" role="status" aria-live="polite"></p>
+            <button class="button button-primary" type="submit">保存设置 <span aria-hidden="true">→</span></button>
+          </div>
+        </form>
+      </article>
+    </section>
+
+    <footer><span>为稳定、透明、可持续的公益服务而造</span><span>独立运行 · 凭证加密 · 零 CGO</span></footer>
+  </main>
+
+  <dialog id="login-dialog" class="login-dialog" aria-labelledby="login-title">
+    <form id="login-form" class="login-card" method="dialog">
+      <span class="brand-mark brand-mark-large" aria-hidden="true">签</span>
+      <p class="eyebrow">WELCOME BACK</p>
+      <h2 id="login-title">欢迎回来</h2>
+      <p class="login-copy">登录以管理你的签到服务。</p>
+      <label class="field"><span>管理员密码或令牌</span><input name="secret" type="password" autocomplete="current-password" required autofocus></label>
+      <p id="login-error" class="form-message error-message" role="alert" aria-live="assertive"></p>
+      <button class="button button-primary button-full" type="submit">安全登录 <span aria-hidden="true">→</span></button>
+      <p class="security-note"><span aria-hidden="true">●</span> 凭证仅经 HTTPS / 本地接口发送，不会写入 URL</p>
+    </form>
+  </dialog>
+</body>
+</html>

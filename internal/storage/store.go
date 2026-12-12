@@ -1,0 +1,171 @@
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+
+	_ "modernc.org/sqlite"
+)
+
+const schemaVersion = 1
+
+var ErrVersionConflict = errors.New("stale credential version")
+
+// Store owns the SQLite connection pool and the encryption vault.
+type Store struct {
+	db    *sql.DB
+	vault *Vault
+}
+
+func Open(dataDir string, vault *Vault) (*Store, error) {
+	if vault == nil {
+		return nil, errors.New("storage requires an initialized vault")
+	}
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
+		return nil, fmt.Errorf("create data directory: %w", err)
+	}
+	absolutePath, err := filepath.Abs(filepath.Join(dataDir, "hub.db"))
+	if err != nil {
+		return nil, fmt.Errorf("resolve database path: %w", err)
+	}
+	databasePath := filepath.ToSlash(absolutePath)
+	if runtime.GOOS == "windows" {
+		databasePath = "/" + databasePath
+	}
+	dsn := (&url.URL{Scheme: "file", Path: databasePath}).String() + "?_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open SQLite database: %w", err)
+	}
+	// A single connection keeps per-connection SQLite pragmas predictable and
+	// lets SQLite serialize writes while CAS updates remain atomic.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	ctx := context.Background()
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("connect to SQLite database: %w", err)
+	}
+	if err := migrate(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &Store{db: db, vault: vault}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) DB() *sql.DB { return s.db }
+
+func migrate(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+		version INTEGER PRIMARY KEY,
+		applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`); err != nil {
+		return fmt.Errorf("create migration ledger: %w", err)
+	}
+	var applied bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?)`, schemaVersion).Scan(&applied); err != nil {
+		return fmt.Errorf("read migration ledger: %w", err)
+	}
+	if applied {
+		return nil
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin schema migration: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, statement := range schemaV1 {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("apply schema migration %d: %w", schemaVersion, err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version) VALUES (?)`, schemaVersion); err != nil {
+		return fmt.Errorf("record schema migration: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit schema migration: %w", err)
+	}
+	return nil
+}
+
+var schemaV1 = []string{
+	`CREATE TABLE IF NOT EXISTS settings (
+		key TEXT PRIMARY KEY,
+		value_json TEXT NOT NULL,
+		updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`,
+	`CREATE TABLE IF NOT EXISTS accounts (
+		id INTEGER PRIMARY KEY,
+		name TEXT NOT NULL,
+		site_type TEXT NOT NULL CHECK(site_type IN ('newapi', 'sub2api')),
+		base_url TEXT NOT NULL,
+		enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
+		created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		UNIQUE(site_type, name)
+	)`,
+	`CREATE TABLE IF NOT EXISTS credentials (
+		account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+		name TEXT NOT NULL,
+		ciphertext BLOB NOT NULL,
+		version INTEGER NOT NULL CHECK(version > 0),
+		updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		PRIMARY KEY(account_id, name)
+	)`,
+	`CREATE TABLE IF NOT EXISTS checkin_logs (
+		id INTEGER PRIMARY KEY,
+		account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+		status TEXT NOT NULL,
+		message TEXT NOT NULL DEFAULT '',
+		checked_in_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		UNIQUE(account_id, checked_in_at)
+	)`,
+	`CREATE TABLE IF NOT EXISTS usage_cache (
+		account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+		value_json TEXT NOT NULL,
+		fetched_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`,
+	`CREATE TABLE IF NOT EXISTS llm_providers (
+		id INTEGER PRIMARY KEY,
+		name TEXT NOT NULL UNIQUE,
+		provider_type TEXT NOT NULL,
+		config_json TEXT NOT NULL DEFAULT '{}',
+		secret_ciphertext BLOB NOT NULL,
+		version INTEGER NOT NULL DEFAULT 1 CHECK(version > 0),
+		created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`,
+	`CREATE TABLE IF NOT EXISTS proxies (
+		id INTEGER PRIMARY KEY,
+		name TEXT NOT NULL UNIQUE,
+		proxy_url TEXT NOT NULL,
+		auth_ciphertext BLOB NOT NULL,
+		version INTEGER NOT NULL DEFAULT 1 CHECK(version > 0),
+		created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`,
+	`CREATE TABLE IF NOT EXISTS notify_channels (
+		id INTEGER PRIMARY KEY,
+		name TEXT NOT NULL UNIQUE,
+		channel_type TEXT NOT NULL,
+		config_json TEXT NOT NULL DEFAULT '{}',
+		secret_ciphertext BLOB NOT NULL,
+		version INTEGER NOT NULL DEFAULT 1 CHECK(version > 0),
+		created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`,
+	`CREATE TABLE IF NOT EXISTS challenge_traces (
+		id INTEGER PRIMARY KEY,
+		account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+		challenge_type TEXT NOT NULL,
+		status TEXT NOT NULL,
+		metadata_json TEXT NOT NULL DEFAULT '{}',
+		evidence_ciphertext BLOB,
+		created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`,
+}
