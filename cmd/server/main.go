@@ -12,8 +12,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/5iFish/auto-checkin-hub/internal/account"
 	"github.com/5iFish/auto-checkin-hub/internal/auth"
 	"github.com/5iFish/auto-checkin-hub/internal/config"
+	"github.com/5iFish/auto-checkin-hub/internal/engine"
+	"github.com/5iFish/auto-checkin-hub/internal/provider"
+	"github.com/5iFish/auto-checkin-hub/internal/provider/newapi"
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
 	"github.com/5iFish/auto-checkin-hub/internal/web"
 )
@@ -54,15 +58,25 @@ func run(configPath string) error {
 		return fmt.Errorf("initialize console authentication (set ACH_AUTH_ADMIN_TOKEN or ACH_AUTH_ADMIN_PASSWORD): %w", err)
 	}
 
+	newAPIProvider := newapi.New(nil)
+	registry := provider.NewRegistry(newAPIProvider)
+	runner := engine.NewRunner(store, registry, engine.RunnerOptions{})
+	scheduler := engine.NewScheduler(store, runner, cfg.Schedule, engine.SchedulerOptions{})
+	accounts := account.NewService(store, registry, runner, scheduler, cfg.Schedule)
 	server := &http.Server{
 		Addr:              cfg.Server.Addr,
-		Handler:           web.New(cfg, store, authenticator, nil),
+		Handler:           web.NewWithAccounts(cfg, store, authenticator, registry.All(), accounts),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	go func() {
+		if err := scheduler.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("scheduler stopped: %v", err)
+		}
+	}()
 	serveErr := make(chan error, 1)
 	go func() {
 		log.Printf("Auto Checkin Hub %s listening on %s", web.Version, cfg.Server.Addr)

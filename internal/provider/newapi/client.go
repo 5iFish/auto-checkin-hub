@@ -1,0 +1,226 @@
+package newapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/5iFish/auto-checkin-hub/internal/provider"
+)
+
+const responseLimit = 2 << 20
+
+var challengeMarkers = []string{"aliyun_waf", "aliyuncaptcha", "acw_sc__v2", "cf-chl", "challenge-platform", "turnstile"}
+
+type credentialContextKey struct{}
+type credentialContext map[string][]byte
+
+func withCredentials(ctx context.Context, values provider.Credentials) context.Context {
+	copy := make(credentialContext, len(values))
+	for key, value := range values {
+		copy[key] = append([]byte(nil), value...)
+	}
+	return context.WithValue(ctx, credentialContextKey{}, copy)
+}
+
+func credentialFromContext(ctx context.Context, key string) string {
+	values, _ := ctx.Value(credentialContextKey{}).(credentialContext)
+	return string(values[key])
+}
+
+type envelope struct {
+	Success    *bool           `json:"success"`
+	Code       string          `json:"code"`
+	MessageKey string          `json:"message_key"`
+	Message    string          `json:"message"`
+	Data       json.RawMessage `json:"data"`
+}
+
+type Client struct{ http *http.Client }
+
+func NewClient(httpClient *http.Client) *Client {
+	if httpClient == nil {
+		httpClient = &http.Client{}
+	}
+	cloned := *httpClient
+	cloned.Timeout = 20 * time.Second
+	cloned.Jar = nil
+	cloned.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &Client{http: &cloned}
+}
+
+func NormalizeBaseURL(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("invalid site URL")
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	ip := net.ParseIP(host)
+	if u.Scheme != "https" && !(u.Scheme == "http" && (host == "localhost" || ip != nil && ip.IsLoopback())) {
+		return "", errors.New("site URL must use HTTPS (HTTP is allowed only for loopback testing)")
+	}
+	if p := u.Port(); p != "" {
+		if n, e := strconv.Atoi(p); e != nil || n < 1 || n > 65535 {
+			return "", errors.New("invalid site port")
+		}
+	}
+	u.Host = strings.ToLower(u.Host)
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawPath = strings.TrimRight(u.RawPath, "/")
+	return u.String(), nil
+}
+
+func (c *Client) request(ctx context.Context, base, method, path, token string, userID string, body any, cookie string, client *http.Client) (json.RawMessage, *http.Response, error) {
+	normalized, err := NormalizeBaseURL(base)
+	if err != nil {
+		return nil, nil, err
+	}
+	var payload []byte
+	if body != nil {
+		payload, err = json.Marshal(body)
+		if err != nil {
+			return nil, nil, errors.New("invalid request data")
+		}
+	}
+	u, err := url.Parse(normalized + path)
+	if err != nil {
+		return nil, nil, errors.New("invalid request URL")
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(payload))
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "AutoCheckinHub/2.0 (+https)")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	} else if strings.Contains(path, "/api/user/") {
+		if pat := credentialFromContext(ctx, "pat"); pat != "" {
+			req.Header.Set("Authorization", "Bearer "+pat)
+		}
+	}
+	if userID != "" {
+		req.Header.Set("New-Api-User", userID)
+	}
+	if method == http.MethodPost && path == "/api/user/auth/refresh" {
+		if siteURL, parseErr := url.Parse(normalized); parseErr == nil {
+			req.Header.Set("Origin", siteURL.Scheme+"://"+siteURL.Host)
+		}
+	}
+	if cookie != "" {
+		req.Header.Set("Cookie", cookie)
+	} else if storedCookie := credentialFromContext(ctx, "cookie"); storedCookie != "" {
+		req.Header.Set("Cookie", storedCookie)
+	}
+	provider.ApplyChallengeHeaders(ctx, req.Header)
+	if client == nil {
+		client = c.http
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		return nil, nil, errors.New("site request failed")
+	}
+	defer res.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(res.Body, responseLimit+1))
+	if err != nil {
+		return nil, res, errors.New("failed to read site response")
+	}
+	if len(raw) > responseLimit {
+		return nil, res, errors.New("site response exceeds size limit")
+	}
+	var env envelope
+	decErr := json.Unmarshal(raw, &env)
+	if decErr != nil {
+		if isChallengePage(raw) {
+			return nil, res, challengeError(base, "waf", res)
+		}
+		return nil, res, errors.New("unsupported NewAPI response")
+	}
+	if res.StatusCode >= 300 || (env.Success != nil && !*env.Success) {
+		text := strings.ToLower(env.Code + " " + env.MessageKey + " " + env.Message)
+		if strings.Contains(text, "turnstile") || strings.Contains(text, "waf") || strings.Contains(text, "challenge") {
+			kind := "waf"
+			if strings.Contains(text, "turnstile") {
+				kind = "turnstile"
+			}
+			return nil, res, challengeError(base, kind, res)
+		}
+		return nil, res, apiError(res, &env)
+	}
+	if env.Success == nil || env.Data == nil || string(env.Data) == "null" {
+		return nil, res, errors.New("unsupported NewAPI response envelope")
+	}
+	return env.Data, res, nil
+}
+
+func isChallengePage(raw []byte) bool {
+	if len(raw) > 16<<10 {
+		raw = raw[:16<<10]
+	}
+	text := strings.ToLower(string(raw))
+	for _, marker := range challengeMarkers {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func challengeError(base, kind string, res *http.Response) error {
+	challengeType := provider.ChallengeWAF
+	if kind == "turnstile" {
+		challengeType = provider.ChallengeTurnstile
+	}
+	retry := retryAfter(res)
+	return &ChallengeError{Challenge: provider.ChallengeRequest{Site: provider.SiteNewAPI, Type: challengeType, URL: base, ExpiresAt: time.Now().Add(10 * time.Minute)}, RetryAfter: retry}
+}
+
+func apiError(res *http.Response, env *envelope) error {
+	kind := strings.ToLower(env.Code + " " + env.MessageKey + " " + env.Message)
+	switch {
+	case strings.Contains(kind, "already") || strings.Contains(kind, "已签到"):
+		return errors.New("already checked in")
+	case strings.Contains(kind, "not enabled") || strings.Contains(kind, "not_enabled") || strings.Contains(kind, "未开启"):
+		return errors.New("check-in is not enabled")
+	case strings.Contains(kind, "expired") || res.StatusCode == http.StatusUnauthorized:
+		return errors.New("authentication rejected")
+	case strings.Contains(kind, "user") && strings.Contains(kind, "new-api-user"):
+		return errors.New("New-Api-User identity does not match")
+	case res.StatusCode == http.StatusTooManyRequests:
+		return &RetryableError{Message: "rate limited", RetryAfter: retryAfter(res)}
+	case res.StatusCode >= 500:
+		return errors.New("upstream service error")
+	default:
+		return fmt.Errorf("NewAPI request rejected (HTTP %d)", res.StatusCode)
+	}
+}
+
+func retryAfter(res *http.Response) time.Duration {
+	if res == nil {
+		return 0
+	}
+	raw := res.Header.Get("Retry-After")
+	if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+		return time.Duration(n) * time.Second
+	}
+	if at, err := http.ParseTime(raw); err == nil && at.After(time.Now()) {
+		return time.Until(at)
+	}
+	return 0
+}

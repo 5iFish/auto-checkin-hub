@@ -6,18 +6,21 @@
   const logoutButton = document.querySelector("#logout");
   const settingsForm = document.querySelector("#settings-form");
   const settingsMessage = document.querySelector("#settings-message");
-  const healthStatus = document.querySelector("#health-status");
+  const accountsMessage = document.querySelector("#accounts-message");
+  const accountsList = document.querySelector("#accounts-list");
+  const accountDialog = document.querySelector("#account-dialog");
+  const accountForm = document.querySelector("#account-form");
+  const historyDialog = document.querySelector("#history-dialog");
+  let schedule = { checkin_at: "09:00", jitter_minutes: 10, timezone: "Asia/Shanghai" };
 
-  function sessionToken() {
-    return sessionStorage.getItem(tokenKey) || "";
-  }
+  function sessionToken() { return sessionStorage.getItem(tokenKey) || ""; }
 
   async function api(path, options = {}) {
     const headers = new Headers(options.headers || {});
     if (options.body) headers.set("Content-Type", "application/json");
     if (sessionToken()) headers.set("Authorization", `Bearer ${sessionToken()}`);
     const response = await fetch(path, { ...options, headers, cache: "no-store" });
-    const payload = await response.json().catch(() => ({}));
+    const payload = response.status === 204 ? {} : await response.json().catch(() => ({}));
     if (!response.ok) {
       const error = new Error(payload.error || `请求失败 (${response.status})`);
       error.status = response.status;
@@ -26,13 +29,22 @@
     return payload;
   }
 
+  function setAuthError(error) {
+    if (error.status !== 401) return false;
+    sessionStorage.removeItem(tokenKey);
+    if (accountDialog.open) accountDialog.close();
+    if (historyDialog.open) historyDialog.close();
+    displayLogin("登录已失效，请重新验证。");
+    return true;
+  }
+
   async function refreshHealth() {
     try {
       await api("/api/v1/health");
-      healthStatus.classList.remove("is-error");
+      document.querySelector("#health-status").classList.remove("is-error");
       document.querySelector("#health-label").textContent = "服务正常";
     } catch {
-      healthStatus.classList.add("is-error");
+      document.querySelector("#health-status").classList.add("is-error");
       document.querySelector("#health-label").textContent = "暂不可用";
     }
   }
@@ -43,28 +55,203 @@
     logoutButton.hidden = true;
   }
 
+  function button(label, className, onClick) {
+    const result = document.createElement("button");
+    result.type = "button";
+    result.className = className;
+    result.textContent = label;
+    result.addEventListener("click", onClick);
+    return result;
+  }
+
+  function renderAccount(account) {
+    const card = document.createElement("article");
+    card.className = "account-card";
+    const header = document.createElement("div");
+    header.className = "account-card-heading";
+    const title = document.createElement("div");
+    const name = document.createElement("h3");
+    name.textContent = account.name;
+    const subtitle = document.createElement("p");
+    subtitle.className = "account-subtitle";
+    subtitle.textContent = `${account.site_type.toUpperCase()} · ${account.auth_mode} · ${account.checkin_mode}`;
+    title.append(name, subtitle);
+    const status = document.createElement("span");
+    status.className = `account-status ${account.status === "succeeded" ? "is-good" : account.status === "failed" || account.status === "challenge_required" ? "is-error" : ""}`;
+    status.textContent = account.status || "pending";
+    header.append(title, status);
+    card.append(header);
+
+    const facts = document.createElement("div");
+    facts.className = "account-facts";
+    const user = account.profile?.username || "尚未刷新";
+    const balance = account.profile?.balance ? `${account.profile.balance} 配额` : "—";
+    const checkin = account.last_checkin_at ? new Date(account.last_checkin_at).toLocaleString() : "尚无记录";
+    facts.textContent = `${user}　·　余额 ${balance}　·　最近签到 ${checkin}`;
+    card.append(facts);
+
+    const health = document.createElement("div");
+    health.className = "health-strip";
+    health.setAttribute("aria-label", "过去 24 小时请求健康度，每格 30 分钟");
+    const buckets = account.usage_stats?.health_24_hours || [];
+    for (let i = 0; i < 48; i += 1) {
+      const cell = document.createElement("span");
+      const value = buckets[i] ?? 0;
+      cell.className = `health-cell ${value >= 80 ? "is-healthy" : value > 0 ? "is-warning" : "is-idle"}`;
+      cell.title = `${i + 1} 格：${value}%`;
+      health.append(cell);
+    }
+    card.append(health);
+
+    const modelList = document.createElement("p");
+    modelList.className = "model-list";
+    const models = account.models || [];
+    modelList.textContent = models.length ? `可用模型：${models.slice(0, 8).join("、")}${models.length > 8 ? ` 等 ${models.length} 个` : ""}` : "可用模型：尚未采集";
+    card.append(modelList);
+
+    const actions = document.createElement("div");
+    actions.className = "account-actions";
+    actions.append(
+      button("立即签到", "button button-primary", () => runCheckin(account.id)),
+      button("刷新数据", "button button-quiet", () => refreshAccount(account.id)),
+      button("签到历史", "button button-quiet", () => showLogs(account)),
+      button("编辑", "button button-quiet", () => editAccount(account)),
+      button("删除", "button button-quiet danger-button", () => deleteAccount(account)),
+    );
+    card.append(actions);
+    if (account.last_error) {
+      const error = document.createElement("p");
+      error.className = "account-error";
+      error.textContent = account.last_error;
+      card.append(error);
+    }
+    return card;
+  }
+
+  async function loadAccounts() {
+    try {
+      const result = await api("/api/v1/accounts");
+      accountsList.replaceChildren();
+      if (!result.accounts?.length) {
+        const empty = document.createElement("p");
+        empty.className = "empty-state";
+        empty.textContent = "还没有账号，添加一个 NewAPI 账号开始使用。";
+        accountsList.append(empty);
+      } else {
+        for (const account of result.accounts) accountsList.append(renderAccount(account));
+      }
+    } catch (error) {
+      if (!setAuthError(error)) accountsMessage.textContent = error.message;
+    }
+  }
+
   async function loadDashboard() {
     try {
-      const [settings, system] = await Promise.all([
-        api("/api/v1/settings"),
-        api("/api/v1/system/info"),
-      ]);
+      const [settings, system] = await Promise.all([api("/api/v1/settings"), api("/api/v1/system/info")]);
+      schedule = settings;
       settingsForm.elements.checkin_at.value = settings.checkin_at;
       settingsForm.elements.jitter_minutes.value = settings.jitter_minutes;
       settingsForm.elements.timezone.value = settings.timezone;
       document.querySelector("#version").textContent = system.version || "dev";
-      document.querySelector("#providers").textContent = system.providers?.length
-        ? system.providers.join(" · ")
-        : "暂无注册";
+      document.querySelector("#providers").textContent = system.providers?.length ? system.providers.join(" · ") : "暂无注册";
       if (dialog.open) dialog.close();
       logoutButton.hidden = false;
+      await loadAccounts();
     } catch (error) {
-      if (error.status === 401) {
-        sessionStorage.removeItem(tokenKey);
-        displayLogin("登录已失效，请重新验证。");
-      } else {
-        settingsMessage.textContent = error.message;
+      if (setAuthError(error)) return;
+      settingsMessage.textContent = error.message;
+    }
+  }
+
+  function credentialsFromForm() {
+    const mode = accountForm.elements.auth_mode.value;
+    const values = new FormData(accountForm);
+    const credentials = {};
+    const add = (key) => { const value = String(values.get(key) || "").trim(); if (value) credentials[key] = value; };
+    if (mode === "token") { add("access_token"); add("user_id"); }
+    if (mode === "password") { add("username"); add("password"); }
+    if (mode === "cookie") { add("cookie"); add("refresh_cookie"); }
+    if (mode === "oauth") { add("oauth_provider"); add("oauth_cookie"); }
+    return credentials;
+  }
+
+  function showAccountEditor(account = null) {
+    accountForm.reset();
+    accountForm.elements.id.value = account?.id || "";
+    accountForm.elements.name.value = account?.name || "";
+    accountForm.elements.site_type.value = account?.site_type || "newapi";
+    accountForm.elements.base_url.value = account?.base_url || "";
+    accountForm.elements.auth_mode.value = account?.auth_mode || "token";
+    accountForm.elements.checkin_mode.value = account?.checkin_mode || "api";
+    accountForm.elements.checkin_at.value = account?.checkin_at || schedule.checkin_at;
+    accountForm.elements.jitter_minutes.value = account?.jitter_minutes ?? schedule.jitter_minutes;
+    accountForm.elements.timezone.value = account?.timezone || schedule.timezone;
+    accountForm.elements.enabled.checked = account?.enabled ?? true;
+    accountForm.elements.oauth_provider.value = "github";
+    accountForm.querySelectorAll(".auth-field").forEach((field) => {
+      field.hidden = field.dataset.auth !== accountForm.elements.auth_mode.value;
+    });
+    document.querySelector("#account-editor-title").textContent = account ? "编辑签到账号" : "添加签到账号";
+    document.querySelector("#account-form-message").textContent = "";
+    document.querySelector("#probe-message").textContent = "";
+    accountDialog.showModal();
+  }
+
+  function editAccount(account) { showAccountEditor(account); }
+
+  async function runCheckin(id) {
+    accountsMessage.textContent = "正在创建签到任务…";
+    try {
+      const job = await api(`/api/v1/accounts/${id}/checkin`, { method: "POST" });
+      accountsMessage.textContent = `任务 ${job.id} 已提交。`;
+      for (let i = 0; i < 80; i += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1000));
+        const current = await api(`/api/v1/jobs/${encodeURIComponent(job.id)}`);
+        if (["succeeded", "failed", "challenge_required"].includes(current.status)) {
+          accountsMessage.textContent = current.status === "succeeded" ? `签到完成：${current.message || "成功"}` : `签到状态：${current.status}。${current.error || ""}`;
+          await loadAccounts();
+          return;
+        }
       }
+      accountsMessage.textContent = `任务 ${job.id} 仍在排队或执行中。`;
+    } catch (error) {
+      if (!setAuthError(error)) accountsMessage.textContent = error.message;
+    }
+  }
+
+  async function refreshAccount(id) {
+    accountsMessage.textContent = "正在更新余额、模型与用量…";
+    try {
+      await api(`/api/v1/accounts/${id}/refresh`, { method: "POST" });
+      accountsMessage.textContent = "账号数据已更新。";
+      await loadAccounts();
+    } catch (error) {
+      if (!setAuthError(error)) accountsMessage.textContent = error.message;
+    }
+  }
+
+  async function showLogs(account) {
+    document.querySelector("#history-title").textContent = `${account.name} · 最近 30 天签到记录`;
+    const content = document.querySelector("#history-content");
+    content.textContent = "正在加载…";
+    historyDialog.showModal();
+    try {
+      const result = await api(`/api/v1/accounts/${account.id}/logs`);
+      content.textContent = result.logs?.length ? result.logs.map((log) => `${new Date(log.checked_in_at).toLocaleString()}  ${log.status}  ${log.message || ""}`).join("\n") : "近 30 天暂无签到记录。";
+    } catch (error) {
+      content.textContent = error.message;
+      setAuthError(error);
+    }
+  }
+
+  async function deleteAccount(account) {
+    if (!window.confirm(`确定删除账号“${account.name}”及其加密凭证和历史记录吗？`)) return;
+    try {
+      await api(`/api/v1/accounts/${account.id}`, { method: "DELETE" });
+      accountsMessage.textContent = "账号已删除。";
+      await loadAccounts();
+    } catch (error) {
+      if (!setAuthError(error)) accountsMessage.textContent = error.message;
     }
   }
 
@@ -72,20 +259,17 @@
     event.preventDefault();
     loginError.textContent = "";
     const secret = loginForm.elements.secret.value;
-    const button = loginForm.querySelector("button[type=submit]");
-    button.disabled = true;
+    const buttonEl = loginForm.querySelector("button[type=submit]");
+    buttonEl.disabled = true;
     try {
-      const result = await api("/api/v1/auth/login", {
-        method: "POST",
-        body: JSON.stringify({ admin_token: secret, password: secret }),
-      });
+      const result = await api("/api/v1/auth/login", { method: "POST", body: JSON.stringify({ admin_token: secret, password: secret }) });
       sessionStorage.setItem(tokenKey, result.token);
       loginForm.reset();
       await loadDashboard();
     } catch {
       loginError.textContent = "登录失败，请检查管理员密码或令牌。";
     } finally {
-      button.disabled = false;
+      buttonEl.disabled = false;
     }
   });
 
@@ -93,37 +277,75 @@
     event.preventDefault();
     settingsMessage.textContent = "正在保存…";
     const values = new FormData(settingsForm);
-    const button = settingsForm.querySelector("button[type=submit]");
-    button.disabled = true;
+    const buttonEl = settingsForm.querySelector("button[type=submit]");
+    buttonEl.disabled = true;
     try {
-      const settings = await api("/api/v1/settings", {
-        method: "PUT",
-        body: JSON.stringify({
-          checkin_at: values.get("checkin_at"),
-          jitter_minutes: Number(values.get("jitter_minutes")),
-          timezone: values.get("timezone"),
-        }),
-      });
-      settingsForm.elements.checkin_at.value = settings.checkin_at;
-      settingsForm.elements.jitter_minutes.value = settings.jitter_minutes;
-      settingsForm.elements.timezone.value = settings.timezone;
-      settingsMessage.textContent = "设置已保存。";
+      schedule = await api("/api/v1/settings", { method: "PUT", body: JSON.stringify({ checkin_at: values.get("checkin_at"), jitter_minutes: Number(values.get("jitter_minutes")), timezone: values.get("timezone") }) });
+      settingsForm.elements.checkin_at.value = schedule.checkin_at;
+      settingsForm.elements.jitter_minutes.value = schedule.jitter_minutes;
+      settingsForm.elements.timezone.value = schedule.timezone;
+      settingsMessage.textContent = "排程已保存并应用到账号。";
+      await loadAccounts();
     } catch (error) {
-      if (error.status === 401) {
-        sessionStorage.removeItem(tokenKey);
-        displayLogin("登录已失效，请重新验证。");
-      } else {
-        settingsMessage.textContent = error.message;
-      }
+      if (!setAuthError(error)) settingsMessage.textContent = error.message;
     } finally {
-      button.disabled = false;
+      buttonEl.disabled = false;
     }
   });
 
-  logoutButton.addEventListener("click", () => {
-    sessionStorage.removeItem(tokenKey);
-    displayLogin();
+  accountForm.elements.auth_mode.addEventListener("change", () => {
+    accountForm.querySelectorAll(".auth-field").forEach((field) => { field.hidden = field.dataset.auth !== accountForm.elements.auth_mode.value; });
   });
+  accountForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const values = new FormData(accountForm);
+    const id = values.get("id");
+    const payload = {
+      name: values.get("name"), site_type: values.get("site_type"), base_url: values.get("base_url"),
+      enabled: accountForm.elements.enabled.checked, auth_mode: values.get("auth_mode"), checkin_mode: values.get("checkin_mode"),
+      checkin_at: values.get("checkin_at"), jitter_minutes: Number(values.get("jitter_minutes")), timezone: values.get("timezone"),
+      credentials: credentialsFromForm(),
+    };
+    const submit = accountForm.querySelector("button[type=submit]");
+    submit.disabled = true;
+    try {
+      await api(id ? `/api/v1/accounts/${id}` : "/api/v1/accounts", { method: id ? "PUT" : "POST", body: JSON.stringify(payload) });
+      accountDialog.close();
+      accountsMessage.textContent = "账号已保存。";
+      await loadAccounts();
+    } catch (error) {
+      if (!setAuthError(error)) document.querySelector("#account-form-message").textContent = error.message;
+    } finally {
+      submit.disabled = false;
+    }
+  });
+
+  document.querySelector("#probe-site").addEventListener("click", async () => {
+    const message = document.querySelector("#probe-message");
+    message.textContent = "正在探测…";
+    try {
+      const result = await api("/api/v1/providers/probe", { method: "POST", body: JSON.stringify({ site_type: accountForm.elements.site_type.value, base_url: accountForm.elements.base_url.value }) });
+      const capabilities = result.capabilities || {};
+      message.textContent = `探测成功：签到 ${capabilities.check_in ? "支持" : "关闭"} · OAuth ${capabilities.oauth ? "支持" : "未启用"} · Turnstile ${capabilities.turnstile ? "检测到" : "未检测到"}`;
+    } catch (error) {
+      if (!setAuthError(error)) message.textContent = error.message;
+    }
+  });
+
+  document.querySelector("#add-account").addEventListener("click", () => showAccountEditor());
+  document.querySelector("#close-account").addEventListener("click", () => accountDialog.close());
+  document.querySelector("#close-history").addEventListener("click", () => historyDialog.close());
+  document.querySelector("#run-all").addEventListener("click", async () => {
+    accountsMessage.textContent = "正在提交全量签到任务…";
+    try {
+      const result = await api("/api/v1/checkin/run-all", { method: "POST" });
+      accountsMessage.textContent = `已提交 ${result.jobs?.length || 0} 个签到任务。`;
+      await loadAccounts();
+    } catch (error) {
+      if (!setAuthError(error)) accountsMessage.textContent = error.message;
+    }
+  });
+  logoutButton.addEventListener("click", () => { sessionStorage.removeItem(tokenKey); displayLogin(); });
 
   refreshHealth();
   if (sessionToken()) loadDashboard();

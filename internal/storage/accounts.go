@@ -1,0 +1,289 @@
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+)
+
+var ErrAccountNotFound = errors.New("account not found")
+
+type Account struct {
+	ID            int64      `json:"id"`
+	Name          string     `json:"name"`
+	SiteType      string     `json:"site_type"`
+	BaseURL       string     `json:"base_url"`
+	Enabled       bool       `json:"enabled"`
+	AuthMode      string     `json:"auth_mode"`
+	CheckInMode   string     `json:"checkin_mode"`
+	CheckInAt     string     `json:"checkin_at"`
+	JitterMinutes int        `json:"jitter_minutes"`
+	Timezone      string     `json:"timezone"`
+	Status        string     `json:"status"`
+	LastError     string     `json:"last_error,omitempty"`
+	LastCheckInAt *time.Time `json:"last_checkin_at,omitempty"`
+	PlannedAt     *time.Time `json:"planned_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+}
+
+type AccountInput struct {
+	Name          string
+	SiteType      string
+	BaseURL       string
+	Enabled       bool
+	AuthMode      string
+	CheckInMode   string
+	CheckInAt     string
+	JitterMinutes int
+	Timezone      string
+}
+
+func (s *Store) CreateAccount(ctx context.Context, name, siteType, baseURL string) (int64, error) {
+	return s.CreateAccountWithOptions(ctx, AccountInput{Name: name, SiteType: siteType, BaseURL: baseURL, Enabled: true, AuthMode: "token", CheckInMode: "api", CheckInAt: "09:00", Timezone: "Asia/Shanghai"})
+}
+
+func (s *Store) CreateAccountWithOptions(ctx context.Context, in AccountInput) (int64, error) {
+	result, err := s.db.ExecContext(ctx, `INSERT INTO accounts(name,site_type,base_url,enabled,auth_mode,checkin_mode,checkin_at,jitter_minutes,timezone)
+		VALUES(?,?,?,?,?,?,?,?,?)`, in.Name, in.SiteType, in.BaseURL, in.Enabled, defaultValue(in.AuthMode, "token"), defaultValue(in.CheckInMode, "api"), defaultValue(in.CheckInAt, "09:00"), in.JitterMinutes, defaultValue(in.Timezone, "Asia/Shanghai"))
+	if err != nil {
+		return 0, fmt.Errorf("create account: %w", err)
+	}
+	return result.LastInsertId()
+}
+
+func (s *Store) UpdateAccount(ctx context.Context, id int64, in AccountInput) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE accounts SET name=?,site_type=?,base_url=?,enabled=?,auth_mode=?,checkin_mode=?,checkin_at=?,jitter_minutes=?,timezone=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`, in.Name, in.SiteType, in.BaseURL, in.Enabled, in.AuthMode, in.CheckInMode, in.CheckInAt, in.JitterMinutes, in.Timezone, id)
+	if err != nil {
+		return fmt.Errorf("update account: %w", err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
+		return ErrAccountNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteAccount(ctx context.Context, id int64) error {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM accounts WHERE id=?`, id)
+	if err != nil {
+		return fmt.Errorf("delete account: %w", err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
+		return ErrAccountNotFound
+	}
+	return nil
+}
+
+const accountSelect = `SELECT id,name,site_type,base_url,enabled,auth_mode,checkin_mode,checkin_at,jitter_minutes,timezone,status,last_error,last_checkin_at,planned_at,created_at,updated_at FROM accounts`
+
+func (s *Store) GetAccount(ctx context.Context, id int64) (Account, error) {
+	return scanAccount(s.db.QueryRowContext(ctx, accountSelect+` WHERE id=?`, id))
+}
+
+func (s *Store) ListAccounts(ctx context.Context) ([]Account, error) {
+	rows, err := s.db.QueryContext(ctx, accountSelect+` ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("list accounts: %w", err)
+	}
+	defer rows.Close()
+	accounts := make([]Account, 0)
+	for rows.Next() {
+		account, err := scanAccount(rows)
+		if err != nil {
+			return nil, err
+		}
+		accounts = append(accounts, account)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return accounts, nil
+}
+
+type rowScanner interface{ Scan(...any) error }
+
+func scanAccount(row rowScanner) (Account, error) {
+	var a Account
+	var enabled int
+	var last, planned sql.NullString
+	var created, updated string
+	err := row.Scan(&a.ID, &a.Name, &a.SiteType, &a.BaseURL, &enabled, &a.AuthMode, &a.CheckInMode, &a.CheckInAt, &a.JitterMinutes, &a.Timezone, &a.Status, &a.LastError, &last, &planned, &created, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Account{}, ErrAccountNotFound
+	}
+	if err != nil {
+		return Account{}, fmt.Errorf("read account: %w", err)
+	}
+	a.Enabled = enabled != 0
+	parse := func(raw sql.NullString) (*time.Time, error) {
+		if !raw.Valid {
+			return nil, nil
+		}
+		t, err := parseDBTime(raw.String)
+		if err != nil {
+			return nil, err
+		}
+		return &t, nil
+	}
+	if a.LastCheckInAt, err = parse(last); err != nil {
+		return Account{}, err
+	}
+	if a.PlannedAt, err = parse(planned); err != nil {
+		return Account{}, err
+	}
+	if a.CreatedAt, err = parseDBTime(created); err != nil {
+		return Account{}, err
+	}
+	if a.UpdatedAt, err = parseDBTime(updated); err != nil {
+		return Account{}, err
+	}
+	return a, nil
+}
+
+func parseDBTime(raw string) (time.Time, error) {
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05", "2006-01-02 15:04:05.999999999-07:00"} {
+		if value, err := time.Parse(layout, raw); err == nil {
+			return value, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("invalid timestamp")
+}
+
+func (s *Store) SetAccountStatus(ctx context.Context, id int64, status, lastError string) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE accounts SET status=?,last_error=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`, status, lastError, id)
+	if err != nil {
+		return err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
+		return ErrAccountNotFound
+	}
+	return nil
+}
+
+func (s *Store) SetAccountPlannedAt(ctx context.Context, id int64, planned time.Time) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE accounts SET planned_at=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`, planned.UTC().Format(time.RFC3339Nano), id)
+	if err != nil {
+		return err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
+		return ErrAccountNotFound
+	}
+	return nil
+}
+
+func (s *Store) SaveCheckIn(ctx context.Context, id int64, status, message string, checkedAt time.Time) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err = tx.ExecContext(ctx, `INSERT INTO checkin_logs(account_id,status,message,checked_in_at) VALUES(?,?,?,?) ON CONFLICT(account_id,checked_in_at) DO UPDATE SET status=excluded.status,message=excluded.message`, id, status, message, checkedAt.UTC().Format(time.RFC3339Nano)); err != nil {
+		return fmt.Errorf("save check-in log: %w", err)
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE accounts SET status=?,last_error=CASE WHEN ?='succeeded' THEN '' ELSE ? END,last_checkin_at=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`, status, status, message, checkedAt.UTC().Format(time.RFC3339Nano), id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type CheckInLog struct {
+	ID          int64     `json:"id"`
+	AccountID   int64     `json:"account_id"`
+	Status      string    `json:"status"`
+	Message     string    `json:"message"`
+	CheckedInAt time.Time `json:"checked_in_at"`
+}
+
+func (s *Store) ListCheckInLogs(ctx context.Context, accountID int64, since time.Time) ([]CheckInLog, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,account_id,status,message,checked_in_at FROM checkin_logs WHERE account_id=? AND datetime(checked_in_at)>=datetime(?) ORDER BY datetime(checked_in_at) DESC`, accountID, since.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]CheckInLog, 0)
+	for rows.Next() {
+		var x CheckInLog
+		var raw string
+		if err := rows.Scan(&x.ID, &x.AccountID, &x.Status, &x.Message, &raw); err != nil {
+			return nil, err
+		}
+		var e error
+		x.CheckedInAt, e = parseDBTime(raw)
+		if e != nil {
+			return nil, e
+		}
+		out = append(out, x)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) RecentCheckInLogs(ctx context.Context, accountID int64, now time.Time) ([]CheckInLog, error) {
+	return s.ListCheckInLogs(ctx, accountID, now.AddDate(0, 0, -30))
+}
+
+func (s *Store) SaveUsageCache(ctx context.Context, accountID int64, value any, fetchedAt time.Time) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT INTO usage_cache(account_id,value_json,fetched_at) VALUES(?,?,?) ON CONFLICT(account_id) DO UPDATE SET value_json=excluded.value_json,fetched_at=excluded.fetched_at`, accountID, string(raw), fetchedAt.UTC().Format(time.RFC3339Nano))
+	return err
+}
+func (s *Store) GetUsageCache(ctx context.Context, accountID int64, target any) (time.Time, bool, error) {
+	var raw, fetched string
+	err := s.db.QueryRowContext(ctx, `SELECT value_json,fetched_at FROM usage_cache WHERE account_id=?`, accountID).Scan(&raw, &fetched)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if err := json.Unmarshal([]byte(raw), target); err != nil {
+		return time.Time{}, false, err
+	}
+	t, err := parseDBTime(fetched)
+	return t, true, err
+}
+
+func (s *Store) DueAccounts(ctx context.Context, now time.Time) ([]Account, error) {
+	rows, err := s.db.QueryContext(ctx, accountSelect+` WHERE enabled=1 AND (planned_at IS NULL OR planned_at<=?) ORDER BY COALESCE(planned_at,'')`, now.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]Account, 0)
+	for rows.Next() {
+		a, e := scanAccount(rows)
+		if e != nil {
+			return nil, e
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func defaultValue(value, fallback string) string {
+	if value == "" {
+		return fallback
+	}
+	return value
+}

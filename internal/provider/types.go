@@ -3,8 +3,55 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"strings"
 	"time"
 )
+
+var ErrChallengeRequired = errors.New("provider requires an interactive challenge")
+
+type challengeContextKey struct{}
+
+func ContextWithChallenge(ctx context.Context, solution ChallengeSolution) context.Context {
+	return context.WithValue(ctx, challengeContextKey{}, solution)
+}
+
+func ChallengeFromContext(ctx context.Context) (ChallengeSolution, bool) {
+	solution, ok := ctx.Value(challengeContextKey{}).(ChallengeSolution)
+	return solution, ok
+}
+
+func ApplyChallengeHeaders(ctx context.Context, headers http.Header) {
+	solution, ok := ChallengeFromContext(ctx)
+	if !ok {
+		return
+	}
+	if solution.Token != "" {
+		headers.Set("X-Turnstile-Token", solution.Token)
+		headers.Set("CF-Turnstile-Response", solution.Token)
+	}
+	for name, value := range solution.Headers {
+		canonical := http.CanonicalHeaderKey(name)
+		if canonical != "Authorization" && canonical != "Cookie" && value != "" {
+			headers.Set(canonical, value)
+		}
+	}
+	for name, value := range solution.Cookies {
+		if name == "" || strings.ContainsAny(name, ";=\r\n \t") || strings.ContainsAny(value, ";\r\n") {
+			continue
+		}
+		cookie := (&http.Cookie{Name: name, Value: value}).String()
+		if cookie == "" {
+			continue
+		}
+		if current := headers.Get("Cookie"); current != "" {
+			headers.Set("Cookie", current+"; "+cookie)
+		} else {
+			headers.Set("Cookie", cookie)
+		}
+	}
+}
 
 type SiteType string
 
@@ -30,6 +77,7 @@ type SiteAccount struct {
 	Name     string   `json:"name"`
 	SiteType SiteType `json:"site_type"`
 	BaseURL  string   `json:"base_url"`
+	Timezone string   `json:"-"`
 }
 
 type Credentials map[string][]byte
@@ -61,6 +109,21 @@ type UsageSnapshot struct {
 	UsedQuota int64     `json:"used_quota"`
 	ResetAt   time.Time `json:"reset_at,omitempty"`
 	FetchedAt time.Time `json:"fetched_at"`
+}
+
+type UsagePeriod struct {
+	Requests int64 `json:"requests"`
+	Tokens   int64 `json:"tokens"`
+	Quota    int64 `json:"quota"`
+	Errors   int64 `json:"errors"`
+}
+
+type UsageStats struct {
+	Last24Hours   UsagePeriod `json:"last_24_hours"`
+	Last7Days     UsagePeriod `json:"last_7_days"`
+	Last30Days    UsagePeriod `json:"last_30_days"`
+	Health24Hours []int64     `json:"health_24_hours"`
+	FetchedAt     time.Time   `json:"fetched_at"`
 }
 
 type ConnectionInfo struct {

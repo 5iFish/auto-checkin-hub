@@ -59,6 +59,15 @@
       </article>
     </section>
 
+    <section class="accounts-section" aria-labelledby="accounts-title">
+      <div class="section-heading">
+        <div><p class="eyebrow">ACCOUNTS</p><h2 id="accounts-title">签到账号</h2></div>
+        <div class="section-actions"><button class="button button-quiet" id="run-all" type="button">立即全部签到</button><button class="button button-primary" id="add-account" type="button">添加账号 <span aria-hidden="true">＋</span></button></div>
+      </div>
+      <p id="accounts-message" class="form-message" role="status" aria-live="polite"></p>
+      <div id="accounts-list" class="accounts-list"><p class="empty-state">正在读取账号…</p></div>
+    </section>
+
     <footer><span>为稳定、透明、可持续的公益服务而造</span><span>独立运行 · 凭证加密 · 零 CGO</span></footer>
   </main>
 
@@ -73,6 +82,39 @@
       <button class="button button-primary button-full" type="submit">安全登录 <span aria-hidden="true">→</span></button>
       <p class="security-note"><span aria-hidden="true">●</span> 凭证仅经 HTTPS / 本地接口发送，不会写入 URL</p>
     </form>
+  </dialog>
+
+  <dialog id="account-dialog" class="editor-dialog" aria-labelledby="account-editor-title">
+    <form id="account-form" class="editor-card">
+      <div class="card-heading"><div><p class="eyebrow">ACCOUNT SETUP</p><h2 id="account-editor-title">添加签到账号</h2></div><button class="button button-quiet" id="close-account" type="button" aria-label="关闭">关闭</button></div>
+      <input name="id" type="hidden">
+      <div class="editor-grid">
+        <label class="field"><span>账号名称</span><input name="name" maxlength="100" required></label>
+        <label class="field"><span>Provider</span><select name="site_type"><option value="newapi">NewAPI</option></select></label>
+        <label class="field field-wide"><span>站点地址</span><input name="base_url" type="url" placeholder="https://example.com" required></label>
+        <div class="field field-wide probe-row"><p id="probe-message" class="form-message" role="status"></p><button class="button button-quiet" id="probe-site" type="button">探测站点能力</button></div>
+        <label class="field"><span>认证方式</span><select name="auth_mode"><option value="token">PAT / 访问令牌</option><option value="password">站点账号密码</option><option value="cookie">站点 Cookie</option><option value="oauth">第三方 OAuth 会话</option></select></label>
+        <label class="field"><span>签到模式</span><select name="checkin_mode"><option value="api">标准接口签到</option><option value="login">登录即签到</option></select></label>
+        <label class="field auth-field" data-auth="token"><span>访问令牌 / PAT</span><input name="access_token" type="password" autocomplete="new-password"></label>
+        <label class="field auth-field" data-auth="token"><span>New-Api-User ID（可选）</span><input name="user_id" inputmode="numeric" pattern="[0-9]*"></label>
+        <label class="field auth-field" data-auth="password"><span>站点用户名</span><input name="username" autocomplete="username"></label>
+        <label class="field auth-field" data-auth="password"><span>站点密码</span><input name="password" type="password" autocomplete="new-password"></label>
+        <label class="field auth-field" data-auth="cookie"><span>站点 Cookie</span><input name="cookie" type="password" autocomplete="new-password"></label>
+        <label class="field auth-field" data-auth="cookie"><span>new_api_refresh（可选）</span><input name="refresh_cookie" type="password" autocomplete="new-password"></label>
+        <label class="field auth-field" data-auth="oauth"><span>OAuth Provider</span><select name="oauth_provider"><option value="github">GitHub</option><option value="linuxdo">LinuxDO</option></select></label>
+        <label class="field auth-field field-wide" data-auth="oauth"><span>第三方 OAuth Cookie</span><input name="oauth_cookie" type="password" autocomplete="new-password"></label>
+        <label class="field"><span>每日签到时间</span><input name="checkin_at" type="time" required></label>
+        <label class="field"><span>抖动上限（分钟）</span><input name="jitter_minutes" type="number" min="0" max="1440" required></label>
+        <label class="field field-wide"><span>IANA 时区</span><input name="timezone" type="text" placeholder="Asia/Shanghai" required></label>
+        <label class="checkbox-field field-wide"><input name="enabled" type="checkbox" checked><span>启用自动签到</span></label>
+      </div>
+      <p id="account-form-message" class="form-message error-message" role="alert"></p>
+      <div class="form-footer"><span class="security-note">敏感凭证使用 AES-256-GCM 加密保存；编辑时留空则保留原凭证。</span><button class="button button-primary" type="submit">保存账号 <span aria-hidden="true">→</span></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="history-dialog" class="history-dialog" aria-labelledby="history-title">
+    <section class="editor-card"><div class="card-heading"><div><p class="eyebrow">CHECK-IN HISTORY</p><h2 id="history-title">最近 30 天签到记录</h2></div><button class="button button-quiet" id="close-history" type="button">关闭</button></div><pre id="history-content" class="history-content"></pre></section>
   </dialog>
 </body>
 </html>

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/5iFish/auto-checkin-hub/internal/account"
 	"github.com/5iFish/auto-checkin-hub/internal/auth"
 	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
@@ -22,7 +23,6 @@ var assets embed.FS
 
 const settingsKey = "schedule"
 
-// Version may be overridden at build time with -ldflags.
 var Version = "dev"
 
 type scheduleSettings struct {
@@ -30,44 +30,54 @@ type scheduleSettings struct {
 	JitterMinutes int    `json:"jitter_minutes"`
 	Timezone      string `json:"timezone"`
 }
-
 type Server struct {
 	config    config.Config
 	store     *storage.Store
 	auth      *auth.Authenticator
 	providers map[provider.SiteType]provider.SiteProvider
+	accounts  *account.Service
 	version   string
 }
 
 func New(cfg config.Config, store *storage.Store, authenticator *auth.Authenticator, providers []provider.SiteProvider) http.Handler {
+	return NewWithAccounts(cfg, store, authenticator, providers, nil)
+}
+func NewWithAccounts(cfg config.Config, store *storage.Store, authenticator *auth.Authenticator, providers []provider.SiteProvider, accounts *account.Service) http.Handler {
 	registered := make(map[provider.SiteType]provider.SiteProvider, len(providers))
-	for _, siteProvider := range providers {
-		if siteProvider != nil {
-			registered[siteProvider.Type()] = siteProvider
+	for _, p := range providers {
+		if p != nil {
+			registered[p.Type()] = p
 		}
 	}
-	server := &Server{config: cfg, store: store, auth: authenticator, providers: registered, version: Version}
+	s := &Server{config: cfg, store: store, auth: authenticator, providers: registered, accounts: accounts, version: Version}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/v1/health", server.health)
-	mux.HandleFunc("POST /api/v1/auth/login", server.login)
-	mux.Handle("GET /api/v1/settings", server.requireAuth(http.HandlerFunc(server.getSettings)))
-	mux.Handle("PUT /api/v1/settings", server.requireAuth(http.HandlerFunc(server.putSettings)))
-	mux.Handle("GET /api/v1/system/info", server.requireAuth(http.HandlerFunc(server.systemInfo)))
-	mux.HandleFunc("/api/v1/", server.apiFallback)
+	mux.HandleFunc("GET /api/v1/health", s.health)
+	mux.HandleFunc("POST /api/v1/auth/login", s.login)
+	mux.Handle("GET /api/v1/settings", s.requireAuth(http.HandlerFunc(s.getSettings)))
+	mux.Handle("PUT /api/v1/settings", s.requireAuth(http.HandlerFunc(s.putSettings)))
+	mux.Handle("GET /api/v1/system/info", s.requireAuth(http.HandlerFunc(s.systemInfo)))
+	mux.Handle("GET /api/v1/accounts", s.requireAuth(http.HandlerFunc(s.listAccounts)))
+	mux.Handle("POST /api/v1/accounts", s.requireAuth(http.HandlerFunc(s.createAccount)))
+	mux.Handle("PUT /api/v1/accounts/{id}", s.requireAuth(http.HandlerFunc(s.updateAccount)))
+	mux.Handle("DELETE /api/v1/accounts/{id}", s.requireAuth(http.HandlerFunc(s.deleteAccount)))
+	mux.Handle("POST /api/v1/accounts/{id}/checkin", s.requireAuth(http.HandlerFunc(s.checkInAccount)))
+	mux.Handle("POST /api/v1/accounts/{id}/refresh", s.requireAuth(http.HandlerFunc(s.refreshAccount)))
+	mux.Handle("GET /api/v1/accounts/{id}/logs", s.requireAuth(http.HandlerFunc(s.accountLogs)))
+	mux.Handle("POST /api/v1/checkin/run-all", s.requireAuth(http.HandlerFunc(s.runAll)))
+	mux.Handle("POST /api/v1/providers/probe", s.requireAuth(http.HandlerFunc(s.probeProvider)))
+	mux.Handle("GET /api/v1/jobs", s.requireAuth(http.HandlerFunc(s.listJobs)))
+	mux.Handle("GET /api/v1/jobs/{id}", s.requireAuth(http.HandlerFunc(s.getJob)))
+	mux.HandleFunc("/api/v1/", s.apiFallback)
 	mux.Handle("/", http.FileServer(http.FS(staticAssets())))
 	return securityHeaders(mux)
 }
-
 func (s *Server) apiFallback(w http.ResponseWriter, r *http.Request) {
 	allowed := ""
 	switch r.URL.Path {
-	case "/api/v1/health", "/api/v1/settings", "/api/v1/system/info":
+	case "/api/v1/health", "/api/v1/settings", "/api/v1/system/info", "/api/v1/accounts", "/api/v1/jobs":
 		allowed = http.MethodGet
-	case "/api/v1/auth/login":
+	case "/api/v1/auth/login", "/api/v1/checkin/run-all", "/api/v1/providers/probe":
 		allowed = http.MethodPost
-	case "/api/v1/settings/":
-		writeError(w, http.StatusNotFound, "not found")
-		return
 	default:
 		writeError(w, http.StatusNotFound, "not found")
 		return
@@ -75,10 +85,12 @@ func (s *Server) apiFallback(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/api/v1/settings" {
 		allowed = "GET, PUT"
 	}
+	if r.URL.Path == "/api/v1/accounts" {
+		allowed = "GET, POST"
+	}
 	w.Header().Set("Allow", allowed)
 	writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 }
-
 func staticAssets() fs.FS {
 	static, err := fs.Sub(assets, "static")
 	if err != nil {
@@ -86,7 +98,6 @@ func staticAssets() fs.FS {
 	}
 	return static
 }
-
 func (s *Server) requireAuth(next http.Handler) http.Handler {
 	if s.auth == nil {
 		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -95,7 +106,6 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 	}
 	return s.auth.Middleware(next)
 }
-
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 }
@@ -110,25 +120,20 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "authentication is not configured")
 		return
 	}
-	var request loginRequest
-	if err := decodeJSON(w, r, &request); err != nil {
+	var in loginRequest
+	if err := decodeJSON(w, r, &in); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid login request")
 		return
 	}
-	token, err := s.auth.Login(request.AdminToken, request.Password)
+	token, err := s.auth.Login(in.AdminToken, in.Password)
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"token": token, "token_type": "Bearer"})
 }
-
 func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
-	settings := scheduleSettings{
-		CheckInAt:     s.config.Schedule.CheckInAt,
-		JitterMinutes: s.config.Schedule.JitterMinutes,
-		Timezone:      s.config.Schedule.Timezone,
-	}
+	settings := scheduleSettings{CheckInAt: s.config.Schedule.CheckInAt, JitterMinutes: s.config.Schedule.JitterMinutes, Timezone: s.config.Schedule.Timezone}
 	if s.store != nil {
 		if _, err := s.store.GetSetting(r.Context(), settingsKey, &settings); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to read settings")
@@ -137,7 +142,6 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, settings)
 }
-
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	var settings scheduleSettings
 	if err := decodeJSON(w, r, &settings); err != nil {
@@ -152,28 +156,211 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "storage is not configured")
 		return
 	}
-	if err := s.store.SetSetting(r.Context(), settingsKey, settings); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to save settings")
+	if s.accounts == nil {
+		if err := s.store.SetSetting(r.Context(), settingsKey, settings); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to save settings")
+			return
+		}
+	} else if err := s.accounts.ApplySchedule(r.Context(), config.ScheduleConfig{CheckInAt: settings.CheckInAt, JitterMinutes: settings.JitterMinutes, Timezone: settings.Timezone}); err != nil {
+		writeError(w, http.StatusInternalServerError, "schedule saved but accounts could not be rescheduled")
 		return
 	}
 	writeJSON(w, http.StatusOK, settings)
 }
-
 func (s *Server) systemInfo(w http.ResponseWriter, _ *http.Request) {
 	types := make([]string, 0, len(s.providers))
-	capabilities := make(map[string]provider.SiteCapabilities, len(s.providers))
-	for siteType, siteProvider := range s.providers {
-		types = append(types, string(siteType))
-		capabilities[string(siteType)] = siteProvider.Capabilities()
+	caps := make(map[string]provider.SiteCapabilities, len(s.providers))
+	for site, p := range s.providers {
+		types = append(types, string(site))
+		caps[string(site)] = p.Capabilities()
 	}
 	sort.Strings(types)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"version":      s.version,
-		"providers":    types,
-		"capabilities": capabilities,
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"version": s.version, "providers": types, "capabilities": caps})
 }
-
+func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
+	if s.accounts == nil {
+		writeError(w, http.StatusServiceUnavailable, "account service is unavailable")
+		return
+	}
+	items, err := s.accounts.List(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list accounts")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"accounts": items})
+}
+func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
+	if s.accounts == nil {
+		writeError(w, http.StatusServiceUnavailable, "account service is unavailable")
+		return
+	}
+	var in account.Input
+	if err := decodeJSON(w, r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid account request")
+		return
+	}
+	created, err := s.accounts.Create(r.Context(), in)
+	if err != nil {
+		writeAccountError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+func (s *Server) updateAccount(w http.ResponseWriter, r *http.Request) {
+	if s.accounts == nil {
+		writeError(w, http.StatusServiceUnavailable, "account service is unavailable")
+		return
+	}
+	id, err := account.ParseID(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid account id")
+		return
+	}
+	var in account.Input
+	if err := decodeJSON(w, r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid account request")
+		return
+	}
+	updated, err := s.accounts.Update(r.Context(), id, in)
+	if err != nil {
+		writeAccountError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+func (s *Server) deleteAccount(w http.ResponseWriter, r *http.Request) {
+	if s.accounts == nil {
+		writeError(w, http.StatusServiceUnavailable, "account service is unavailable")
+		return
+	}
+	id, err := account.ParseID(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid account id")
+		return
+	}
+	if err := s.accounts.Delete(r.Context(), id); err != nil {
+		writeAccountError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+func (s *Server) checkInAccount(w http.ResponseWriter, r *http.Request) {
+	if s.accounts == nil {
+		writeError(w, http.StatusServiceUnavailable, "account service is unavailable")
+		return
+	}
+	id, err := account.ParseID(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid account id")
+		return
+	}
+	job, err := s.accounts.Enqueue(r.Context(), id)
+	if err != nil {
+		writeAccountError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, job)
+}
+func (s *Server) refreshAccount(w http.ResponseWriter, r *http.Request) {
+	if s.accounts == nil {
+		writeError(w, http.StatusServiceUnavailable, "account service is unavailable")
+		return
+	}
+	id, err := account.ParseID(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid account id")
+		return
+	}
+	cache, err := s.accounts.Refresh(r.Context(), id)
+	if err != nil {
+		writeAccountError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, cache)
+}
+func (s *Server) accountLogs(w http.ResponseWriter, r *http.Request) {
+	if s.accounts == nil {
+		writeError(w, http.StatusServiceUnavailable, "account service is unavailable")
+		return
+	}
+	id, err := account.ParseID(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid account id")
+		return
+	}
+	logs, err := s.accounts.Logs(r.Context(), id)
+	if err != nil {
+		writeAccountError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
+}
+func (s *Server) runAll(w http.ResponseWriter, r *http.Request) {
+	if s.accounts == nil {
+		writeError(w, http.StatusServiceUnavailable, "check-in engine is unavailable")
+		return
+	}
+	jobs, err := s.accounts.RunAll(r.Context())
+	if err != nil {
+		writeAccountError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"jobs": jobs})
+}
+func (s *Server) probeProvider(w http.ResponseWriter, r *http.Request) {
+	if s.accounts == nil {
+		writeError(w, http.StatusServiceUnavailable, "provider service is unavailable")
+		return
+	}
+	var in struct {
+		SiteType provider.SiteType `json:"site_type"`
+		BaseURL  string            `json:"base_url"`
+	}
+	if err := decodeJSON(w, r, &in); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid probe request")
+		return
+	}
+	caps, err := s.accounts.Probe(r.Context(), in.SiteType, in.BaseURL)
+	if err != nil {
+		writeAccountError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"site_type": in.SiteType, "capabilities": caps})
+}
+func (s *Server) listJobs(w http.ResponseWriter, _ *http.Request) {
+	if s.accounts == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"jobs": []any{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": s.accounts.Jobs()})
+}
+func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
+	if s.accounts == nil {
+		writeError(w, http.StatusNotFound, "job not found")
+		return
+	}
+	job, ok := s.accounts.Job(r.PathValue("id"))
+	if !ok {
+		writeError(w, http.StatusNotFound, "job not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+func writeAccountError(w http.ResponseWriter, err error) {
+	status := http.StatusBadRequest
+	if errors.Is(err, storage.ErrAccountNotFound) {
+		status = http.StatusNotFound
+	} else if strings.Contains(err.Error(), "disabled") || strings.Contains(err.Error(), "conflict") {
+		status = http.StatusConflict
+	} else if strings.Contains(err.Error(), "unavailable") {
+		status = http.StatusServiceUnavailable
+	}
+	message := err.Error()
+	if len(message) > 256 {
+		message = message[:256]
+	}
+	writeError(w, status, message)
+}
 func (settings scheduleSettings) validate() error {
 	if _, err := time.Parse("15:04", settings.CheckInAt); err != nil {
 		return errors.New("checkin_at must use HH:MM")
@@ -186,7 +373,6 @@ func (settings scheduleSettings) validate() error {
 	}
 	return nil
 }
-
 func decodeJSON(w http.ResponseWriter, r *http.Request, target any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
 	decoder := json.NewDecoder(r.Body)
@@ -200,18 +386,15 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, target any) error {
 	}
 	return nil
 }
-
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
 }
-
 func writeError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, map[string]string{"error": message})
 }
-
 func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
