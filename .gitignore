@@ -1,4 +1,5 @@
 # Binaries & build outputs
+/auto-checkin-hub
 /bin/
 /dist/
 *.exe

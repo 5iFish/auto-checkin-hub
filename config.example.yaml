@@ -1,0 +1,18 @@
+server:
+  addr: 127.0.0.1:8080
+
+data_dir: ./data
+
+# Leave unset to create ./data/master.key on first launch.
+# Prefer ACH_MASTER_KEY when supplying a key externally.
+# master_key: ""
+
+auth:
+  # Set ACH_AUTH_ADMIN_TOKEN or ACH_AUTH_ADMIN_PASSWORD before starting.
+  admin_token: ""
+  admin_password: ""
+
+schedule:
+  checkin_at: "09:00"
+  jitter_minutes: 10
+  timezone: Asia/Shanghai
