@@ -1,0 +1,430 @@
+package account
+
+import (
+	"context"
+	"errors"
+	"sync"
+
+	"fmt"
+	"github.com/5iFish/auto-checkin-hub/internal/config"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/5iFish/auto-checkin-hub/internal/engine"
+	"github.com/5iFish/auto-checkin-hub/internal/provider"
+	"github.com/5iFish/auto-checkin-hub/internal/storage"
+)
+
+var ErrInvalidAccount = errors.New("invalid account")
+
+type Input struct {
+	Name          string            `json:"name"`
+	SiteType      provider.SiteType `json:"site_type"`
+	BaseURL       string            `json:"base_url"`
+	Enabled       *bool             `json:"enabled,omitempty"`
+	AuthMode      string            `json:"auth_mode"`
+	CheckInMode   string            `json:"checkin_mode"`
+	CheckInAt     string            `json:"checkin_at"`
+	JitterMinutes int               `json:"jitter_minutes"`
+	Timezone      string            `json:"timezone"`
+	Credentials   map[string]string `json:"credentials,omitempty"`
+}
+
+type Cache struct {
+	Profile     *provider.AccountProfile `json:"profile,omitempty"`
+	Usage       *provider.UsageSnapshot  `json:"usage,omitempty"`
+	UsageStats  *provider.UsageStats     `json:"usage_stats,omitempty"`
+	Models      []string                 `json:"models,omitempty"`
+	RefreshedAt time.Time                `json:"refreshed_at"`
+}
+
+type Summary struct {
+	storage.Account
+	Profile    *provider.AccountProfile `json:"profile,omitempty"`
+	Usage      *provider.UsageSnapshot  `json:"usage,omitempty"`
+	UsageStats *provider.UsageStats     `json:"usage_stats,omitempty"`
+	Models     []string                 `json:"models,omitempty"`
+}
+
+type Service struct {
+	store           *storage.Store
+	registry        *provider.Registry
+	runner          *engine.Runner
+	scheduler       *engine.Scheduler
+	mu              sync.RWMutex
+	defaultSchedule config.ScheduleConfig
+}
+
+func NewService(store *storage.Store, registry *provider.Registry, runner *engine.Runner, scheduler *engine.Scheduler, defaults ...config.ScheduleConfig) *Service {
+	value := config.ScheduleConfig{CheckInAt: "09:00", JitterMinutes: 10, Timezone: "Asia/Shanghai"}
+	if len(defaults) > 0 {
+		value = defaults[0]
+	}
+	return &Service{store: store, registry: registry, runner: runner, scheduler: scheduler, defaultSchedule: value}
+}
+
+func (s *Service) List(ctx context.Context) ([]Summary, error) {
+	accounts, err := s.store.ListAccounts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Summary, 0, len(accounts))
+	for _, a := range accounts {
+		item := Summary{Account: a}
+		var cache Cache
+		if _, ok, err := s.store.GetUsageCache(ctx, a.ID, &cache); err != nil {
+			return nil, err
+		} else if ok {
+			item.Profile = cache.Profile
+			item.Usage = cache.Usage
+			item.UsageStats = cache.UsageStats
+			item.Models = cache.Models
+		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+func (s *Service) Create(ctx context.Context, in Input) (storage.Account, error) {
+	in = s.defaults(in)
+	if err := s.validate(ctx, in); err != nil {
+		return storage.Account{}, err
+	}
+	enabled := true
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+	id, err := s.store.CreateAccountWithOptions(ctx, storage.AccountInput{Name: strings.TrimSpace(in.Name), SiteType: string(in.SiteType), BaseURL: strings.TrimRight(strings.TrimSpace(in.BaseURL), "/"), Enabled: enabled, AuthMode: in.AuthMode, CheckInMode: in.CheckInMode, CheckInAt: in.CheckInAt, JitterMinutes: in.JitterMinutes, Timezone: in.Timezone})
+	if err != nil {
+		return storage.Account{}, err
+	}
+	secrets := cleanCredentials(in.Credentials)
+	if len(secrets) > 0 {
+		expected := make(map[string]uint64, len(secrets))
+		for name := range secrets {
+			expected[name] = 0
+		}
+		if err := s.store.PutCredentialsCAS(ctx, id, secrets, expected); err != nil {
+			_ = s.store.DeleteAccount(ctx, id)
+			return storage.Account{}, err
+		}
+	}
+	account, err := s.store.GetAccount(ctx, id)
+	if err != nil {
+		return storage.Account{}, err
+	}
+	if s.scheduler != nil {
+		_ = s.scheduler.RescheduleAll(ctx)
+	}
+	return account, nil
+}
+
+func (s *Service) Update(ctx context.Context, id int64, in Input) (storage.Account, error) {
+	in = s.defaults(in)
+	if _, err := s.store.GetAccount(ctx, id); err != nil {
+		return storage.Account{}, err
+	}
+	old, err := s.store.ListCredentials(ctx, id)
+	if err != nil {
+		return storage.Account{}, err
+	}
+	validation := in
+	validation.Credentials = make(map[string]string, len(old)+len(in.Credentials))
+	for name, record := range old {
+		validation.Credentials[name] = string(record.Value)
+	}
+	for name, value := range in.Credentials {
+		if strings.TrimSpace(value) != "" {
+			validation.Credentials[name] = value
+		}
+	}
+	if err := s.validate(ctx, validation); err != nil {
+		return storage.Account{}, err
+	}
+	enabled := true
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+	err = s.store.UpdateAccount(ctx, id, storage.AccountInput{Name: strings.TrimSpace(in.Name), SiteType: string(in.SiteType), BaseURL: strings.TrimRight(strings.TrimSpace(in.BaseURL), "/"), Enabled: enabled, AuthMode: in.AuthMode, CheckInMode: in.CheckInMode, CheckInAt: in.CheckInAt, JitterMinutes: in.JitterMinutes, Timezone: in.Timezone})
+	if err != nil {
+		return storage.Account{}, err
+	}
+	secrets := cleanCredentials(in.Credentials)
+	if len(secrets) > 0 {
+		expected := make(map[string]uint64, len(secrets))
+		for name := range secrets {
+			version, err := s.store.CredentialVersion(ctx, id, name)
+			if err != nil {
+				return storage.Account{}, err
+			}
+			expected[name] = version
+		}
+		if err := s.store.PutCredentialsCAS(ctx, id, secrets, expected); err != nil {
+			return storage.Account{}, err
+		}
+	}
+	if s.scheduler != nil {
+		_ = s.scheduler.RescheduleAll(ctx)
+	}
+	return s.store.GetAccount(ctx, id)
+}
+
+func (s *Service) Delete(ctx context.Context, id int64) error { return s.store.DeleteAccount(ctx, id) }
+func (s *Service) Probe(ctx context.Context, site provider.SiteType, base string) (provider.SiteCapabilities, error) {
+	p, err := s.registry.Get(site)
+	if err != nil {
+		return provider.SiteCapabilities{}, err
+	}
+	prober, ok := p.(provider.Prober)
+	if !ok {
+		return provider.SiteCapabilities{}, errors.New("provider does not support probing")
+	}
+	return prober.Probe(ctx, base)
+}
+func (s *Service) Logs(ctx context.Context, id int64) ([]storage.CheckInLog, error) {
+	if _, err := s.store.GetAccount(ctx, id); err != nil {
+		return nil, err
+	}
+	return s.store.RecentCheckInLogs(ctx, id, time.Now())
+}
+func (s *Service) Enqueue(ctx context.Context, id int64) (engine.Job, error) {
+	if s.runner == nil {
+		return engine.Job{}, errors.New("check-in engine is unavailable")
+	}
+	return s.runner.Enqueue(ctx, id)
+}
+func (s *Service) RunAll(ctx context.Context) ([]engine.Job, error) {
+	if s.runner == nil {
+		return nil, errors.New("check-in engine is unavailable")
+	}
+	return s.runner.RunAll(ctx)
+}
+func (s *Service) Job(id string) (engine.Job, bool) {
+	if s.runner == nil {
+		return engine.Job{}, false
+	}
+	return s.runner.GetJob(id)
+}
+func (s *Service) Jobs() []engine.Job {
+	if s.runner == nil {
+		return []engine.Job{}
+	}
+	return s.runner.Jobs()
+}
+
+func (s *Service) Refresh(ctx context.Context, id int64) (Cache, error) {
+	account, err := s.store.GetAccount(ctx, id)
+	if err != nil {
+		return Cache{}, err
+	}
+	p, err := s.registry.Get(provider.SiteType(account.SiteType))
+	if err != nil {
+		return Cache{}, err
+	}
+	records, err := s.store.ListCredentials(ctx, id)
+	if err != nil {
+		return Cache{}, err
+	}
+	credentials := make(provider.Credentials, len(records)+2)
+	versions := make(map[string]uint64)
+	original := make(map[string][]byte)
+	for name, record := range records {
+		credentials[name] = append([]byte(nil), record.Value...)
+		versions[name] = record.Version
+		original[name] = append([]byte(nil), record.Value...)
+	}
+	credentials["auth_mode"] = []byte(account.AuthMode)
+	credentials["checkin_mode"] = []byte(account.CheckInMode)
+	session := provider.Session{Account: provider.SiteAccount{ID: id, Name: account.Name, SiteType: provider.SiteType(account.SiteType), BaseURL: account.BaseURL, Timezone: account.Timezone}, Credentials: credentials}
+	if refresher, ok := p.(provider.Refresher); ok && len(credentials["refresh_cookie"]) > 0 {
+		updated, refreshErr := refresher.Refresh(ctx, session)
+		if refreshErr != nil {
+			return Cache{}, refreshErr
+		}
+		for name, value := range updated {
+			credentials[name] = append([]byte(nil), value...)
+		}
+	}
+	profile, err := p.GetProfile(ctx, session)
+	if err != nil {
+		return Cache{}, err
+	}
+	usage, err := p.GetUsage(ctx, session)
+	if err != nil {
+		return Cache{}, err
+	}
+	cache := Cache{Profile: &profile, Usage: &usage, RefreshedAt: time.Now().UTC()}
+	if statsProvider, ok := p.(provider.UsageStatsProvider); ok {
+		stats, err := statsProvider.GetUsageStats(ctx, session)
+		if err == nil {
+			cache.UsageStats = &stats
+		}
+	}
+	if modelsProvider, ok := p.(provider.ModelProvider); ok {
+		models, err := modelsProvider.GetModels(ctx, session)
+		if err == nil {
+			cache.Models = models
+		}
+	}
+	changed := map[string][]byte{}
+	expected := map[string]uint64{}
+	for name, value := range credentials {
+		old, ok := original[name]
+		if ok && string(old) == string(value) {
+			continue
+		}
+		if name == "auth_mode" || name == "checkin_mode" {
+			continue
+		}
+		changed[name] = append([]byte(nil), value...)
+		expected[name] = versions[name]
+	}
+	if len(changed) > 0 {
+		if err := s.store.PutCredentialsCAS(ctx, id, changed, expected); err != nil {
+			return Cache{}, fmt.Errorf("persist refreshed credentials: %w", err)
+		}
+	}
+	if err := s.store.SaveUsageCache(ctx, id, cache, cache.RefreshedAt); err != nil {
+		return Cache{}, err
+	}
+	return cache, nil
+}
+
+func (s *Service) defaults(in Input) Input {
+	s.mu.RLock()
+	schedule := s.defaultSchedule
+	s.mu.RUnlock()
+	if in.AuthMode == "" {
+		in.AuthMode = "token"
+	}
+	if in.CheckInMode == "" {
+		in.CheckInMode = "api"
+	}
+	if in.CheckInAt == "" {
+		in.CheckInAt = schedule.CheckInAt
+		if in.JitterMinutes == 0 {
+			in.JitterMinutes = schedule.JitterMinutes
+		}
+	}
+	if in.Timezone == "" {
+		in.Timezone = schedule.Timezone
+	}
+	return in
+}
+
+func (s *Service) ApplySchedule(ctx context.Context, schedule config.ScheduleConfig) error {
+	s.mu.Lock()
+	s.defaultSchedule = schedule
+	s.mu.Unlock()
+	if s.scheduler != nil {
+		s.scheduler.SetFallback(schedule)
+	}
+	if err := s.store.SetSetting(ctx, "schedule", schedule); err != nil {
+		return err
+	}
+	if err := s.store.SetAllAccountSchedule(ctx, schedule.CheckInAt, schedule.JitterMinutes, schedule.Timezone); err != nil {
+		return err
+	}
+	if s.scheduler != nil {
+		return s.scheduler.RescheduleAll(ctx)
+	}
+	return nil
+}
+func (s *Service) validate(ctx context.Context, in Input) error {
+	if strings.TrimSpace(in.Name) == "" || len(in.Name) > 100 {
+		return ErrInvalidAccount
+	}
+	u, err := url.Parse(in.BaseURL)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return ErrInvalidAccount
+	}
+	if in.SiteType == "" {
+		return ErrInvalidAccount
+	}
+	p, err := s.registry.Get(in.SiteType)
+	if err != nil {
+		return err
+	}
+	if err := p.Validate(ctx, provider.SiteAccount{Name: strings.TrimSpace(in.Name), SiteType: in.SiteType, BaseURL: strings.TrimRight(in.BaseURL, "/")}); err != nil {
+		return err
+	}
+	if _, err := time.Parse("15:04", in.CheckInAt); err != nil {
+		return fmt.Errorf("checkin_at must use HH:MM")
+	}
+	if in.JitterMinutes < 0 || in.JitterMinutes > 1440 {
+		return fmt.Errorf("jitter_minutes must be between 0 and 1440")
+	}
+	if _, err := time.LoadLocation(in.Timezone); err != nil {
+		return fmt.Errorf("invalid timezone")
+	}
+	if in.CheckInMode != "api" && in.CheckInMode != "login" {
+		return ErrInvalidAccount
+	}
+	if in.AuthMode != "token" && in.AuthMode != "password" && in.AuthMode != "cookie" && in.AuthMode != "oauth" {
+		return ErrInvalidAccount
+	}
+	return validateSecrets(in.AuthMode, in.Credentials)
+}
+func validateSecrets(mode string, values map[string]string) error {
+	get := func(keys ...string) string {
+		for _, key := range keys {
+			if strings.TrimSpace(values[key]) != "" {
+				return values[key]
+			}
+		}
+		return ""
+	}
+	switch mode {
+	case "token":
+		if get("pat", "access_token", "token") == "" {
+			return errors.New("access token is required")
+		}
+	case "password":
+		if get("username") == "" || get("password") == "" {
+			return errors.New("username and password are required")
+		}
+	case "cookie":
+		if get("cookie", "refresh_cookie", "new_api_refresh") == "" {
+			return errors.New("site cookie or refresh cookie is required")
+		}
+	case "oauth":
+		if get("oauth_cookie") == "" || (get("oauth_provider") != "github" && get("oauth_provider") != "linuxdo") {
+			return errors.New("OAuth provider and third-party cookie are required")
+		}
+	}
+	return nil
+}
+func cleanCredentials(values map[string]string) map[string][]byte {
+	out := map[string][]byte{}
+	for name, value := range values {
+		if strings.TrimSpace(value) != "" {
+			out[name] = []byte(value)
+		}
+	}
+	token := out["access_token"]
+	if len(token) == 0 {
+		token = out["pat"]
+	}
+	if len(token) == 0 {
+		token = out["token"]
+	}
+	if len(token) > 0 {
+		out["access_token"] = append([]byte(nil), token...)
+	}
+	if _, ok := out["new_api_refresh"]; ok {
+		if _, exists := out["refresh_cookie"]; !exists {
+			out["refresh_cookie"] = append([]byte(nil), out["new_api_refresh"]...)
+		}
+	}
+	return out
+}
+
+func ParseID(raw string) (int64, error) {
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, ErrInvalidAccount
+	}
+	return id, nil
+}

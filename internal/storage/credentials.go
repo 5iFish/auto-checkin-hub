@@ -10,33 +10,12 @@ import (
 
 var ErrCredentialNotFound = errors.New("credential not found")
 
-type Account struct {
-	ID        int64
-	Name      string
-	SiteType  string
-	BaseURL   string
-	Enabled   bool
-	CreatedAt time.Time
-}
-
 type Credential struct {
 	AccountID int64
 	Name      string
 	Value     []byte
 	Version   uint64
 	UpdatedAt time.Time
-}
-
-func (s *Store) CreateAccount(ctx context.Context, name, siteType, baseURL string) (int64, error) {
-	result, err := s.db.ExecContext(ctx, `INSERT INTO accounts(name, site_type, base_url) VALUES (?, ?, ?)`, name, siteType, baseURL)
-	if err != nil {
-		return 0, fmt.Errorf("create account: %w", err)
-	}
-	id, err := result.LastInsertId()
-	if err != nil {
-		return 0, fmt.Errorf("read created account id: %w", err)
-	}
-	return id, nil
 }
 
 // PutCredential encrypts a credential and atomically updates it only at expectedVersion.

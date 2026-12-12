@@ -1,13 +1,14 @@
 # Auto Checkin Hub
 
-独立运行、零 CGO 的公益站自动签到框架。Phase 1 提供可启动的 Go HTTP 服务、加密 SQLite 存储、控制台鉴权、嵌入式中文单页控制台，以及供后续站点适配实现的统一 Provider 契约。
+独立运行、零 CGO 的公益站自动签到框架。Phase 2 提供每日排程与补查、单账号并发门控与重试、加密账号管理、NewAPI 适配器、统计缓存及中文管理控制台。
 
 ## 当前阶段
 
-- **Phase 1（本分支）**：配置、SQLite/WAL、AES-256-GCM Vault、凭证版本 CAS、管理员鉴权、基础控制台 API 与 Provider/ChallengeSolver 接口。
-- **后续阶段**：NewAPI 与 Sub2API Provider 实现、任务调度、自动保活、浏览器挑战求解、用量采集与通知渠道。
+- **Phase 1**：配置、SQLite/WAL、AES-256-GCM Vault、凭证版本 CAS、管理员鉴权与统一 Provider/ChallengeSolver 契约。
+- **Phase 2（本分支）**：NewAPI Provider、每日调度与重启补查、自动签到/重试、账号 API、用量和健康度缓存、嵌入式中文控制台。
+- **后续阶段**：浏览器挑战求解、Sub2API Provider、通知渠道及更丰富的用量分析。
 
-目前 `/api/v1/settings` 保存并展示排程配置；Phase 1 尚未执行实际签到任务，也尚未内置 NewAPI/Sub2API Provider。
+NewAPI 支持 PAT、账号密码（兼容 v2 加密）、站点 Cookie、GitHub/LinuxDO OAuth 会话，支持标准接口签到和登录即签到。凭证始终通过 Vault 加密后保存。
 
 ## 构建与启动
 
@@ -57,9 +58,17 @@ go build -o auto-checkin-hub.exe ./cmd/server
 | --- | --- | --- | --- |
 | `GET` | `/api/v1/health` | 否 | 健康状态 |
 | `POST` | `/api/v1/auth/login` | 否 | 通过 `admin_token` 或 `password` 登录并换取短期 Bearer Session |
-| `GET` | `/api/v1/settings` | 是 | 读取签到排程偏好 |
-| `PUT` | `/api/v1/settings` | 是 | 校验并持久化签到排程偏好 |
+| `GET` | `/api/v1/settings` | 是 | 读取全局签到排程 |
+| `PUT` | `/api/v1/settings` | 是 | 校验、持久化并应用到账号的签到排程 |
 | `GET` | `/api/v1/system/info` | 是 | 服务版本及已注册 Provider 能力 |
+| `GET` / `POST` | `/api/v1/accounts` | 是 | 查询、新建账号（秘密仅在创建/编辑请求中传入） |
+| `PUT` / `DELETE` | `/api/v1/accounts/{id}` | 是 | 更新或删除账号 |
+| `POST` | `/api/v1/accounts/{id}/checkin` | 是 | 提交单账号签到任务；重复提交合并到同一账号任务 |
+| `POST` | `/api/v1/accounts/{id}/refresh` | 是 | 刷新账号档案、余额、模型与用量/健康度缓存 |
+| `GET` | `/api/v1/accounts/{id}/logs` | 是 | 查询该账号最近 30 天签到历史 |
+| `POST` | `/api/v1/checkin/run-all` | 是 | 提交全部启用账号的签到任务 |
+| `POST` | `/api/v1/providers/probe` | 是 | 探测站点 Provider 能力 |
+| `GET` | `/api/v1/jobs`、`/api/v1/jobs/{id}` | 是 | 查询运行中的任务状态与进程内任务记录 |
 
 敏感 API 使用 `Authorization: Bearer <token>`；Session Token 由主密钥派生的 HMAC-SHA256 密钥签名，默认 12 小时过期。内嵌控制台将 Session Token 保存在当前标签页的 `sessionStorage`。
 

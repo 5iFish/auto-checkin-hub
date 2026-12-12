@@ -13,7 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 var ErrVersionConflict = errors.New("stale credential version")
 
@@ -84,6 +84,11 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	defer func() { _ = tx.Rollback() }()
 	for _, statement := range schemaV1 {
 		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("apply schema migration 1: %w", err)
+		}
+	}
+	for _, statement := range schemaV2 {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
 			return fmt.Errorf("apply schema migration %d: %w", schemaVersion, err)
 		}
 	}
@@ -94,6 +99,18 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("commit schema migration: %w", err)
 	}
 	return nil
+}
+
+var schemaV2 = []string{
+	`ALTER TABLE accounts ADD COLUMN auth_mode TEXT NOT NULL DEFAULT 'token'`,
+	`ALTER TABLE accounts ADD COLUMN checkin_mode TEXT NOT NULL DEFAULT 'api'`,
+	`ALTER TABLE accounts ADD COLUMN checkin_at TEXT NOT NULL DEFAULT '09:00'`,
+	`ALTER TABLE accounts ADD COLUMN jitter_minutes INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE accounts ADD COLUMN timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai'`,
+	`ALTER TABLE accounts ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'`,
+	`ALTER TABLE accounts ADD COLUMN last_error TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE accounts ADD COLUMN last_checkin_at TEXT`,
+	`ALTER TABLE accounts ADD COLUMN planned_at TEXT`,
 }
 
 var schemaV1 = []string{
