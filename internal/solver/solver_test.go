@@ -1,0 +1,335 @@
+package solver
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/5iFish/auto-checkin-hub/internal/browser"
+	"github.com/5iFish/auto-checkin-hub/internal/llm"
+	"github.com/5iFish/auto-checkin-hub/internal/provider"
+	"github.com/5iFish/auto-checkin-hub/internal/storage"
+)
+
+type fakeFactory struct {
+	opens []browser.OpenOptions
+	make  func(int) (browser.Session, error)
+}
+
+func (f *fakeFactory) Open(ctx context.Context, o browser.OpenOptions) (browser.Session, error) {
+	f.opens = append(f.opens, o)
+	return f.make(len(f.opens))
+}
+
+type fakeSession struct {
+	state   browser.State
+	actions []llm.Decision
+	fills   []browser.LoginInput
+	cookies []browser.Cookie
+	closed  bool
+	observe func(*fakeSession) browser.State
+	execute func(*fakeSession, llm.Decision) error
+	fill    func(*fakeSession, browser.LoginInput)
+}
+
+func (f *fakeSession) Navigate(ctx context.Context, u string) error             { f.state.URL = u; return nil }
+func (f *fakeSession) SetCookies(ctx context.Context, c []browser.Cookie) error { return nil }
+func (f *fakeSession) Observe(ctx context.Context, g browser.Goal) (browser.State, error) {
+	if f.observe != nil {
+		return f.observe(f), nil
+	}
+	return f.state, nil
+}
+func (f *fakeSession) Snapshot(ctx context.Context) (browser.Snapshot, error) {
+	return browser.Snapshot{Image: []byte("sanitized-image"), MIMEType: "image/png", Width: 800, Height: 600, Marks: []llm.ElementMark{{ID: 1, X: 100, Y: 100, Width: 50, Height: 50, Tag: "button", Text: "confirm"}}}, nil
+}
+func (f *fakeSession) Execute(ctx context.Context, d llm.Decision) error {
+	f.actions = append(f.actions, d)
+	if f.execute != nil {
+		return f.execute(f, d)
+	}
+	f.state.Completed = true
+	return nil
+}
+func (f *fakeSession) FillLogin(ctx context.Context, in browser.LoginInput) (bool, error) {
+	f.fills = append(f.fills, in)
+	if f.fill != nil {
+		f.fill(f, in)
+	}
+	return true, nil
+}
+func (f *fakeSession) Cookies(ctx context.Context, urls []string) ([]browser.Cookie, error) {
+	if len(urls) == 1 && strings.Contains(urls[0], "site.test") {
+		return []browser.Cookie{{Name: "session", Value: "site-cookie", Domain: "site.test", Path: "/"}}, nil
+	}
+	return f.cookies, nil
+}
+func (f *fakeSession) Close() error { f.closed = true; return nil }
+
+func testStore(t *testing.T) (*storage.Store, int64) {
+	t.Helper()
+	vault, err := storage.NewVault(bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(t.TempDir(), vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	id, err := store.CreateAccount(context.Background(), "solver", "newapi", "https://site.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store, id
+}
+func baseAccess(id int64, kind string) Access {
+	return Access{AccountID: id, ProfileKey: "account:1", AllowedOrigins: []string{"https://site.test", "https://identity.test"}, Goal: browser.Goal{Kind: kind}}
+}
+func makeSolver(t *testing.T, factory browser.Factory, vision Vision, store *storage.Store, access Access, alter func(*Options)) *Solver {
+	t.Helper()
+	options := Options{Browser: factory, Vision: vision, Store: store, PassiveChecks: 1, PollInterval: time.Millisecond, MaxSteps: 4, Now: func() time.Time { return time.Unix(59, 0) }, Sleep: func(context.Context, time.Duration) error { return nil }, Resolve: func(context.Context, provider.ChallengeRequest) (Access, error) { return access, nil }}
+	if alter != nil {
+		alter(&options)
+	}
+	s, err := New(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+func visionServer(t *testing.T, handler func(http.ResponseWriter, *http.Request)) *llm.Client {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(handler))
+	t.Cleanup(server.Close)
+	c, err := llm.NewClient([]llm.Provider{{Name: "mock-vision", BaseURL: server.URL, Model: "vision", Enabled: true}}, llm.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+func answer(w http.ResponseWriter, decision string) {
+	_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": decision}}}})
+}
+
+func TestL2PassThroughNoVisionAndAudit(t *testing.T) {
+	store, id := testStore(t)
+	session := &fakeSession{state: browser.State{Completed: true}}
+	factory := &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}
+	var calls atomic.Int32
+	vision := visionServer(t, func(w http.ResponseWriter, r *http.Request) { calls.Add(1); answer(w, `{"action":"failed"}`) })
+	s := makeSolver(t, factory, vision, store, baseAccess(id, "waf"), nil)
+	result, err := s.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeWAF, URL: "https://site.test"})
+	if err != nil || result.Cookies["session"] != "site-cookie" || calls.Load() != 0 || !session.closed {
+		t.Fatalf("%+v %v calls=%d closed=%v", result, err, calls.Load(), session.closed)
+	}
+	traces, err := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
+	if err != nil || len(traces) != 1 || traces[0].Metadata["action"] != "passive" {
+		t.Fatalf("%+v %v", traces, err)
+	}
+}
+
+func TestL3VisualActionsAndSanitizedAudit(t *testing.T) {
+	for _, action := range []string{`{"action":"click_mark","mark_id":1,"reason":"sensitive-reason"}`, `{"action":"drag","x":100,"y":100,"x2":300,"y2":100}`, `{"action":"type","mark_id":1,"text":"captcha-word"}`} {
+		t.Run(action, func(t *testing.T) {
+			store, id := testStore(t)
+			session := &fakeSession{state: browser.State{Challenge: true, Token: "challenge-token"}}
+			factory := &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}
+			vision := visionServer(t, func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				for _, secret := range []string{"request-secret", "local-password", "totp-secret"} {
+					if strings.Contains(string(raw), secret) {
+						t.Errorf("模型收到敏感信息 %s", secret)
+					}
+				}
+				answer(w, action)
+			})
+			access := baseAccess(id, "turnstile")
+			access.Logins = []Login{{Input: browser.LoginInput{Origin: "https://identity.test", Password: "local-password"}, TOTPSecret: "totp-secret"}}
+			s := makeSolver(t, factory, vision, store, access, func(o *Options) { o.SaveScreenshots = true })
+			result, err := s.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeTurnstile, URL: "https://site.test", PageText: "request-secret", Metadata: map[string]string{"password": "request-secret"}})
+			if err != nil || result.Token != "challenge-token" || len(session.actions) != 1 {
+				t.Fatalf("%+v %v %+v", result, err, session.actions)
+			}
+			traces, err := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, _ := json.Marshal(traces)
+			if strings.Contains(string(raw), "sensitive-reason") || strings.Contains(string(raw), "captcha-word") {
+				t.Fatal("审计保存模型自由文本")
+			}
+			found := false
+			for _, tr := range traces {
+				if len(tr.Evidence) > 0 {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatal("缺少脱敏截图证据")
+			}
+		})
+	}
+}
+
+func TestOAuthLocalLoginTOTPAndCookieSeparation(t *testing.T) {
+	store, id := testStore(t)
+	session := &fakeSession{state: browser.State{LoginRequired: true}, cookies: []browser.Cookie{{Name: "session", Value: "rotated-idp", Domain: "identity.test"}, {Name: "session", Value: "site-cookie", Domain: "site.test"}}}
+	session.fill = func(f *fakeSession, input browser.LoginInput) {
+		if input.Password != "" {
+			f.state.LoginRequired = false
+			f.state.TOTPRequired = true
+		} else {
+			if input.OTP != "287082" {
+				t.Errorf("TOTP=%q", input.OTP)
+			}
+			f.state.TOTPRequired = false
+		}
+	}
+	session.execute = func(f *fakeSession, d llm.Decision) error {
+		f.state.Completed = true
+		f.state.Code = "oauth-code"
+		f.state.Token = "site-token"
+		f.state.URL = "https://site.test/callback?state=expected&code=oauth-code"
+		return nil
+	}
+	factory := &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}
+	vision := visionServer(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		for _, secret := range []string{"private-password", "287082", "GEZDGNBV", "oauth-code"} {
+			if bytes.Contains(raw, []byte(secret)) {
+				t.Errorf("模型收到凭据 %s", secret)
+			}
+		}
+		answer(w, `{"action":"click_mark","mark_id":1}`)
+	})
+	access := baseAccess(id, "oauth")
+	access.Goal.CallbackURL = "https://site.test/callback"
+	access.Goal.OAuthState = "expected"
+	access.Logins = []Login{{Input: browser.LoginInput{Origin: "https://identity.test", Username: "user", Password: "private-password"}, TOTPSecret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"}}
+	persisted := false
+	s := makeSolver(t, factory, vision, store, access, func(o *Options) {
+		o.Persist = func(ctx context.Context, a Access, r Result) error {
+			persisted = true
+			if len(r.Cookies) != 2 {
+				t.Errorf("缺少第三方 Cookie")
+			}
+			return nil
+		}
+	})
+	result, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeOAuth, URL: "https://identity.test/login"})
+	if err != nil || len(session.fills) != 2 || !persisted || result.Solution.Code != "oauth-code" || result.SiteToken != "site-token" || result.Solution.Token != "" || result.Solution.Cookies["session"] != "site-cookie" {
+		t.Fatalf("%+v %v fills=%+v", result, err, session.fills)
+	}
+}
+
+func TestL4ModelAndProxyFailover(t *testing.T) {
+	store, id := testStore(t)
+	ctx := context.Background()
+	firstID, err := store.CreateProxy(ctx, storage.Proxy{Name: "one", URL: "http://127.0.0.1:9001", AccountID: id, Enabled: true, Priority: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.CreateProxy(ctx, storage.Proxy{Name: "two", URL: "http://127.0.0.1:9002", Enabled: true, Priority: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
+	defer primary.Close()
+	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { answer(w, `{"action":"click_mark","mark_id":1}`) }))
+	defer backup.Close()
+	vision, err := llm.NewClient([]llm.Provider{{Name: "primary", BaseURL: primary.URL, Model: "x", Enabled: true, Priority: 1}, {Name: "backup", BaseURL: backup.URL, Model: "x", Enabled: true, Priority: 2}}, llm.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := &fakeSession{}
+	factory := &fakeFactory{make: func(round int) (browser.Session, error) {
+		if round == 1 {
+			return nil, errors.New("proxy down with secret password")
+		}
+		return session, nil
+	}}
+	s := makeSolver(t, factory, vision, store, baseAccess(id, "turnstile"), nil)
+	if _, err := s.Solve(ctx, provider.ChallengeRequest{Type: provider.ChallengeTurnstile, URL: "https://site.test"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(factory.opens) != 2 || factory.opens[0].Proxy.URL == factory.opens[1].Proxy.URL {
+		t.Fatal("代理未切换")
+	}
+	first, err := store.GetProxy(ctx, firstID)
+	if err != nil || first.FailureCount != 1 {
+		t.Fatalf("%+v %v", first, err)
+	}
+	traces, err := store.ListChallengeTraces(ctx, id, time.Time{}, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, tr := range traces {
+		if tr.Metadata["model"] == "backup" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("审计未记录备用模型")
+	}
+}
+
+func TestFalseDoneIsNotSuccessAndBudgetBound(t *testing.T) {
+	session := &fakeSession{}
+	factory := &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}
+	var calls atomic.Int32
+	vision := visionServer(t, func(w http.ResponseWriter, r *http.Request) { calls.Add(1); answer(w, `{"action":"done"}`) })
+	s := makeSolver(t, factory, vision, nil, baseAccess(0, "turnstile"), func(o *Options) { o.MaxSteps = 3 })
+	if _, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test"}); err == nil {
+		t.Fatal("错误相信模型 done")
+	}
+	if calls.Load() != 3 || !session.closed {
+		t.Fatalf("calls=%d closed=%v", calls.Load(), session.closed)
+	}
+}
+
+func TestBrowserActionRequiresResponseAndCancellation(t *testing.T) {
+	session := &fakeSession{}
+	factory := &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}
+	a := baseAccess(0, "browser_action")
+	s := makeSolver(t, factory, nil, nil, a, nil)
+	if _, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test"}); err == nil {
+		t.Fatal("网页签到未要求响应确认")
+	}
+	a.Goal.ResponseURL = "https://site.test/check"
+	a.Goal.ResponseSuccessKey = "success"
+	s = makeSolver(t, factory, nil, nil, a, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.Solve(ctx, provider.ChallengeRequest{URL: "https://site.test"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestActionBoundary(t *testing.T) {
+	snapshot := browser.Snapshot{Width: 100, Height: 100, Marks: []llm.ElementMark{{ID: 1}}}
+	for _, d := range []llm.Decision{{Action: llm.ActionClick, X: 100}, {Action: llm.ActionDrag, X2: 200}, {Action: llm.ActionClickMark, MarkID: 2}} {
+		if err := validateAction(d, snapshot); err == nil {
+			t.Errorf("接受了 %+v", d)
+		}
+	}
+	if got := CookieHeader([]browser.Cookie{{Name: "session", Value: "good", Domain: "site.test"}, {Name: "session", Value: "evil", Domain: "identity.test"}}, "https://site.test"); got != "session=good" {
+		t.Fatal(got)
+	}
+}
+
+func ExampleNew() {
+	_, err := New(Options{})
+	fmt.Println(err != nil)
+	// Output: true
+}

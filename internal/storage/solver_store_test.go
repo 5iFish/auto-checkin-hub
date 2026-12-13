@@ -1,0 +1,264 @@
+package storage
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestSolverStorageRejectsTamperingAndInvalidInputs(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	if _, err := store.CreateLLMProvider(ctx, LLMProvider{}); err == nil {
+		t.Fatal("空模型")
+	}
+	if _, err := store.CreateLLMProvider(ctx, LLMProvider{Name: "bad", ProviderType: "openai", Config: map[string]any{"api_key": "plaintext"}}); err == nil {
+		t.Fatal("明文密钥配置")
+	}
+	if err := store.UpdateLLMProvider(ctx, LLMProvider{}); err == nil {
+		t.Fatal("非法更新")
+	}
+	if err := store.DeleteLLMProvider(ctx, 999); err != sql.ErrNoRows {
+		t.Fatalf("%v", err)
+	}
+	for _, raw := range []string{"file:///x", "http://proxy/?password=secret", "http://proxy/path"} {
+		if _, err := store.CreateProxy(ctx, Proxy{Name: "invalid", URL: raw}); err == nil {
+			t.Fatal("非法代理", raw)
+		}
+	}
+	if err := store.UpdateProxy(ctx, Proxy{}); err == nil {
+		t.Fatal("非法代理更新")
+	}
+	if err := store.DeleteProxy(ctx, 999); err != sql.ErrNoRows {
+		t.Fatalf("%v", err)
+	}
+	if err := store.ReportProxyResult(ctx, 999, false); err != sql.ErrNoRows {
+		t.Fatalf("%v", err)
+	}
+	if _, err := store.SelectProxy(ctx, 0); err != sql.ErrNoRows {
+		t.Fatalf("%v", err)
+	}
+	a, err := store.CreateLLMProvider(ctx, LLMProvider{Name: "a", ProviderType: "openai", APIKey: "key-a", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := store.CreateLLMProvider(ctx, LLMProvider{Name: "b", ProviderType: "openai", APIKey: "key-b", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `UPDATE llm_providers SET secret_ciphertext=(SELECT secret_ciphertext FROM llm_providers WHERE id=?) WHERE id=?`, a, b); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetLLMProvider(ctx, b, true); err == nil {
+		t.Fatal("AAD 未阻止跨行密文替换")
+	}
+	p, err := store.CreateProxy(ctx, Proxy{Name: "p", URL: "http://proxy:80", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `UPDATE proxies SET auth_ciphertext=X'00' WHERE id=?`, p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetProxy(ctx, p); err == nil {
+		t.Fatal("损坏代理密文被接受")
+	}
+	if _, err := store.SaveChallengeTrace(ctx, ChallengeTrace{}); err == nil {
+		t.Fatal("空审计")
+	}
+}
+
+func TestTraceSupportsSQLiteDefaultTimeFormat(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	if _, err := store.DB().ExecContext(ctx, `INSERT INTO challenge_traces(challenge_type,status) VALUES ('legacy','done')`); err != nil {
+		t.Fatal(err)
+	}
+	traces, err := store.ListChallengeTraces(ctx, 0, time.Now().Add(-time.Hour), 0)
+	if err != nil || len(traces) != 1 {
+		t.Fatalf("%+v %v", traces, err)
+	}
+	if traces[0].CreatedAt.IsZero() {
+		t.Fatal("SQLite 默认时间未解析")
+	}
+}
+
+func TestLLMProviderCRUDMasksAndEncryptsAPIKey(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	firstID, err := store.CreateLLMProvider(ctx, LLMProvider{
+		Name: "backup", ProviderType: "openai-compatible", APIKey: "sk-test-secret-value",
+		Priority: 20, Enabled: true, Config: map[string]any{"base_url": "https://llm.example/v1", "model": "vision-a"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	primaryID, err := store.CreateLLMProvider(ctx, LLMProvider{
+		Name: "primary", ProviderType: "openai-compatible", APIKey: "key-primary", Priority: 1, Enabled: true,
+		Config: map[string]any{"base_url": "https://llm.example/v1", "model": "vision-b"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ciphertext, config string
+	if err := store.DB().QueryRowContext(ctx, `SELECT CAST(secret_ciphertext AS TEXT), config_json FROM llm_providers WHERE id = ?`, firstID).Scan(&ciphertext, &config); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(ciphertext, "sk-test-secret-value") || strings.Contains(config, "sk-test-secret-value") || strings.Contains(config, "api_key") {
+		t.Fatalf("secret leaked to plaintext storage: cipher=%q config=%q", ciphertext, config)
+	}
+	masked, err := store.GetLLMProvider(ctx, firstID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if masked.APIKey != "" || masked.MaskedAPIKey != "***alue" {
+		t.Fatalf("unexpected masked provider: %#v", masked)
+	}
+	revealed, err := store.GetLLMProvider(ctx, firstID, true)
+	if err != nil || revealed.APIKey != "sk-test-secret-value" {
+		t.Fatalf("secret decryption failed: %#v, %v", revealed, err)
+	}
+	all, err := store.ListLLMProviders(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 2 || all[0].ID != primaryID || all[1].ID != firstID {
+		t.Fatalf("providers were not priority-sorted: %#v", all)
+	}
+	enabled, err := store.ListEnabledLLMProviders(ctx)
+	if err != nil || len(enabled) != 2 || enabled[0].APIKey != "key-primary" {
+		t.Fatalf("enabled provider retrieval failed: %#v, %v", enabled, err)
+	}
+	updated := revealed
+	updated.Name = "backup-v2"
+	updated.APIKey = "rotated-secret"
+	updated.Priority = 0
+	if err := store.UpdateLLMProvider(ctx, updated); err != nil {
+		t.Fatal(err)
+	}
+	after, err := store.GetLLMProvider(ctx, firstID, true)
+	if err != nil || after.APIKey != "rotated-secret" || after.Version != 2 {
+		t.Fatalf("provider update failed: %#v, %v", after, err)
+	}
+	if err := store.DeleteLLMProvider(ctx, primaryID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetLLMProvider(ctx, primaryID); err == nil {
+		t.Fatal("deleted provider still exists")
+	}
+}
+
+func TestProxyCRUDEncryptionSelectionAndHealth(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	accountID, err := store.CreateAccount(ctx, "proxy-account", "newapi", "https://site.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	accountProxyID, err := store.CreateProxy(ctx, Proxy{
+		Name: "account", URL: "http://proxyuser:proxypass@127.0.0.1:9000", AccountID: accountID,
+		Priority: 1, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultID, err := store.CreateProxy(ctx, Proxy{
+		Name: "default", URL: "socks5://default-user:default-pass@127.0.0.1:9001", Priority: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawURL string
+	var ciphertext []byte
+	if err := store.DB().QueryRowContext(ctx, `SELECT proxy_url, auth_ciphertext FROM proxies WHERE id = ?`, accountProxyID).Scan(&rawURL, &ciphertext); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(rawURL, "proxyuser") || bytes.Contains(ciphertext, []byte("proxypass")) || bytes.Contains(ciphertext, []byte("proxyuser")) {
+		t.Fatalf("proxy credentials were not isolated/encrypted: URL=%q ciphertext=%q", rawURL, ciphertext)
+	}
+	proxy, err := store.SelectProxy(ctx, accountID)
+	if err != nil || proxy.ID != accountProxyID || proxy.Username != "proxyuser" || proxy.Password != "proxypass" {
+		t.Fatalf("account proxy selection failed: %#v, %v", proxy, err)
+	}
+	for i := 0; i < proxyFailureThreshold; i++ {
+		if err := store.ReportProxyResult(ctx, accountProxyID, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	proxy, err = store.GetProxy(ctx, accountProxyID)
+	if err != nil || proxy.Healthy || proxy.FailureCount != proxyFailureThreshold {
+		t.Fatalf("proxy failure health was not updated: %#v, %v", proxy, err)
+	}
+	fallback, err := store.SelectProxy(ctx, accountID)
+	if err != nil || fallback.ID != defaultID {
+		t.Fatalf("default proxy was not selected after account proxy failure: %#v, %v", fallback, err)
+	}
+	if err := store.ReportProxyResult(ctx, accountProxyID, true); err != nil {
+		t.Fatal(err)
+	}
+	proxy, err = store.GetProxy(ctx, accountProxyID)
+	if err != nil || !proxy.Healthy || proxy.FailureCount != 0 {
+		t.Fatalf("proxy success did not restore health: %#v, %v", proxy, err)
+	}
+	proxy.Name = "account-updated"
+	if err := store.UpdateProxy(ctx, proxy); err != nil {
+		t.Fatal(err)
+	}
+	if updated, err := store.GetProxy(ctx, accountProxyID); err != nil || updated.Name != "account-updated" {
+		t.Fatalf("proxy update failed: %#v, %v", updated, err)
+	}
+	if err := store.DeleteProxy(ctx, defaultID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestChallengeTraceEncryptedEvidenceQueryAndRetention(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	accountID, err := store.CreateAccount(ctx, "trace-account", "newapi", "https://site.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, time.January, 10, 12, 0, 0, 0, time.UTC)
+	traceID, err := store.SaveChallengeTrace(ctx, ChallengeTrace{
+		AccountID: accountID, ChallengeType: "visual", Status: "step", CreatedAt: now,
+		Metadata: map[string]any{"action": "click_mark", "model": "vision-test", "duration_ms": 42}, Evidence: []byte("mock screenshot evidence"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var encrypted []byte
+	if err := store.DB().QueryRowContext(ctx, `SELECT evidence_ciphertext FROM challenge_traces WHERE id = ?`, traceID).Scan(&encrypted); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(encrypted, []byte("mock screenshot evidence")) {
+		t.Fatal("challenge evidence is stored in plaintext")
+	}
+	traces, err := store.ListChallengeTraces(ctx, accountID, now.Add(-time.Hour), 10)
+	if err != nil || len(traces) != 1 || traces[0].ID != traceID || string(traces[0].Evidence) != "mock screenshot evidence" || traces[0].Metadata["action"] != "click_mark" {
+		t.Fatalf("trace readback failed: %#v, %v", traces, err)
+	}
+	if _, err := store.SaveChallengeTrace(ctx, ChallengeTrace{AccountID: accountID, ChallengeType: "old", Status: "done", CreatedAt: now.Add(-8 * 24 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveChallengeTrace(ctx, ChallengeTrace{AccountID: accountID, ChallengeType: "new", Status: "done", CreatedAt: now.Add(-6 * 24 * time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := store.CleanupChallengeTraces(ctx, now)
+	if err != nil || deleted != 1 {
+		t.Fatalf("cleanup deleted %d rows, err=%v; want one", deleted, err)
+	}
+	remaining, err := store.ListChallengeTraces(ctx, accountID, time.Time{}, 10)
+	if err != nil || len(remaining) != 2 {
+		t.Fatalf("unexpected traces after cleanup: %#v, %v", remaining, err)
+	}
+	var count int
+	if err := store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM challenge_traces WHERE challenge_type = 'old'`).Scan(&count); err != nil && err != sql.ErrNoRows {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("expired trace remains: count=%d", count)
+	}
+}
