@@ -61,11 +61,15 @@ func (p *Provider) checkInByAPI(ctx context.Context, session provider.Session) (
 		}
 		paths = []string{custom}
 	}
+	var lastTransportErr error
 	for _, path := range paths {
 		before, response, err := p.authorizedRequest(ctx, session, http.MethodGet, path, nil)
 		if err != nil {
 			if alreadyCheckedError(err) {
 				return alreadyCheckedIn(), nil
+			}
+			if isChallengeError(err) {
+				return provider.CheckInResult{}, err
 			}
 			if statusCode(err, response) == http.StatusMethodNotAllowed || statusCode(err, response) == http.StatusNotFound {
 				// Gin 的 POST-only 路由可能对 GET 返回 404；先尝试独立状态接口，再使用本地日期防重。
@@ -77,6 +81,12 @@ func (p *Provider) checkInByAPI(ctx context.Context, session provider.Session) (
 				continue
 			}
 			if err != nil {
+				// 候选路径只是猜测：某个端点超时或连接中断时继续尝试其余路径，
+				// 否则一个挂起的路由会掩盖后面真正可用的签到接口。
+				if response == nil && ctx.Err() == nil {
+					lastTransportErr = err
+					continue
+				}
 				return provider.CheckInResult{}, err
 			}
 		}
@@ -109,6 +119,9 @@ func (p *Provider) checkInByAPI(ctx context.Context, session provider.Session) (
 		}
 		reward := lookup(result, "reward", "reward_amount", "quota_awarded", "amount", "credits")
 		return provider.CheckInResult{Succeeded: true, Message: "check-in succeeded", Reward: formatBalance(reward), CheckedAt: time.Now().UTC()}, nil
+	}
+	if lastTransportErr != nil {
+		return provider.CheckInResult{}, lastTransportErr
 	}
 	return provider.CheckInResult{}, errors.New("no supported Sub2API check-in endpoint; configure checkin_path, login or browser_action")
 }

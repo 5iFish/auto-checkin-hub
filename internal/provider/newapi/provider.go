@@ -1,6 +1,7 @@
 package newapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -97,15 +98,44 @@ func (p *Provider) GetProfile(ctx context.Context, session provider.Session) (pr
 }
 
 type wireUser struct {
-	ID            int64  `json:"id"`
-	Username      string `json:"username"`
-	Email         string `json:"email"`
-	Quota         int64  `json:"quota"`
-	UsedQuota     int64  `json:"used_quota"`
-	LastLoginTime int64  `json:"last_login_time"`
-	Setting       struct {
-		AllowanceDate string `json:"allowance_date"`
-	} `json:"setting"`
+	ID            int64       `json:"id"`
+	Username      string      `json:"username"`
+	Email         string      `json:"email"`
+	Quota         int64       `json:"quota"`
+	UsedQuota     int64       `json:"used_quota"`
+	LastLoginTime int64       `json:"last_login_time"`
+	Setting       wireSetting `json:"setting"`
+}
+
+// wireSetting accepts both the object form used by some NewAPI forks and the
+// JSON-encoded string form returned by the upstream deployment. An opaque or
+// empty value must not invalidate the whole user profile.
+type wireSetting struct {
+	AllowanceDate string `json:"allowance_date"`
+}
+
+func (s *wireSetting) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var encoded string
+		if err := json.Unmarshal(trimmed, &encoded); err != nil {
+			return nil
+		}
+		trimmed = bytes.TrimSpace([]byte(encoded))
+		if len(trimmed) == 0 {
+			return nil
+		}
+	}
+	type plain wireSetting
+	var value plain
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return nil
+	}
+	*s = wireSetting(value)
+	return nil
 }
 
 func (p *Provider) CheckIn(ctx context.Context, session provider.Session) (provider.CheckInResult, error) {

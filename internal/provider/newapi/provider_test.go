@@ -69,6 +69,59 @@ func TestProbeAndPATProfileIdentity(t *testing.T) {
 	}
 }
 
+func TestProfileAcceptsJSONEncodedSettingString(t *testing.T) {
+	today := time.Now().In(mustTimezone(t, "Asia/Shanghai")).Format("2006-01-02")
+	encodedSetting := fmt.Sprintf(`{"allowance_date":"%s"}`, today)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/user/self" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, envelopeJSON(map[string]any{
+			"id": 42, "username": "alice", "quota": 1230000, "used_quota": 400000,
+			"last_login_time": time.Now().Unix(), "setting": encodedSetting,
+		}))
+	}))
+	defer server.Close()
+	p := New(server.Client())
+	session := testSession(server.URL, provider.Credentials{
+		"access_token": []byte("pat-secret"), "user_id": []byte("42"), "checkin_mode": []byte("login"),
+	})
+	session.Account.Timezone = "Asia/Shanghai"
+	profile, err := p.GetProfile(context.Background(), session)
+	if err != nil {
+		t.Fatalf("encoded setting string must not invalidate the profile: %v", err)
+	}
+	if profile.UserID != "42" || profile.Username != "alice" {
+		t.Fatalf("unexpected profile: %+v", profile)
+	}
+	result, err := p.CheckIn(context.Background(), session)
+	if err != nil || !result.Succeeded || result.Message != "already checked in today" {
+		t.Fatalf("same-day allowance from encoded setting should be detected: result=%+v err=%v", result, err)
+	}
+}
+
+func TestProfileAcceptsEmptySettingString(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/user/self" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, envelopeJSON(map[string]any{"id": 7, "username": "bob", "quota": 10, "used_quota": 2, "setting": ""}))
+	}))
+	defer server.Close()
+	p := New(server.Client())
+	profile, err := p.GetProfile(context.Background(), testSession(server.URL, provider.Credentials{
+		"access_token": []byte("pat-secret"), "user_id": []byte("7"),
+	}))
+	if err != nil {
+		t.Fatalf("empty setting string must not invalidate the profile: %v", err)
+	}
+	if profile.UserID != "7" || profile.Username != "bob" {
+		t.Fatalf("unexpected profile: %+v", profile)
+	}
+}
+
 func TestStandardCheckInChecksBeforePosting(t *testing.T) {
 	posts := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

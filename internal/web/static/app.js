@@ -84,7 +84,7 @@
 
     const facts = document.createElement("div");
     facts.className = "account-facts";
-    const user = account.profile?.username || "尚未刷新";
+    const user = account.profile ? (account.profile.username || account.profile.email || "用户信息未知") : "尚未刷新";
     const balance = account.profile?.balance ? `${account.profile.balance} ${account.site_type === "sub2api" ? "USD" : "配额"}` : "—";
     const checkin = account.last_checkin_at ? new Date(account.last_checkin_at).toLocaleString() : "尚无记录";
     const subscription = account.profile?.metadata || {};
