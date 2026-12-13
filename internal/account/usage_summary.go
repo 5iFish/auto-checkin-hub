@@ -309,7 +309,7 @@ func (s *Service) UsageSummary(ctx context.Context, window string, forceRefresh 
 }
 
 func (s *Service) collectAccountUsageSummary(ctx context.Context, acc storage.Account, query provider.UsageWindowQuery) (result provider.SiteUsageSummary, resultErr error) {
-	accountCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	accountCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 
 	// Every upstream usage request MUST go through the account-bound proxy when configured.

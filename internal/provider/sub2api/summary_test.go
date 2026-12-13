@@ -133,3 +133,75 @@ func TestSub2APIUsageSummaryLegacyFallback(t *testing.T) {
 		t.Fatalf("expected 2 daily buckets, got %+v", summary.Series)
 	}
 }
+
+func TestSub2APIUsageSummaryDedicatedEndpointsAndForbiddenErrors(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	start := now.Add(-7 * 24 * time.Hour)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/usage/dashboard/snapshot-v2":
+			http.Error(w, "gateway timeout", http.StatusGatewayTimeout)
+		case "/api/v1/usage/dashboard/stats":
+			// Sub2API /dashboard/stats returns all-time totals; window-scoped /dashboard/models must take precedence.
+			reply(w, map[string]any{
+				"total_requests":              99999,
+				"total_input_tokens":          999999999,
+				"total_output_tokens":         99999999,
+				"total_cache_creation_tokens": 0,
+				"total_cache_read_tokens":     888888888,
+				"total_tokens":                1988888886,
+				"total_actual_cost":           999.99,
+			})
+		case "/api/v1/usage/dashboard/models":
+			reply(w, map[string]any{
+				"models": []any{
+					map[string]any{
+						"model": "gpt-6-astra", "requests": 2084,
+						"input_tokens": 45000000, "output_tokens": 1500000,
+						"cache_read_tokens": 340000000, "total_tokens": 386500000, "actual_cost": 12.34,
+					},
+				},
+			})
+		case "/api/v1/usage/dashboard/trend":
+			reply(w, map[string]any{
+				"trend": []any{
+					map[string]any{
+						"date": now.Format("2006-01-02"), "requests": 100,
+						"input_tokens": 1000000, "output_tokens": 50000,
+						"cache_read_tokens": 5000000, "total_tokens": 6050000, "actual_cost": 0.5,
+					},
+				},
+			})
+		case "/api/v1/usage/errors":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"code":403,"message":"Error requests view is disabled"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	p := New(server.Client())
+	session := testSession(server.URL, provider.Credentials{"access_token": []byte("tok")})
+	summary, err := p.GetUsageSummary(context.Background(), session, provider.UsageWindowQuery{
+		Window: "7d", Start: start.Unix(), End: now.Unix(), BucketSeconds: 86400, Timezone: "UTC", MaxPages: 5,
+	})
+	if err != nil {
+		t.Fatalf("dedicated endpoints fallback failed: %v", err)
+	}
+	if summary.Totals.Calls != 2084 || summary.Totals.CacheTokens != 340000000 || summary.Totals.PromptTokens != 385000000 || summary.Totals.CompletionTokens != 1500000 {
+		t.Fatalf("unexpected totals from total_* fields: %+v", summary.Totals)
+	}
+	if len(summary.Models) != 1 || summary.Models[0].Model != "gpt-6-astra" || len(summary.Series) != 1 {
+		t.Fatalf("unexpected models/series: models=%+v series=%+v", summary.Models, summary.Series)
+	}
+
+	// Verify 403 on /api/v1/usage/errors does not break GetUsageStats.
+	stats, err := p.GetUsageStats(context.Background(), session)
+	if err != nil {
+		t.Fatalf("403 on /api/v1/usage/errors must not fail GetUsageStats: %v", err)
+	}
+	if stats.Health == nil || len(stats.Health.Buckets) != 48 {
+		t.Fatalf("expected 48-bucket health struct: %+v", stats.Health)
+	}
+}

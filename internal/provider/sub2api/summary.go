@@ -33,10 +33,10 @@ func parseUsageMetrics(value any, single bool) parsedUsageMetrics {
 	if single && calls == 0 {
 		calls = 1
 	}
-	input := valueInt64(lookupShallow(object, "prompt_tokens", "input_tokens"))
-	output := valueInt64(lookupShallow(object, "completion_tokens", "output_tokens"))
-	cacheRead := valueInt64(lookupShallow(object, "cache_tokens", "cached_tokens", "cache_read_tokens", "cache_read_input_tokens"))
-	cacheCreate := valueInt64(lookupShallow(object, "cache_creation_tokens", "cache_creation_input_tokens"))
+	input := valueInt64(lookupShallow(object, "prompt_tokens", "input_tokens", "total_input_tokens"))
+	output := valueInt64(lookupShallow(object, "completion_tokens", "output_tokens", "total_output_tokens"))
+	cacheRead := valueInt64(lookupShallow(object, "cache_tokens", "cached_tokens", "cache_read_tokens", "cache_read_input_tokens", "total_cache_read_tokens"))
+	cacheCreate := valueInt64(lookupShallow(object, "cache_creation_tokens", "cache_creation_input_tokens", "total_cache_creation_tokens"))
 	total := valueInt64(lookupShallow(object, "total_tokens", "tokens", "token_count"))
 
 	prompt := input
@@ -211,7 +211,7 @@ func (p *Provider) GetUsageSummary(ctx context.Context, session provider.Session
 		}
 	}
 
-	// 1. Try snapshot-v2 first.
+	// 1. Try snapshot-v2 first; fall back to dedicated endpoints on non-auth/non-challenge errors.
 	if raw, res, err := p.authorizedRequest(ctx, session, http.MethodGet, "/api/v1/usage/dashboard/snapshot-v2?"+dashQuery.Encode(), nil); err == nil {
 		obj := decodeMap(raw)
 		if statsObj, ok := obj["stats"].(map[string]any); ok {
@@ -219,7 +219,7 @@ func (p *Provider) GetUsageSummary(ctx context.Context, session provider.Session
 			totals = metricsToTotals(m)
 			costKnown = m.HasCost || totals.TotalTokens == 0
 			hasTotals = true
-		} else if lookupShallow(obj, "total_tokens", "total_requests", "requests", "tokens", "input_tokens") != nil {
+		} else if lookupShallow(obj, "total_tokens", "total_requests", "requests", "tokens", "input_tokens", "total_input_tokens") != nil {
 			m := parseUsageMetrics(obj, false)
 			totals = metricsToTotals(m)
 			costKnown = m.HasCost || totals.TotalTokens == 0
@@ -233,7 +233,7 @@ func (p *Provider) GetUsageSummary(ctx context.Context, session provider.Session
 			hasTrend = true
 			parseTrend(rows)
 		}
-	} else if !unsupportedStatus(statusCode(err, res)) {
+	} else if isChallengeError(err) || statusCode(err, res) == http.StatusUnauthorized {
 		return provider.SiteUsageSummary{}, err
 	}
 
@@ -245,7 +245,7 @@ func (p *Provider) GetUsageSummary(ctx context.Context, session provider.Session
 			totals = metricsToTotals(m)
 			costKnown = m.HasCost || totals.TotalTokens == 0
 			hasTotals = true
-		} else if !unsupportedStatus(statusCode(err, res)) {
+		} else if isChallengeError(err) || statusCode(err, res) == http.StatusUnauthorized {
 			return provider.SiteUsageSummary{}, err
 		}
 	}
@@ -255,7 +255,7 @@ func (p *Provider) GetUsageSummary(ctx context.Context, session provider.Session
 			if extractModelList(lookupShallow(obj, "models", "items", "list")) {
 				hasModels = true
 			}
-		} else if !unsupportedStatus(statusCode(err, res)) {
+		} else if isChallengeError(err) || statusCode(err, res) == http.StatusUnauthorized {
 			return provider.SiteUsageSummary{}, err
 		}
 	}
@@ -267,13 +267,13 @@ func (p *Provider) GetUsageSummary(ctx context.Context, session provider.Session
 				hasTrend = true
 				parseTrend(rows)
 			}
-		} else if !unsupportedStatus(statusCode(err, res)) {
+		} else if isChallengeError(err) || statusCode(err, res) == http.StatusUnauthorized {
 			return provider.SiteUsageSummary{}, err
 		}
 	}
 
 	// 3. Legacy fallback: /api/v1/usage/stats
-	if !hasTotals {
+	if !hasTotals && !hasModels {
 		periodKey := map[string]string{"24h": "today", "7d": "week", "30d": "month"}[query.Window]
 		if periodKey == "" {
 			periodKey = "week"
@@ -295,13 +295,13 @@ func (p *Provider) GetUsageSummary(ctx context.Context, session provider.Session
 			if !hasModels && extractModelList(lookupShallow(obj, "models", "by_model")) {
 				hasModels = true
 			}
-		} else if !unsupportedStatus(statusCode(err, res)) {
+		} else if isChallengeError(err) || statusCode(err, res) == http.StatusUnauthorized {
 			return provider.SiteUsageSummary{}, err
 		}
 	}
 
-	// 4. Legacy / per-record fallback: /api/v1/usage when totals, models, or per-model trend are missing.
-	if !hasTotals || !hasModels || (!hasModelTrend && len(modelsMap) > 1) {
+	// 4. Legacy / per-record fallback: /api/v1/usage only when neither dashboard totals nor models were available.
+	if !hasTotals || !hasModels {
 		rows, supported, logTruncated, err := p.usageRowsBounded(ctx, session, "/api/v1/usage", startTime.UTC(), endTime.UTC(), maxPages)
 		if err != nil {
 			return provider.SiteUsageSummary{}, err
@@ -410,8 +410,11 @@ func (p *Provider) GetUsageSummary(ctx context.Context, session provider.Session
 		}
 	}
 
-	// Reconcile totals from models if stats endpoint was absent but models succeeded.
-	if !hasTotals && len(modelsMap) > 0 {
+	// Prefer window-scoped model aggregates over /dashboard/stats (which returns
+	// all-time account totals on Sub2API deployments) so account totals, model
+	// rankings, and KPIs stay strictly consistent within the requested window.
+	if hasModels {
+		totals = provider.UsageTotals{}
 		for _, m := range modelsMap {
 			totals.Calls += m.Calls
 			totals.PromptTokens += m.PromptTokens
@@ -420,6 +423,9 @@ func (p *Provider) GetUsageSummary(ctx context.Context, session provider.Session
 			totals.CacheTokens += m.CacheTokens
 			totals.CostUSD += m.CostUSD
 			totals.Quota += m.Quota
+		}
+		if len(modelsMap) == 0 {
+			costKnown = true
 		}
 		hasTotals = true
 	}
