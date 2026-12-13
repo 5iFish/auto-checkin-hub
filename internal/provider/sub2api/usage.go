@@ -23,19 +23,19 @@ func (p *Provider) GetUsageStats(ctx context.Context, session provider.Session) 
 	query := url.Values{"start_date": {now.Add(-30 * 24 * time.Hour).Format("2006-01-02")}, "end_date": {now.Format("2006-01-02")}, "timezone": {"UTC"}, "granularity": {"hour"}, "include_trend": {"true"}}
 	successCounts, errorCounts := make([]int64, 48), make([]int64, 48)
 	found, timed, explicitHealth := false, false, false
-	for _, path := range []string{"/api/v1/usage/dashboard/snapshot-v2", "/api/v1/usage/dashboard/stats"} {
+	for _, path := range []string{"/api/v1/usage/dashboard/snapshot-v2", "/api/v1/usage/dashboard/stats", "/api/v1/usage/dashboard/trend"} {
 		raw, response, err := p.authorizedRequest(ctx, session, http.MethodGet, path+"?"+query.Encode(), nil)
 		if err != nil {
-			if unsupportedStatus(statusCode(err, response)) {
-				continue
+			if isChallengeError(err) || statusCode(err, response) == http.StatusUnauthorized {
+				return stats, err
 			}
-			return stats, err
+			continue
 		}
 		object := decodeMap(raw)
 		if !found {
 			if periods, ok := explicitPeriods(object); ok {
 				stats.Last24Hours, stats.Last7Days, stats.Last30Days = periods[0], periods[1], periods[2]
-				found = true
+				timed, found = true, true
 			}
 		}
 		if !explicitHealth {
@@ -98,7 +98,11 @@ func (p *Provider) GetUsageStats(ctx context.Context, session provider.Session) 
 	}
 	rows, errorsSupported, err := p.usageRows(ctx, session, "/api/v1/usage/errors", now.Add(-24*time.Hour), now)
 	if err != nil {
-		return stats, err
+		if isChallengeError(err) || statusCode(err, nil) == http.StatusUnauthorized {
+			return stats, err
+		}
+		// Sites may disable the error-requests view (HTTP 403); keep already collected usage stats.
+		errorsSupported = false
 	}
 	if errorsSupported {
 		var periods [3]provider.UsagePeriod
@@ -117,6 +121,28 @@ func (p *Provider) GetUsageStats(ctx context.Context, session provider.Session) 
 			}
 		}
 	}
+	healthEnd := now.Unix()
+	healthStart := healthEnd - 48*1800
+	health := &provider.AccountHealth{
+		Start:    healthStart,
+		End:      healthEnd,
+		Buckets:  make([]provider.HealthBucket, 48),
+		Complete: timed || errorsSupported,
+		SyncedAt: now,
+	}
+	for i := 0; i < 48; i++ {
+		health.Buckets[i] = provider.HealthBucket{
+			Start:   healthStart + int64(i)*1800,
+			Success: successCounts[i],
+			Failed:  errorCounts[i],
+		}
+		health.Success += successCounts[i]
+		health.Failed += errorCounts[i]
+	}
+	if !health.Complete {
+		health.Error = "unsupported_site"
+	}
+	stats.Health = health
 	return stats, nil
 }
 

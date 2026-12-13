@@ -68,3 +68,6 @@ type ModelProvider interface {
 type UsageStatsProvider interface {
 	GetUsageStats(ctx context.Context, session Session) (UsageStats, error)
 }
+type UsageSummaryProvider interface {
+	GetUsageSummary(ctx context.Context, session Session, query UsageWindowQuery) (SiteUsageSummary, error)
+}
