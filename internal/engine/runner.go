@@ -219,6 +219,20 @@ func (r *Runner) execute(jobID string, account storage.Account) {
 		r.fail(jobID, account.ID, errors.New("provider unavailable"))
 		return
 	}
+	proxy, bound, err := r.store.AccountProxy(ctx, account.ID)
+	if err != nil {
+		r.fail(jobID, account.ID, err)
+		return
+	}
+	if bound {
+		transport, err := provider.NewProxyTransport(provider.ProxyConfig{URL: proxy.URL, Username: proxy.Username, Password: proxy.Password})
+		if err != nil {
+			r.fail(jobID, account.ID, err)
+			return
+		}
+		defer transport.CloseIdleConnections()
+		ctx = provider.ContextWithProxyTransport(ctx, transport)
+	}
 	snapshot, err := storage.LoadCredentialSnapshot(ctx, r.store, account.ID)
 	if err != nil {
 		r.fail(jobID, account.ID, errors.New("unable to read encrypted credentials"))
@@ -464,8 +478,30 @@ func defaultSleep(ctx context.Context, delay time.Duration) error {
 		return ctx.Err()
 	}
 }
+
+// nonSecretCredentialKeys are routing/display values. Redacting them corrupts
+// ordinary words in errors ("login", "github", "oauth") without protecting a
+// secret, so only actual credential material is replaced.
+var nonSecretCredentialKeys = map[string]bool{
+	"auth_mode":                  true,
+	"checkin_mode":               true,
+	"oauth_provider":             true,
+	"user_id":                    true,
+	"upstream_user_id":           true,
+	"access_expires_at":          true,
+	"last_checkin_date":          true,
+	"checkin_path":               true,
+	"checkin_page_path":          true,
+	"challenge_origin":           true,
+	"browser_action_baseline":    true,
+	"browser_action_baseline_at": true,
+}
+
 func redactMessage(message string, credentials provider.Credentials) string {
-	for _, value := range credentials {
+	for key, value := range credentials {
+		if nonSecretCredentialKeys[key] {
+			continue
+		}
 		if len(value) >= 3 {
 			message = strings.ReplaceAll(message, string(value), "[redacted]")
 		}

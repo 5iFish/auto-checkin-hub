@@ -40,6 +40,35 @@ func TestPostOnlyCheckinAndDuplicateError(t *testing.T) {
 	}
 }
 
+func TestHangingSpeculativeCheckinPathFallsThrough(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/user/checkin", "/api/v1/user/checkin/status", "/api/user/checkin":
+			http.NotFound(w, r)
+		case "/api/v1/checkin":
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("test server does not support hijacking")
+				return
+			}
+			conn, _, err := hijacker.Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+		case "/api/v1/users/checkin":
+			reply(w, map[string]any{"checked_in_today": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	session := testSession(server.URL, provider.Credentials{"access_token": []byte("token")})
+	result, err := New(server.Client()).CheckIn(context.Background(), session)
+	if err != nil || !result.Succeeded || result.Message != "already checked in today" {
+		t.Fatalf("an unreachable speculative path must not hide a later working endpoint: result=%+v err=%v", result, err)
+	}
+}
+
 func TestRefreshUnsupportedHTMLReloginAndInvalidRefreshFallback(t *testing.T) {
 	for _, status := range []int{200, 400, 401} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {

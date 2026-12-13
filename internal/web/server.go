@@ -352,12 +352,32 @@ func (s *Server) probeProvider(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		SiteType provider.SiteType `json:"site_type"`
 		BaseURL  string            `json:"base_url"`
+		ProxyID  int64             `json:"proxy_id"`
 	}
 	if err := decodeJSON(w, r, &in); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid probe request")
 		return
 	}
-	caps, err := s.accounts.Probe(r.Context(), in.SiteType, in.BaseURL)
+	ctx := r.Context()
+	if in.ProxyID > 0 {
+		proxy, err := s.store.GetProxy(ctx, in.ProxyID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "proxy not found")
+			return
+		}
+		if !proxy.Enabled {
+			writeError(w, http.StatusBadRequest, "proxy is disabled")
+			return
+		}
+		transport, err := provider.NewProxyTransport(provider.ProxyConfig{URL: proxy.URL, Username: proxy.Username, Password: proxy.Password})
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid proxy")
+			return
+		}
+		defer transport.CloseIdleConnections()
+		ctx = provider.ContextWithProxyTransport(ctx, transport)
+	}
+	caps, err := s.accounts.Probe(ctx, in.SiteType, in.BaseURL)
 	if err != nil {
 		writeAccountError(w, err)
 		return

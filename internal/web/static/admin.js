@@ -38,7 +38,7 @@
         const card = el('article', undefined, 'account-card');
         card.append(el('h3', `${item.name} · ${item.enabled ? '已启用' : '已停用'}`));
         const detail = kind === 'llm' ? `模型 ${item.config?.model || '未配置'} · ${item.config?.base_url || '未配置'} · 优先级 ${item.priority}`
-          : kind === 'proxies' ? `${item.url} · ${item.account_id ? `账号 #${item.account_id}` : '全局'} · 优先级 ${item.priority} · ${item.healthy ? '可用' : '连接失败，请检查'}（失败 ${item.failure_count} 次）`
+          : kind === 'proxies' ? `${item.url} · ${item.bound_accounts?.length ? `绑定账号 ${item.bound_accounts.join('、')}` : item.account_id ? `账号 #${item.account_id}` : '未绑定账号'} · 优先级 ${item.priority} · ${item.healthy ? '可用' : '连接失败，请检查'}（失败 ${item.failure_count} 次）`
             : `${item.type} · 敏感配置仅显示已配置状态`;
         card.append(el('p', detail, 'account-facts'));
         const actions = el('div', undefined, 'account-actions');

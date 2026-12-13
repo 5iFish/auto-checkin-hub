@@ -262,3 +262,48 @@ func TestChallengeTraceEncryptedEvidenceQueryAndRetention(t *testing.T) {
 		t.Fatalf("expired trace remains: count=%d", count)
 	}
 }
+
+func TestAccountProxyBindingIsAuthoritative(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	accountID, err := store.CreateAccount(ctx, "bound-account", "newapi", "https://site.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyID, err := store.CreateProxy(ctx, Proxy{Name: "bound", URL: "http://127.0.0.1:9000", Username: "user", Password: "pass", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateAccount(ctx, accountID, AccountInput{
+		Name: "bound-account", SiteType: "newapi", BaseURL: "https://site.example", Enabled: true,
+		AuthMode: "token", CheckInMode: "api", CheckInAt: "09:00", Timezone: "Asia/Shanghai", ProxyID: proxyID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	account, err := store.GetAccount(ctx, accountID)
+	if err != nil || account.ProxyID != proxyID || account.ProxyName != "bound" {
+		t.Fatalf("account proxy binding was not persisted: %+v %v", account, err)
+	}
+	proxy, bound, err := store.AccountProxy(ctx, accountID)
+	if err != nil || !bound || proxy.ID != proxyID || proxy.Username != "user" || proxy.Password != "pass" {
+		t.Fatalf("bound proxy lookup failed: %+v bound=%v err=%v", proxy, bound, err)
+	}
+	disabled := proxy
+	disabled.Enabled = false
+	if err := store.UpdateProxy(ctx, disabled); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.AccountProxy(ctx, accountID); err == nil {
+		t.Fatal("disabled bound proxy must fail instead of falling back")
+	}
+	if _, err := store.SelectProxy(ctx, accountID); err == nil {
+		t.Fatal("SelectProxy must not silently bypass a disabled bound proxy")
+	}
+	if err := store.DeleteProxy(ctx, proxyID); err != nil {
+		t.Fatal(err)
+	}
+	account, err = store.GetAccount(ctx, accountID)
+	if err != nil || account.ProxyID != 0 || account.ProxyName != "" {
+		t.Fatalf("deleting the proxy must clear the account binding: %+v %v", account, err)
+	}
+}

@@ -22,6 +22,8 @@ type Account struct {
 	CheckInAt     string     `json:"checkin_at"`
 	JitterMinutes int        `json:"jitter_minutes"`
 	Timezone      string     `json:"timezone"`
+	ProxyID       int64      `json:"proxy_id,omitempty"`
+	ProxyName     string     `json:"proxy_name,omitempty"`
 	Status        string     `json:"status"`
 	LastError     string     `json:"last_error,omitempty"`
 	LastCheckInAt *time.Time `json:"last_checkin_at,omitempty"`
@@ -40,6 +42,14 @@ type AccountInput struct {
 	CheckInAt     string
 	JitterMinutes int
 	Timezone      string
+	ProxyID       int64
+}
+
+func proxyIDValue(id int64) any {
+	if id <= 0 {
+		return nil
+	}
+	return id
 }
 
 func (s *Store) CreateAccount(ctx context.Context, name, siteType, baseURL string) (int64, error) {
@@ -47,8 +57,8 @@ func (s *Store) CreateAccount(ctx context.Context, name, siteType, baseURL strin
 }
 
 func (s *Store) CreateAccountWithOptions(ctx context.Context, in AccountInput) (int64, error) {
-	result, err := s.db.ExecContext(ctx, `INSERT INTO accounts(name,site_type,base_url,enabled,auth_mode,checkin_mode,checkin_at,jitter_minutes,timezone)
-		VALUES(?,?,?,?,?,?,?,?,?)`, in.Name, in.SiteType, in.BaseURL, in.Enabled, defaultValue(in.AuthMode, "token"), defaultValue(in.CheckInMode, "api"), defaultValue(in.CheckInAt, "09:00"), in.JitterMinutes, defaultValue(in.Timezone, "Asia/Shanghai"))
+	result, err := s.db.ExecContext(ctx, `INSERT INTO accounts(name,site_type,base_url,enabled,auth_mode,checkin_mode,checkin_at,jitter_minutes,timezone,proxy_id)
+		VALUES(?,?,?,?,?,?,?,?,?,?)`, in.Name, in.SiteType, in.BaseURL, in.Enabled, defaultValue(in.AuthMode, "token"), defaultValue(in.CheckInMode, "api"), defaultValue(in.CheckInAt, "09:00"), in.JitterMinutes, defaultValue(in.Timezone, "Asia/Shanghai"), proxyIDValue(in.ProxyID))
 	if err != nil {
 		return 0, fmt.Errorf("create account: %w", err)
 	}
@@ -56,7 +66,7 @@ func (s *Store) CreateAccountWithOptions(ctx context.Context, in AccountInput) (
 }
 
 func (s *Store) UpdateAccount(ctx context.Context, id int64, in AccountInput) error {
-	result, err := s.db.ExecContext(ctx, `UPDATE accounts SET name=?,site_type=?,base_url=?,enabled=?,auth_mode=?,checkin_mode=?,checkin_at=?,jitter_minutes=?,timezone=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`, in.Name, in.SiteType, in.BaseURL, in.Enabled, in.AuthMode, in.CheckInMode, in.CheckInAt, in.JitterMinutes, in.Timezone, id)
+	result, err := s.db.ExecContext(ctx, `UPDATE accounts SET name=?,site_type=?,base_url=?,enabled=?,auth_mode=?,checkin_mode=?,checkin_at=?,jitter_minutes=?,timezone=?,proxy_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`, in.Name, in.SiteType, in.BaseURL, in.Enabled, in.AuthMode, in.CheckInMode, in.CheckInAt, in.JitterMinutes, in.Timezone, proxyIDValue(in.ProxyID), id)
 	if err != nil {
 		return fmt.Errorf("update account: %w", err)
 	}
@@ -85,14 +95,14 @@ func (s *Store) DeleteAccount(ctx context.Context, id int64) error {
 	return nil
 }
 
-const accountSelect = `SELECT id,name,site_type,base_url,enabled,auth_mode,checkin_mode,checkin_at,jitter_minutes,timezone,status,last_error,last_checkin_at,planned_at,created_at,updated_at FROM accounts`
+const accountSelect = `SELECT a.id,a.name,a.site_type,a.base_url,a.enabled,a.auth_mode,a.checkin_mode,a.checkin_at,a.jitter_minutes,a.timezone,a.status,a.last_error,a.last_checkin_at,a.planned_at,a.proxy_id,COALESCE(p.name,''),a.created_at,a.updated_at FROM accounts a LEFT JOIN proxies p ON p.id=a.proxy_id`
 
 func (s *Store) GetAccount(ctx context.Context, id int64) (Account, error) {
-	return scanAccount(s.db.QueryRowContext(ctx, accountSelect+` WHERE id=?`, id))
+	return scanAccount(s.db.QueryRowContext(ctx, accountSelect+` WHERE a.id=?`, id))
 }
 
 func (s *Store) ListAccounts(ctx context.Context) ([]Account, error) {
-	rows, err := s.db.QueryContext(ctx, accountSelect+` ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx, accountSelect+` ORDER BY a.id`)
 	if err != nil {
 		return nil, fmt.Errorf("list accounts: %w", err)
 	}
@@ -117,8 +127,9 @@ func scanAccount(row rowScanner) (Account, error) {
 	var a Account
 	var enabled int
 	var last, planned sql.NullString
+	var proxyID sql.NullInt64
 	var created, updated string
-	err := row.Scan(&a.ID, &a.Name, &a.SiteType, &a.BaseURL, &enabled, &a.AuthMode, &a.CheckInMode, &a.CheckInAt, &a.JitterMinutes, &a.Timezone, &a.Status, &a.LastError, &last, &planned, &created, &updated)
+	err := row.Scan(&a.ID, &a.Name, &a.SiteType, &a.BaseURL, &enabled, &a.AuthMode, &a.CheckInMode, &a.CheckInAt, &a.JitterMinutes, &a.Timezone, &a.Status, &a.LastError, &last, &planned, &proxyID, &a.ProxyName, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Account{}, ErrAccountNotFound
 	}
@@ -126,6 +137,9 @@ func scanAccount(row rowScanner) (Account, error) {
 		return Account{}, fmt.Errorf("read account: %w", err)
 	}
 	a.Enabled = enabled != 0
+	if proxyID.Valid {
+		a.ProxyID = proxyID.Int64
+	}
 	parse := func(raw sql.NullString) (*time.Time, error) {
 		if !raw.Valid {
 			return nil, nil
@@ -265,7 +279,7 @@ func (s *Store) GetUsageCache(ctx context.Context, accountID int64, target any) 
 }
 
 func (s *Store) DueAccounts(ctx context.Context, now time.Time) ([]Account, error) {
-	rows, err := s.db.QueryContext(ctx, accountSelect+` WHERE enabled=1 AND (planned_at IS NULL OR planned_at<=?) ORDER BY COALESCE(planned_at,'')`, now.UTC().Format(time.RFC3339Nano))
+	rows, err := s.db.QueryContext(ctx, accountSelect+` WHERE a.enabled=1 AND (a.planned_at IS NULL OR a.planned_at<=?) ORDER BY COALESCE(a.planned_at,'')`, now.UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return nil, err
 	}

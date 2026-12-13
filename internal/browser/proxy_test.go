@@ -2,6 +2,7 @@ package browser
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -14,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/go-rod/rod/lib/launcher"
 )
 
 // startMockSOCKS 只连接本地 httptest，检查 SOCKS5 握手及用户名认证。
@@ -154,5 +157,108 @@ func TestSOCKSRejectsAuthAndCancelledDial(t *testing.T) {
 	}
 	if _, err := newSOCKSBridge(context.Background(), Proxy{URL: "socks5://127.0.0.1:1", Username: strings.Repeat("a", 256)}); err == nil {
 		t.Fatal("接受过长认证")
+	}
+}
+
+// startMockSOCKSNoAuth accepts the no-auth SOCKS5 method and always dials the
+// supplied test target, so Chromium can exercise a local site through SOCKS5.
+func startMockSOCKSNoAuth(t *testing.T, target string) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workers sync.WaitGroup
+	t.Cleanup(func() { listener.Close(); workers.Wait() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+				greeting := make([]byte, 2)
+				if _, err := io.ReadFull(conn, greeting); err != nil || greeting[0] != 5 {
+					return
+				}
+				methods := make([]byte, int(greeting[1]))
+				if _, err := io.ReadFull(conn, methods); err != nil {
+					return
+				}
+				if !bytes.Contains(methods, []byte{0}) {
+					_, _ = conn.Write([]byte{5, 0xff})
+					return
+				}
+				_, _ = conn.Write([]byte{5, 0})
+				request := make([]byte, 4)
+				if _, err := io.ReadFull(conn, request); err != nil || request[1] != 1 {
+					return
+				}
+				switch request[3] {
+				case 1:
+					_, _ = io.ReadFull(conn, make([]byte, 4))
+				case 3:
+					length := make([]byte, 1)
+					if _, err := io.ReadFull(conn, length); err != nil {
+						return
+					}
+					_, _ = io.ReadFull(conn, make([]byte, int(length[0])))
+				case 4:
+					_, _ = io.ReadFull(conn, make([]byte, 16))
+				default:
+					return
+				}
+				_, _ = io.ReadFull(conn, make([]byte, 2))
+				upstream, err := net.DialTimeout("tcp", target, 5*time.Second)
+				if err != nil {
+					_, _ = conn.Write([]byte{5, 5, 0, 1, 0, 0, 0, 0, 0, 0})
+					return
+				}
+				defer upstream.Close()
+				if _, err := conn.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0}); err != nil {
+					return
+				}
+				_ = conn.SetDeadline(time.Time{})
+				done := make(chan struct{})
+				go func() { _, _ = io.Copy(upstream, conn); upstream.Close(); close(done) }()
+				_, _ = io.Copy(conn, upstream)
+				conn.Close()
+				<-done
+			}()
+		}
+	}()
+	return listener.Addr().String()
+}
+
+func TestRodSOCKS5ProxyWithoutAuthentication(t *testing.T) {
+	bin, found := launcher.LookPath()
+	if !found {
+		t.Skip("没有系统浏览器")
+	}
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprint(w, `<body><button id="success">Continue</button></body>`)
+	}))
+	defer site.Close()
+	target, _ := url.Parse(site.URL)
+	address := startMockSOCKSNoAuth(t, target.Host)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	manager := NewManager(Config{DataDir: t.TempDir(), Binary: bin})
+	session, err := manager.Open(ctx, OpenOptions{ProfileKey: "socks-no-auth", AllowedOrigins: []string{"http://local-mock.test"}, Proxy: &Proxy{URL: "socks5://" + address}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if err := session.Navigate(ctx, "http://local-mock.test/"); err != nil {
+		t.Fatal(err)
+	}
+	state, err := session.Observe(ctx, Goal{SuccessSelector: "#success"})
+	if err != nil || !state.Completed {
+		t.Fatalf("%+v %v", state, err)
 	}
 }
