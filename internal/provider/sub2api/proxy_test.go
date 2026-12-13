@@ -2,10 +2,12 @@ package sub2api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
@@ -103,5 +105,92 @@ func TestSub2APIOAuthReplayUsesBoundProxy(t *testing.T) {
 	}
 	if proxy.Requests() == 0 {
 		t.Fatal("bound HTTP proxy was never used for OAuth replay")
+	}
+}
+
+func TestSub2APIOAuthStateAndCallbackUseBoundProxy(t *testing.T) {
+	proxy := proxytest.NewHTTPProxy(t, "user", "pass")
+	var totalSiteRequests atomic.Int64
+	var startPostCalls, startGetCalls, callbackGetCalls, callbackPostCalls atomic.Int64
+
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected direct IdP request in challenge mode: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer idp.Close()
+
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		totalSiteRequests.Add(1)
+		if r.Header.Get("X-Proxy-Used") != "1" {
+			t.Errorf("%s %s bypassed the bound proxy", r.Method, r.URL.Path)
+		}
+		switch r.URL.Path {
+		case "/api/v1/auth/oauth/linuxdo/start":
+			if r.Method == http.MethodPost {
+				startPostCalls.Add(1)
+				w.WriteHeader(http.StatusNotFound)
+				fmt.Fprint(w, `{"code":404,"message":"not found"}`)
+				return
+			}
+			startGetCalls.Add(1)
+			http.SetCookie(w, &http.Cookie{Name: "oauth_site_sid", Value: "sub2-sid-1", Path: "/"})
+			fmt.Fprintf(w, `{"code":0,"data":{"authorize_url":%q,"state":"sub2-state-proxy"}}`, idp.URL+"/authorize?state=sub2-state-proxy")
+		case "/api/v1/auth/oauth/linuxdo/callback":
+			if !strings.Contains(r.Header.Get("Cookie"), "oauth_site_sid=sub2-sid-1") {
+				t.Errorf("site OAuth cookie missing on callback: %q", r.Header.Get("Cookie"))
+			}
+			if r.Method == http.MethodGet {
+				callbackGetCalls.Add(1)
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				fmt.Fprint(w, `{"code":405,"message":"method not allowed"}`)
+				return
+			}
+			callbackPostCalls.Add(1)
+			fmt.Fprint(w, `{"code":0,"data":{"access_token":"sub2-proxy-oauth-token","expires_in":3600}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer site.Close()
+
+	transport, err := provider.NewProxyTransport(provider.ProxyConfig{URL: proxy.URL, Username: "user", Password: "pass"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := provider.ContextWithProxyTransport(context.Background(), transport)
+	p := New(nil)
+	p.OAuthEndpoints["linuxdo"] = OAuthEndpoint{AuthorizeURL: idp.URL + "/authorize"}
+	session := testSession(site.URL, provider.Credentials{
+		"auth_mode":      []byte("oauth"),
+		"oauth_provider": []byte("linuxdo"),
+	})
+
+	// Phase 1: start OAuth flow (POST -> GET fallback) without third-party cookie -> returns ChallengeOAuth.
+	_, err = p.oauthLogin(ctx, session)
+	var challenge *ChallengeError
+	if !errors.Is(err, provider.ErrChallengeRequired) || !errors.As(err, &challenge) {
+		t.Fatalf("expected ChallengeOAuth, got: %v", err)
+	}
+	if challenge.Challenge.Type != provider.ChallengeOAuth {
+		t.Fatalf("expected ChallengeOAuth, got %s", challenge.Challenge.Type)
+	}
+	if startPostCalls.Load() != 1 || startGetCalls.Load() != 1 {
+		t.Fatalf("expected POST+GET oauth start calls through proxy, got post=%d get=%d", startPostCalls.Load(), startGetCalls.Load())
+	}
+
+	// Phase 2: exchange browser-solved code via callback (GET -> POST fallback) through the bound proxy.
+	solvedCtx := provider.ContextWithChallenge(ctx, provider.ChallengeSolution{Code: "browser-code"})
+	credentials, err := p.oauthLogin(solvedCtx, session)
+	if err != nil {
+		t.Fatalf("OAuth callback exchange through proxy failed: %v", err)
+	}
+	if string(credentials["access_token"]) != "sub2-proxy-oauth-token" {
+		t.Fatalf("unexpected OAuth credentials: %#v", credentials)
+	}
+	if callbackGetCalls.Load() != 1 || callbackPostCalls.Load() != 1 {
+		t.Fatalf("expected GET+POST oauth callback calls through proxy, got get=%d post=%d", callbackGetCalls.Load(), callbackPostCalls.Load())
+	}
+	if got, want := proxy.Requests(), totalSiteRequests.Load(); got != want || want == 0 {
+		t.Fatalf("proxy request count mismatch: proxy=%d site=%d", got, want)
 	}
 }
