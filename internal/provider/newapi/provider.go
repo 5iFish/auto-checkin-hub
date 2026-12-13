@@ -82,26 +82,18 @@ func (p *Provider) TestConnection(ctx context.Context, session provider.Session)
 }
 
 func (p *Provider) GetProfile(ctx context.Context, session provider.Session) (provider.AccountProfile, error) {
-	ctx = withCredentials(ctx, session.Credentials)
-	data, _, err := p.self(ctx, session)
+	user, err := p.self(ctx, session)
 	if err != nil {
 		return provider.AccountProfile{}, err
 	}
-	var user wireUser
-	if err := json.Unmarshal(data, &user); err != nil || user.ID <= 0 || user.Username == "" {
-		return provider.AccountProfile{}, errors.New("invalid NewAPI user profile")
-	}
-	if expected := credential(session, "user_id"); expected != "" && expected != strconv.FormatInt(user.ID, 10) {
-		return provider.AccountProfile{}, errors.New("New-Api-User identity mismatch")
-	}
-	return provider.AccountProfile{UserID: strconv.FormatInt(user.ID, 10), Username: user.Username, Email: user.Email, Balance: formatQuota(user.Quota), Quota: user.Quota, UsedQuota: user.UsedQuota, CheckedAt: time.Now().UTC()}, nil
+	return provider.AccountProfile{UserID: strconv.FormatInt(user.ID, 10), Username: user.Username, Email: user.Email, Balance: formatQuota(*user.Quota), Quota: *user.Quota, UsedQuota: user.UsedQuota, CheckedAt: time.Now().UTC()}, nil
 }
 
 type wireUser struct {
 	ID            int64       `json:"id"`
 	Username      string      `json:"username"`
 	Email         string      `json:"email"`
-	Quota         int64       `json:"quota"`
+	Quota         *int64      `json:"quota"`
 	UsedQuota     int64       `json:"used_quota"`
 	LastLoginTime int64       `json:"last_login_time"`
 	Setting       wireSetting `json:"setting"`
@@ -198,6 +190,11 @@ func (p *Provider) CheckIn(ctx context.Context, session provider.Session) (provi
 func (p *Provider) checkInByLogin(ctx context.Context, session provider.Session) (provider.CheckInResult, error) {
 	at := time.Now().UTC()
 	preexisting := credential(session, "access_token") != "" || credential(session, "cookie") != ""
+	if credential(session, "auth_mode") == "oauth" {
+		solution, _ := provider.ChallengeFromContext(ctx)
+		_, hasSession := savedOAuthSession(session)
+		preexisting = solution.Code == "" && (credential(session, "access_token") != "" || hasSession)
+	}
 	if !preexisting && (credential(session, "refresh_cookie") != "" || credential(session, "new_api_refresh") != "") {
 		refreshed, err := p.refresh(ctx, session)
 		if err != nil {
@@ -208,27 +205,33 @@ func (p *Provider) checkInByLogin(ctx context.Context, session provider.Session)
 	}
 	var before *wireUser
 	if preexisting {
-		data, _, err := p.authorizedRequest(ctx, session, http.MethodGet, "/api/user/self", credential(session, "user_id"), nil)
+		user, err := p.readSelf(ctx, session)
 		if err != nil {
 			return provider.CheckInResult{}, err
 		}
-		var user wireUser
-		if err := json.Unmarshal(data, &user); err != nil || user.ID <= 0 {
-			return provider.CheckInResult{}, errors.New("invalid NewAPI profile before login check-in")
-		}
 		before = &user
+		if needsDailyLog(session, user) {
+			signed, err := p.dailyCheckInLog(ctx, session, user, at)
+			if err != nil {
+				return provider.CheckInResult{}, err
+			}
+			if !signed.IsZero() {
+				return provider.CheckInResult{Succeeded: true, Message: "already checked in today", CheckedAt: at}, nil
+			}
+		}
 		if allowanceToday(user, at, session.Account) {
 			return provider.CheckInResult{Succeeded: true, Message: "already checked in today", CheckedAt: at}, nil
 		}
 	}
 
 	var refreshed provider.Credentials
+	var after wireUser
 	var err error
 	switch credential(session, "auth_mode") {
 	case "password":
 		refreshed, err = p.passwordLogin(ctx, session.Account.BaseURL, credential(session, "username"), credential(session, "password"))
 	case "oauth":
-		refreshed, err = p.oauthLogin(ctx, session)
+		after, err = p.oauthProfile(ctx, session)
 	case "cookie":
 		if credential(session, "refresh_cookie") == "" && credential(session, "new_api_refresh") == "" {
 			return provider.CheckInResult{}, errors.New("login check-in requires a refreshable site session")
@@ -240,18 +243,34 @@ func (p *Provider) checkInByLogin(ctx context.Context, session provider.Session)
 	if err != nil {
 		return provider.CheckInResult{}, err
 	}
-	mergeCredentials(session.Credentials, refreshed)
-	data, _, err := p.authorizedRequest(ctx, session, http.MethodGet, "/api/user/self", credential(session, "user_id"), nil)
-	if err != nil {
-		return provider.CheckInResult{}, err
+	if refreshed != nil {
+		mergeCredentials(session.Credentials, refreshed)
+		after, err = p.readSelf(ctx, session)
+		if err != nil {
+			return provider.CheckInResult{}, err
+		}
 	}
-	var after wireUser
-	if err := json.Unmarshal(data, &after); err != nil || after.ID <= 0 {
-		return provider.CheckInResult{}, errors.New("invalid NewAPI profile after login check-in")
+	if needsDailyLog(session, after) {
+		checked := time.Now().UTC()
+		signed, err := p.dailyCheckInLog(ctx, session, after, checked)
+		if err != nil {
+			return provider.CheckInResult{}, err
+		}
+		if signed.IsZero() {
+			return provider.CheckInResult{Message: "login completed but no same-day check-in record was observed", CheckedAt: checked}, nil
+		}
+		message := "login check-in succeeded"
+		if signed.Unix() < at.Unix() {
+			message = "already checked in today"
+		}
+		return provider.CheckInResult{Succeeded: true, Message: message, CheckedAt: checked}, nil
 	}
-	delta := after.Quota + after.UsedQuota
+	delta := *after.Quota + after.UsedQuota
 	if before != nil {
-		delta -= before.Quota + before.UsedQuota
+		if before.ID != after.ID {
+			return provider.CheckInResult{}, errors.New("New-Api-User identity mismatch")
+		}
+		delta -= *before.Quota + before.UsedQuota
 	}
 	today := allowanceToday(after, at, session.Account)
 	loggedInToday := lastLoginToday(after.LastLoginTime, at, session.Account)
@@ -498,51 +517,66 @@ func (p *Provider) fetchLogs(ctx context.Context, session provider.Session, user
 
 func (p *Provider) identity(ctx context.Context, session provider.Session) (string, error) {
 	ctx = withCredentials(ctx, session.Credentials)
-	if id := credential(session, "user_id"); id != "" {
+	_, hasSession := savedOAuthSession(session)
+	if id := credential(session, "user_id"); id != "" && (!usesOAuthCookie(session) || hasSession) {
 		if _, err := strconv.ParseInt(id, 10, 64); err != nil {
 			return "", errors.New("user_id must be numeric")
 		}
 		return id, nil
 	}
-	data, _, err := p.self(ctx, session)
+	user, err := p.self(ctx, session)
 	if err != nil {
 		return "", err
 	}
-	var user wireUser
-	if err := json.Unmarshal(data, &user); err != nil || user.ID <= 0 {
-		return "", errors.New("NewAPI identity is unavailable")
-	}
 	return strconv.FormatInt(user.ID, 10), nil
 }
-func (p *Provider) self(ctx context.Context, session provider.Session) (json.RawMessage, *http.Response, error) {
-	if credential(session, "auth_mode") == "oauth" && credential(session, "access_token") == "" {
-		updated, err := p.oauthLogin(ctx, session)
-		if err != nil {
-			return nil, nil, err
+
+func (p *Provider) self(ctx context.Context, session provider.Session) (wireUser, error) {
+	ctx = withCredentials(ctx, session.Credentials)
+	if usesOAuthCookie(session) {
+		solution, _ := provider.ChallengeFromContext(ctx)
+		if _, ok := savedOAuthSession(session); solution.Code != "" || !ok {
+			return p.oauthProfile(ctx, session)
 		}
-		mergeCredentials(session.Credentials, updated)
+		return p.readSelf(ctx, session)
 	}
 	if credential(session, "auth_mode") == "password" && credential(session, "access_token") == "" {
 		updated, err := p.passwordLogin(ctx, session.Account.BaseURL, credential(session, "username"), credential(session, "password"))
 		if err != nil {
-			return nil, nil, err
+			return wireUser{}, err
 		}
 		mergeCredentials(session.Credentials, updated)
 	}
 	if credential(session, "refresh_cookie") != "" && credential(session, "access_token") == "" {
 		updated, err := p.refresh(ctx, session)
 		if err != nil {
-			return nil, nil, err
+			return wireUser{}, err
 		}
 		mergeCredentials(session.Credentials, updated)
 	}
-	id := credential(session, "user_id")
-	token := bearerToken(session)
-	cookie := credential(session, "cookie")
-	if token == "" && cookie == "" {
-		return nil, nil, errors.New("NewAPI credentials are missing")
+	if bearerToken(session) == "" && credential(session, "cookie") == "" {
+		return wireUser{}, errors.New("NewAPI credentials are missing")
 	}
-	return p.authorizedRequest(ctx, session, http.MethodGet, "/api/user/self", id, nil)
+	return p.readSelf(ctx, session)
+}
+
+func (p *Provider) readSelf(ctx context.Context, session provider.Session) (wireUser, error) {
+	expected := credential(session, "user_id")
+	data, _, err := p.authorizedRequest(ctx, session, http.MethodGet, "/api/user/self", expected, nil)
+	if err != nil {
+		return wireUser{}, err
+	}
+	var user wireUser
+	if json.Unmarshal(data, &user) != nil || user.ID <= 0 || strings.TrimSpace(user.Username) == "" || user.Quota == nil {
+		return wireUser{}, errors.New("invalid NewAPI user profile")
+	}
+	if expected != "" && expected != strconv.FormatInt(user.ID, 10) {
+		return wireUser{}, errors.New("New-Api-User identity mismatch")
+	}
+	if saved, ok := savedOAuthSession(session); ok && saved.Username != user.Username {
+		return wireUser{}, errors.New("New-Api-User identity mismatch")
+	}
+	return user, nil
 }
 
 func bearerToken(session provider.Session) string {
@@ -555,6 +589,15 @@ func bearerToken(session provider.Session) string {
 }
 
 func (p *Provider) authorizedRequest(ctx context.Context, session provider.Session, method, path, userID string, body any) (json.RawMessage, *http.Response, error) {
+	if usesOAuthCookie(session) {
+		saved, ok := savedOAuthSession(session)
+		if !ok || saved.UserID != userID {
+			return nil, nil, errors.New("missing or expired NewAPI OAuth site session")
+		}
+		ctx = withoutOAuthSolution(ctx)
+		// No bearer or pending browser cookie may authenticate this request.
+		return p.client.request(withCredentials(ctx, nil), session.Account.BaseURL, method, path, "", userID, body, saved.Cookie, nil)
+	}
 	ctx = withCredentials(ctx, session.Credentials)
 	request := func() (json.RawMessage, *http.Response, error) {
 		return p.client.request(ctx, session.Account.BaseURL, method, path, bearerToken(session), userID, body, credential(session, "cookie"), nil)
@@ -669,19 +712,31 @@ func EncryptPassword(publicKeyPEM, kid, password string, random io.Reader) (stri
 	return "v2." + encode(wrapped) + "." + encode(nonce) + "." + encode(encrypted), nil
 }
 
+var errMissingAccessToken = errors.New("NewAPI login missing access token")
+
 func sessionBundle(data json.RawMessage, res *http.Response) (provider.Credentials, error) {
 	var wire struct {
-		Verify  bool   `json:"require_verification"`
-		Access  string `json:"access_token"`
-		Expires int64  `json:"access_expires_at"`
+		Verify  json.RawMessage `json:"require_verification"`
+		Access  string          `json:"access_token"`
+		Expires int64           `json:"access_expires_at"`
 		Session struct {
 			SID     string `json:"sid"`
 			Expires int64  `json:"expires_at"`
 		} `json:"session"`
 		User wireUser `json:"user"`
 	}
-	if json.Unmarshal(data, &wire) != nil || wire.Verify || wire.Access == "" {
-		return nil, errors.New("NewAPI login requires verification or returned invalid credentials")
+	if json.Unmarshal(data, &wire) != nil {
+		return nil, errors.New("invalid NewAPI login response")
+	}
+	switch string(wire.Verify) {
+	case "true":
+		return nil, errors.New("NewAPI login verification required")
+	case "", "false":
+	default:
+		return nil, errors.New("invalid NewAPI login verification flag")
+	}
+	if wire.Access == "" {
+		return nil, errMissingAccessToken
 	}
 	refresh := ""
 	if res != nil {
@@ -705,7 +760,8 @@ func sessionBundle(data json.RawMessage, res *http.Response) (provider.Credentia
 }
 
 func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (provider.Credentials, error) {
-	ctx = withCredentials(ctx, session.Credentials)
+	// The state and callback use a dedicated site jar, never a stale login cookie.
+	ctx = withCredentials(ctx, nil)
 	providerName := strings.ToLower(credential(session, "oauth_provider"))
 	if providerName != "github" && providerName != "linuxdo" {
 		return nil, errors.New("OAuth provider must be github or linuxdo")
@@ -713,6 +769,12 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 	cookie := strings.TrimSpace(credential(session, "oauth_cookie"))
 	hasPassword := strings.TrimSpace(credential(session, "oauth_username")) != "" && credential(session, "oauth_password") != ""
 	solution, solved := provider.ChallengeFromContext(ctx)
+	if solved && solution.Code != "" {
+		if credential(session, "oauth_state") == "" {
+			return nil, errors.New("OAuth callback missing saved state")
+		}
+		ctx = withoutOAuthSolution(ctx)
+	}
 	if cookie == "" && !hasPassword && !(solved && solution.Code != "") {
 		return nil, errors.New("third-party OAuth cookie or credentials are missing")
 	}
@@ -748,12 +810,20 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 	rawSiteClient.Jar = siteJar
 	siteClient := provider.ApplyProxyTransport(ctx, &rawSiteClient)
 	siteURL, _ := url.Parse(session.Account.BaseURL)
-	for _, ck := range (&http.Request{Header: http.Header{"Cookie": []string{credential(session, "oauth_site_cookie")}}}).Cookies() {
-		ck.Path = "/"
-		siteJar.SetCookies(siteURL, []*http.Cookie{ck})
+	if solution.Code != "" {
+		for _, ck := range (&http.Request{Header: http.Header{"Cookie": []string{credential(session, "oauth_site_cookie")}}}).Cookies() {
+			ck.Path = "/"
+			siteJar.SetCookies(siteURL, []*http.Cookie{ck})
+		}
+		for name, value := range solution.Cookies {
+			ck := &http.Cookie{Name: name, Value: value, Path: "/"}
+			if ck.Valid() == nil {
+				siteJar.SetCookies(siteURL, []*http.Cookie{ck})
+			}
+		}
 	}
 	state := credential(session, "oauth_state")
-	if !solved || solution.Code == "" || state == "" {
+	if solution.Code == "" {
 		state, err = p.oauthState(ctx, session.Account.BaseURL, providerName, siteClient)
 		if err != nil {
 			return nil, err
@@ -779,13 +849,14 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 		return nil, err
 	}
 	if cookie != "" {
-		cookies := []*http.Cookie{}
-		for _, part := range strings.Split(cookie, ";") {
-			name, value, ok := strings.Cut(strings.TrimSpace(part), "=")
-			if !ok || name == "" {
-				return nil, errors.New("invalid third-party OAuth cookie")
-			}
-			cookies = append(cookies, &http.Cookie{Name: name, Value: strings.TrimSpace(value), Path: "/"})
+		// Ignore individual invalid optional cookies instead of letting net/http
+		// log and mutate their bytes on every request.
+		cookies := (&http.Request{Header: http.Header{"Cookie": {cookie}}}).Cookies()
+		if len(cookies) == 0 || strings.ContainsAny(cookie, "\r\n") {
+			return nil, errors.New("invalid third-party OAuth cookie")
+		}
+		for _, ck := range cookies {
+			ck.Path = "/"
 		}
 		jar.SetCookies(providerURL, cookies)
 	}
@@ -810,12 +881,12 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 	for hop := 0; hop < 5 && callback == nil; hop++ {
 		req, e := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
 		if e != nil {
-			return nil, e
+			return nil, errors.New("invalid OAuth authorization request")
 		}
 		req.Header.Set("Accept", "text/html,application/json")
 		resp, e := client.Do(req)
 		if e != nil {
-			return nil, e
+			return nil, errors.New("OAuth authorization request failed")
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
 		_ = resp.Body.Close()
@@ -831,28 +902,27 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 			}
 			return nil, fmt.Errorf("OAuth authorize returned HTTP %d", resp.StatusCode)
 		}
-		loc, e := url.Parse(resp.Header.Get("Location"))
-		base, _ := url.Parse(current)
-		next, e2 := base.Parse(resp.Header.Get("Location"))
-		if e != nil || e2 != nil || next == nil || next.Host == "" {
+		next, e := resp.Location()
+		if e != nil || next.User != nil || next.Host == "" {
 			return nil, errors.New("invalid OAuth redirect")
 		}
-		siteURL, _ := url.Parse(session.Account.BaseURL)
 		if strings.EqualFold(next.Host, siteURL.Host) {
-			if next.Query().Get("state") != state {
+			if next.Scheme != siteURL.Scheme || next.Query().Has("error") || len(next.Query()["code"]) != 1 {
+				return nil, errors.New("invalid OAuth callback")
+			}
+			if len(next.Query()["state"]) != 1 || next.Query().Get("state") != state {
 				return nil, errors.New("OAuth state mismatch")
 			}
 			callback = next
 			break
 		}
-		if !strings.EqualFold(next.Host, providerURL.Host) {
-			if providerName == "linuxdo" && strings.EqualFold(next.Host, "linux.do") {
+		if next.Scheme != providerURL.Scheme || !strings.EqualFold(next.Host, providerURL.Host) {
+			if providerName == "linuxdo" && next.Scheme == "https" && strings.EqualFold(next.Host, "linux.do") {
 				return nil, oauthChallenge(session.Account.BaseURL, "oauth", resp, jar, providerURL, providerName, state, current)
 			}
 			return nil, errors.New("OAuth redirect left the provider host")
 		}
 		current = next.String()
-		_ = loc
 	}
 	if callback == nil {
 		return nil, errors.New("OAuth callback was not reached")
@@ -871,19 +941,15 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 		return nil, err
 	}
 	result, err := sessionBundle(data, res)
+	if errors.Is(err, errMissingAccessToken) {
+		result, err = oauthCookieBundle(session, data, res)
+	}
 	if err != nil {
 		return nil, err
 	}
-	providerCookie := ""
-	for _, ck := range jar.Cookies(providerURL) {
-		if providerCookie != "" {
-			providerCookie += "; "
-		}
-		providerCookie += ck.Name + "=" + ck.Value
-	}
-	if providerCookie != "" {
-		result["oauth_cookie"] = []byte(providerCookie)
-	}
+	mergeCredentials(result, rotatedOAuthCredentials(jar, providerURL, providerName))
+	result["oauth_state"] = nil
+	result["oauth_site_cookie"] = nil
 	result["oauth_provider"] = []byte(providerName)
 	return result, nil
 }
