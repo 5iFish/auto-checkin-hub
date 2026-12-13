@@ -710,9 +710,11 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 	if providerName != "github" && providerName != "linuxdo" {
 		return nil, errors.New("OAuth provider must be github or linuxdo")
 	}
-	cookie := credential(session, "oauth_cookie")
-	if cookie == "" {
-		return nil, errors.New("third-party OAuth cookie is missing")
+	cookie := strings.TrimSpace(credential(session, "oauth_cookie"))
+	hasPassword := strings.TrimSpace(credential(session, "oauth_username")) != "" && credential(session, "oauth_password") != ""
+	solution, solved := provider.ChallengeFromContext(ctx)
+	if cookie == "" && !hasPassword && !(solved && solution.Code != "") {
+		return nil, errors.New("third-party OAuth cookie or credentials are missing")
 	}
 	statusData, _, err := p.client.request(ctx, session.Account.BaseURL, http.MethodGet, "/api/status", "", "", nil, "", nil)
 	if err != nil {
@@ -749,7 +751,6 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 		ck.Path = "/"
 		siteJar.SetCookies(siteURL, []*http.Cookie{ck})
 	}
-	solution, solved := provider.ChallengeFromContext(ctx)
 	state := credential(session, "oauth_state")
 	if !solved || solution.Code == "" || state == "" {
 		state, err = p.oauthState(ctx, session.Account.BaseURL, providerName, &siteClient)
@@ -776,15 +777,17 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 	if err := safeProviderURL(providerURL); err != nil {
 		return nil, err
 	}
-	cookies := []*http.Cookie{}
-	for _, part := range strings.Split(cookie, ";") {
-		name, value, ok := strings.Cut(strings.TrimSpace(part), "=")
-		if !ok || name == "" {
-			return nil, errors.New("invalid third-party OAuth cookie")
+	if cookie != "" {
+		cookies := []*http.Cookie{}
+		for _, part := range strings.Split(cookie, ";") {
+			name, value, ok := strings.Cut(strings.TrimSpace(part), "=")
+			if !ok || name == "" {
+				return nil, errors.New("invalid third-party OAuth cookie")
+			}
+			cookies = append(cookies, &http.Cookie{Name: name, Value: strings.TrimSpace(value), Path: "/"})
 		}
-		cookies = append(cookies, &http.Cookie{Name: name, Value: strings.TrimSpace(value), Path: "/"})
+		jar.SetCookies(providerURL, cookies)
 	}
-	jar.SetCookies(providerURL, cookies)
 	rawClient := *p.client.http
 	rawClient.Jar = jar
 	client := provider.ApplyProxyTransport(ctx, &rawClient)
@@ -800,6 +803,8 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 	if solved && solution.Code != "" {
 		callback, _ = url.Parse(session.Account.BaseURL + "/oauth/" + providerName)
 		callback.RawQuery = url.Values{"code": []string{solution.Code}, "state": []string{state}}.Encode()
+	} else if cookie == "" {
+		return nil, oauthChallenge(session.Account.BaseURL, "oauth", nil, jar, providerURL, providerName, state, current)
 	}
 	for hop := 0; hop < 5 && callback == nil; hop++ {
 		req, e := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
@@ -840,6 +845,9 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 			break
 		}
 		if !strings.EqualFold(next.Host, providerURL.Host) {
+			if providerName == "linuxdo" && strings.EqualFold(next.Host, "linux.do") {
+				return nil, oauthChallenge(session.Account.BaseURL, "oauth", resp, jar, providerURL, providerName, state, current)
+			}
 			return nil, errors.New("OAuth redirect left the provider host")
 		}
 		current = next.String()

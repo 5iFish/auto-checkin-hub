@@ -43,10 +43,11 @@ type Cache struct {
 
 type Summary struct {
 	storage.Account
-	Profile    *provider.AccountProfile `json:"profile,omitempty"`
-	Usage      *provider.UsageSnapshot  `json:"usage,omitempty"`
-	UsageStats *provider.UsageStats     `json:"usage_stats,omitempty"`
-	Models     []string                 `json:"models,omitempty"`
+	OAuthProvider string                   `json:"oauth_provider,omitempty"`
+	Profile       *provider.AccountProfile `json:"profile,omitempty"`
+	Usage         *provider.UsageSnapshot  `json:"usage,omitempty"`
+	UsageStats    *provider.UsageStats     `json:"usage_stats,omitempty"`
+	Models        []string                 `json:"models,omitempty"`
 }
 
 type Service struct {
@@ -79,6 +80,11 @@ func (s *Service) List(ctx context.Context) ([]Summary, error) {
 	out := make([]Summary, 0, len(accounts))
 	for _, a := range accounts {
 		item := Summary{Account: a}
+		if a.AuthMode == "oauth" {
+			if rec, err := s.store.GetCredential(ctx, a.ID, "oauth_provider"); err == nil {
+				item.OAuthProvider = strings.ToLower(strings.TrimSpace(string(rec.Value)))
+			}
+		}
 		var cache Cache
 		if _, ok, err := s.store.GetUsageCache(ctx, a.ID, &cache); err != nil {
 			return nil, err
@@ -444,8 +450,14 @@ func validateSecrets(mode string, values map[string]string) error {
 			return errors.New("site cookie or refresh cookie is required")
 		}
 	case "oauth":
-		if get("oauth_cookie") == "" || (get("oauth_provider") != "github" && get("oauth_provider") != "linuxdo") {
-			return errors.New("OAuth provider and third-party cookie are required")
+		providerName := strings.ToLower(strings.TrimSpace(get("oauth_provider")))
+		if providerName != "github" && providerName != "linuxdo" {
+			return errors.New("OAuth provider must be github or linuxdo")
+		}
+		hasCookie := get("oauth_cookie") != ""
+		hasPassword := get("oauth_username") != "" && get("oauth_password") != ""
+		if !hasCookie && !hasPassword {
+			return errors.New("OAuth third-party cookie or username and password are required")
 		}
 	}
 	return nil
@@ -454,7 +466,11 @@ func cleanCredentials(values map[string]string) map[string][]byte {
 	out := map[string][]byte{}
 	for name, value := range values {
 		if strings.TrimSpace(value) != "" {
-			out[name] = []byte(value)
+			if name == "oauth_provider" {
+				out[name] = []byte(strings.ToLower(strings.TrimSpace(value)))
+			} else {
+				out[name] = []byte(value)
+			}
 		}
 	}
 	token := out["access_token"]

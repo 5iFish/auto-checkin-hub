@@ -42,6 +42,7 @@ type Access struct {
 	OAuthProvider      string
 	SiteOrigin         string
 	OAuthOrigin        string
+	OAuthOrigins       []string
 }
 
 // Result 保留带域的全部 Cookie，避免把第三方 OAuth Cookie 注入目标站点。

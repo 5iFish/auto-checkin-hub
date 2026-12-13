@@ -173,3 +173,38 @@ func TestOAuthSolverCodeResumesSavedState(t *testing.T) {
 		t.Fatal("scheme downgrade allowed")
 	}
 }
+
+func TestOAuthWithoutCookieTriggersChallengeWhenCredentialsPresent(t *testing.T) {
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/auth/oauth/linuxdo/start" {
+			reply(w, map[string]any{
+				"authorize_url": "https://connect.linux.do/oauth2/authorize?client_id=cid&state=sub2-state&response_type=code",
+				"state":         "sub2-state",
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer site.Close()
+
+	session := testSession(site.URL, provider.Credentials{
+		"auth_mode":      []byte("oauth"),
+		"oauth_provider": []byte("linuxdo"),
+		"oauth_username": []byte("alice"),
+		"oauth_password": []byte("secret"),
+	})
+	_, err := New(site.Client()).GetProfile(context.Background(), session)
+	var challenge *ChallengeError
+	if !errors.Is(err, provider.ErrChallengeRequired) || !errors.As(err, &challenge) {
+		t.Fatalf("expected ChallengeOAuth when cookie missing but credentials present, got: %v", err)
+	}
+	if challenge.Challenge.Type != provider.ChallengeOAuth {
+		t.Fatalf("expected ChallengeOAuth, got %s", challenge.Challenge.Type)
+	}
+	if challenge.Challenge.Metadata["provider"] != "linuxdo" || challenge.Challenge.Metadata["state"] != "sub2-state" || challenge.Challenge.Metadata["callback_url"] != site.URL+"/api/v1/auth/oauth/linuxdo/callback" {
+		t.Fatalf("unexpected challenge metadata: %#v", challenge.Challenge.Metadata)
+	}
+	if !strings.HasPrefix(challenge.Challenge.URL, "https://connect.linux.do/oauth2/authorize?") {
+		t.Fatalf("unexpected challenge URL: %s", challenge.Challenge.URL)
+	}
+}

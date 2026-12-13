@@ -943,7 +943,13 @@
     if (mode === "token") { add("access_token"); add("user_id"); }
     if (mode === "password") { add("username"); add("password"); }
     if (mode === "cookie") { add("cookie"); add("refresh_cookie"); }
-    if (mode === "oauth") { add("oauth_provider"); add("oauth_cookie"); }
+    if (mode === "oauth") {
+      add("oauth_provider");
+      add("oauth_username");
+      add("oauth_password");
+      add("oauth_totp_secret");
+      add("oauth_cookie");
+    }
     if (accountForm.elements.site_type.value === "sub2api") {
       for (const key of ["refresh_token", "totp_secret", "totp_code", "checkin_path", "checkin_page_path"]) add(key);
     }
@@ -988,7 +994,7 @@
     accountForm.elements.jitter_minutes.value = account?.jitter_minutes ?? schedule.jitter_minutes;
     accountForm.elements.timezone.value = account?.timezone || schedule.timezone;
     accountForm.elements.enabled.checked = account?.enabled ?? true;
-    accountForm.elements.oauth_provider.value = "github";
+    accountForm.elements.oauth_provider.value = account?.oauth_provider || "github";
     accountForm.querySelectorAll(".auth-field").forEach((field) => {
       field.hidden = field.dataset.auth !== accountForm.elements.auth_mode.value;
     });
