@@ -1,114 +1,197 @@
 # Auto Checkin Hub
 
-独立运行、零 CGO 的公益站自动签到框架。支持每日排程与补查、单账号并发门控与重试、加密账号管理、NewAPI / Sub2API 适配器、统计缓存及中文管理控制台。
+独立运行的 NewAPI / Sub2API 授权账号自动签到中心。单个零 CGO Go 二进制包含 SQLite、AES-256-GCM Vault、中文控制台、调度与重试、浏览器/VLM 交互及多渠道通知。不依赖原站数据库，不需要 Node 运行时。
 
-## 当前阶段
+> 仅用于自有账号和明确允许自动化的站点。浏览器不是万能验证码破解器：需要真实授权、可用会话和可信成功条件；硬件密钥、未配置的登录页面或复杂验证会有界失败并告警。
 
-- **Phase 1**：配置、SQLite/WAL、AES-256-GCM Vault、凭证版本 CAS、管理员鉴权与统一 Provider/ChallengeSolver 契约。
-- **Phase 2**：NewAPI Provider、每日调度与重启补查、自动签到/重试、账号 API、用量和健康度缓存、嵌入式中文控制台。
-- **Phase 3（本分支）**：Sub2API 新 / 老版探测、JWT / Refresh Token 自动轮换与降级重登、OAuth / TOTP、余额与订阅、三种签到模式。
-- **后续阶段**：浏览器挑战求解、通知渠道及更丰富的用量分析。
+## 架构与数据流
 
-NewAPI 支持 PAT、账号密码（兼容 v2 加密）、站点 Cookie、GitHub/LinuxDO OAuth 会话，支持标准接口签到和登录即签到。凭证始终通过 Vault 加密后保存。
+1. **控制台 / HTTP API**：独立管理员 Bearer 鉴权；站点账号与管理员身份完全分离。
+2. **Account Service / Scheduler → Runner**：每日排程、抖动、重启补查、单账号任务去重、全局请求间隔；最多 3 次重试。
+3. **NewAPI / Sub2API Provider**：优先 HTTP，自动刷新 Token、查询余额/订阅/模型/健康度，执行 API 或登录签到。
+4. **ChallengeSolver**：HTTP 返回挑战后，使用可信账号 ID 从 Vault 恢复 Cookie/Profile；本地登录和 TOTP → 被动等待 → 脱敏截图 VLM 决策 → 代理容错。模型 `done` 不算成功，必须由页面/网络证据确认。
+5. **Vault CAS → Provider 重试**：先保存 HTTP 轮换态，再保存浏览器 Cookie/Token，重新加载版本后继续签到；并发修改不会被旧结果覆盖。OAuth code 在浏览器回调请求发出前截获，由 Provider 兑换，避免二次消费。
+6. **通知 / 审计**：批次结束发送成功/已签/失败与奖励明细，重试耗尽发告警；轨迹加密截图默认关闭，启动及每天清理 7 天前记录。
 
-## Sub2API 兼容与账号绑定
+`internal/` 按 `account`、`engine`、`provider`、`solver`、`browser`、`llm`、`notify`、`storage`、`auth`、`web` 分层。测试使用本地 Mock HTTP/浏览器，不会自动调用真实第三方站点或付费模型。
 
-控制台选择 **Sub2API** 后可探测 `/api/v1/settings/public`；旧站自动改用 `/health`、`/setup/status` 或首页，并返回 `legacy` 能力画像。上游不一定提供签到 API；社区二开可使用 `credentials.checkin_path` 指定相对路径，默认依次尝试 `/api/v1/user/checkin`、`/api/v1/checkin`、`/api/v1/users/checkin`、`/api/user/checkin`。
+## 快速开始：单二进制
 
-账号 `credentials` 支持以下参数（均加密存储，列表 API 不回传明文）：
-
-| 认证方式 | 参数 |
-| --- | --- |
-| `token` | `access_token`、可选 `refresh_token`（也可只绑定 Refresh Token） |
-| `password` | `email` 或 `username`、`password`；可选 `totp_secret` 自动生成 2FA 码，或一次性 `totp_code` |
-| `oauth` | `oauth_provider` 为 `github` / `linuxdo`、`oauth_cookie` 为对应第三方登录会话 |
-| `cookie` | `cookie`；可附加 `refresh_token` 或密码 / OAuth 凭据用于续期 |
-
-- `api`：先查询当天状态再提交，解析奖励；本地成功日期也会加密保存，避免重试重复领取。仅有 POST 的二开尝试 `checkin_path/status`。
-- `login`：重新登录或刷新会话，比较余额或订阅剩余额度增量；没有可验证增量不会误报成功。
-- `browser_action`：保存领取前的额度基线，生成 `ChallengeRequest`，由注入的 `ChallengeSolver` 操作页面；重试时验证真实额度增量。可用 `checkin_page_path` 指定页面路径。
-
-JWT 临期（45 秒）或 401 优先刷新双 Token；旧版没有刷新端点或 Refresh Token 已失效时，自动使用保存的密码 / OAuth 凭据重新登录。刷新结果由服务层和调度引擎使用存储 CAS 写入，包括刷新后其他接口失败的情况。只有单个失效 JWT 且没有续期凭据时，适配器无法凭空获得新会话，会转为结构化浏览器认证挑战。
-
-OAuth 优先纯 HTTP 回放，兼容 GET / POST start、callback、站点状态 Cookie 以及回调 fragment 中的双 Token。第三方 Cookie 只发送到可信对应 IdP；WAF、Turnstile、授权确认页与非预期跳转都会转成结构化挑战，而非提示人工处理。**Phase 3 不包含浏览器执行器**：没有配置求解器时任务保留为 `challenge_required`，Phase 4 接入后可无人值守接管。
-
-余额显示保留小数，公共 `Quota` / 用量 `Quota` 使用百万分之一美元（`metadata.quota_unit=micro_usd`）。`Profile.metadata` 包含 `subscription_quota`、`subscription_used_quota`、`subscription_expires_at`、可选 `subscription_reset_at`。用量优先 dashboard v2 并降级旧版 stats / 日志；24h 健康度只从带时间的真实请求或服务端分桶计算，不凭总量虚构 48 个采样点；无法获取时对应桶保持 0。
-
-## 构建与启动
-
-需要 Go 1.27.5 或更新版本。项目使用纯 Go `modernc.org/sqlite`，CGO 必须关闭。
+需要 Go **1.27.5+**。运行不需要 CGO；真实浏览器可使用本机 Chrome/Chromium/Edge，或外部 CDP。
 
 ```sh
 cp config.example.yaml config.yaml
-export ACH_AUTH_ADMIN_PASSWORD='请替换为强密码'
-CGO_ENABLED=0 go test ./...
-CGO_ENABLED=0 go build -o auto-checkin-hub ./cmd/server
+export ACH_AUTH_ADMIN_TOKEN='请替换为至少32字节的随机令牌'
+CGO_ENABLED=0 go build -trimpath -o auto-checkin-hub ./cmd/server
 ./auto-checkin-hub -config config.yaml
 ```
+
+访问 `http://127.0.0.1:8080`，使用管理员令牌登录。也可设置 `ACH_AUTH_ADMIN_PASSWORD`。未配置管理员凭据会拒绝启动。
 
 Windows PowerShell：
 
 ```powershell
-Copy-Item config.example.yaml config.yaml
-$env:ACH_AUTH_ADMIN_PASSWORD = '请替换为强密码'
+$env:ACH_AUTH_ADMIN_TOKEN = '请替换为强随机令牌'
 $env:CGO_ENABLED = '0'
-go test ./...
 go build -o auto-checkin-hub.exe ./cmd/server
-.\auto-checkin-hub.exe -config config.yaml
+.\auto-checkin-hub.exe
 ```
 
-配置文件可以缺省；服务监听地址默认为 `127.0.0.1:8080`。启动前必须通过 `ACH_AUTH_ADMIN_TOKEN` 或 `ACH_AUTH_ADMIN_PASSWORD` 配置管理员凭据；未设置时服务会拒绝启动。
+可执行 `./auto-checkin-hub -healthcheck` 检查已运行服务。首次启动自动创建 `data/hub.db` 和 `data/master.key`；备份时需同时保留主密钥和完整 SQLite 数据（建议停机备份或 SQLite backup API，不要只复制活跃 WAL 模式的主文件）。
 
-### 配置项与环境变量
+## Docker Compose
 
-| YAML 配置 | 环境变量 | 默认值 |
+`Dockerfile` 提供双目标：
+
+- **full（默认）**：Alpine + 静态 Go 二进制 + Chromium + 中文字体；UID/GID `10001` 非 root。
+- **lite**：同一静态二进制，不带浏览器；适合 HTTP 签到或 `ACH_BROWSER_CDP_URL`。不要依赖自动下载浏览器。
+
+```sh
+# Linux 挂载目录须允许容器 UID 10001 写入；不需要 chmod 777。
+mkdir -p data
+sudo chown 10001:10001 data
+export ACH_AUTH_ADMIN_TOKEN='请替换为强随机令牌'
+docker compose up -d --build
+docker compose ps
+docker compose logs --tail=100 hub
+```
+
+默认仅发布到宿主机回环 `127.0.0.1:8080`，挂载 `./data:/app/data`，启用 init、512 MiB shared memory、健康检查和自动重启。公网访问必须放在 HTTPS 反向代理及访问控制之后。
+
+```sh
+# 单独构建两个目标
+ docker build --target lite -t auto-checkin-hub:lite .
+ docker build --target full -t auto-checkin-hub:full .
+# Compose 使用 lite + 远端隔离 Chromium
+export ACH_IMAGE_TARGET=lite
+export ACH_BROWSER_CDP_URL='http://browser-host:9222'
+docker compose up -d --build
+```
+
+Chromium 沙箱默认开启。宿主机须支持非特权 user namespace；若平台限制了沙箱，使用部署在支持沙箱主机的外部 CDP，而不是把服务改成 root 或开放 privileged。CDP 能控制浏览器，必须处于可信私网；不要公开调试端口。单实例运行，不能让多个进程共享同一 SQLite/Profile 数据目录。
+
+## 账号配置
+
+### NewAPI
+
+控制台「账号与签到」→ 添加账号 → NewAPI，填写 HTTPS 根地址，先「探测站点能力」。支持：
+
+- PAT / 访问 Token；必要时附加 `user_id`（New-Api-User）。
+- 账号密码，兼容旧版及 v2 加密登录。
+- `cookie` 和可选 `refresh_cookie`（NewAPI 的 `new_api_refresh`）。
+- GitHub / LinuxDO OAuth：`oauth_provider` 与该身份站的 `oauth_cookie`；Cookie 不会发往其他身份站。
+
+`api` 模式先查当日签到状态，再提交；`login` 模式通过同日赠额或余额增量验证。只完成登录而没有可信领取证据不会报告签到成功。
+
+### Sub2API（新老版本）
+
+先探测 `/api/v1/settings/public`，旧版降级 health/setup/首页。支持：
+
+| 认证方式 | 加密凭据 |
+| --- | --- |
+| `token` | `access_token`、可选 `refresh_token`，也可只绑定 Refresh Token |
+| `password` | `email` 或 `username`、`password`；可选 `totp_secret` 自动 TOTP |
+| `cookie` | `cookie`，建议同时保存可续期的 Token/账号密码 |
+| `oauth` | `oauth_provider=github/linuxdo`、`oauth_cookie` |
+
+- **api**：可指定 `checkin_path`；默认依次尝试常见签到接口，POST-only 二开会尝试状态路径与本地日期防重。
+- **login**：重新登录，比较余额/订阅剩余额度增量。
+- **browser_action**：可指定 `checkin_page_path`、`checkin_path`；浏览器点击后必须观察该 API 响应的顶层 `success: true`，Provider 再验证余额增量。若站点不提供该成功信号，需按授权站点实际协议扩展适配器，不能仅凭 HTTP 200 判成功。
+
+余额按 USD 显示，内部配额为 micro USD；可用模型、订阅额度/到期时间与近 24h 请求健康条需点击刷新采集。缺失数据保持未知/无采样，不模拟健康统计。
+
+### 浏览器会话与登录配置
+
+`ACH_BROWSER_BIN` 指定浏览器路径；`ACH_BROWSER_CDP_URL` 支持 HTTP discovery 或 WebSocket。Profile 位于 `data_dir/profiles/<账号身份哈希>`，每账号隔离；远端 CDP 使用独立 BrowserContext，带域 Cookie 由 Vault 恢复，不接管远端默认 Profile。
+
+登录控件有常用自动选择器，可通过账号 `credentials` 配置 `login_username_selector`、`login_password_selector`、`login_otp_selector`、`login_submit_selector`、`challenge_success_selector`、`challenge_selector`、`challenge_token_selector`。若 SPA 将访问 Token 放在 localStorage，可设置 **`browser_token_storage_key`**，只在本站确认成功后读取这个键并 CAS 保存到 `access_token`；没有配置不会猜测或枚举存储。标准 Turnstile 使用 `input[name="cf-turnstile-response"]`；一次性 Token 仅用于当前重试。
+
+OAuth 只支持同一标签页授权流程；硬件密钥、新窗口、多步非标准 IdP 登录可能失败。第三方来源来自本地可信配置而非网页提示，模型无法扩大访问白名单。
+
+## VLM、代理与通知
+
+### 视觉模型
+
+「大模型 VLM」配置 OpenAI-compatible `base_url`、`model`、`api_key`、优先级（越小越优先）和开关。每次交互读取最新配置，无需重启。视觉自检发送两张随机顺序红蓝合成图验证端点是否真正读图；失败会明确返回，不宣称所有模型都支持视觉。
+
+密码、Cookie、TOTP 只用于本地填写；模型收到脱敏截图和元素几何，不能输入秘密字段。外部 VLM 仍属于数据出站：仅对信任且授权的网站启用。页面把秘密画到 canvas/图片时，DOM 遮罩不能保证完整覆盖。`ACH_BROWSER_SAVE_SCREENSHOTS=true` 才将脱敏截图加密落库；默认只保存结构化动作、坐标、模型、耗时和结果，不保存模型自由文本。
+
+### 代理池
+
+支持 HTTP(S) / SOCKS5；用户名密码拆分加密。账号 ID 为 0 表示全局；账号专属优先，再按优先级选择。代理只用于浏览器会话，普通 Provider HTTP 请求仍直连。连续 3 次连接失败标记不健康；配置代理全部不可用时禁止偷偷直连。编辑保存可重置健康。远端 CDP 的认证 SOCKS5 需要在浏览器主机部署桥接。
+
+### 通知渠道
+
+所有渠道可测试、编辑和禁用，敏感字段留空保留原值；要清除或改类型请删除后重建。
+
+| 类型 | 非敏感 `config` | 加密 `secrets` |
+| --- | --- | --- |
+| `telegram` | `chat_id`、可选 `api_base_url` | `bot_token` |
+| `feishu` | 无 | `webhook_url`、可选 `signing_secret` |
+| `wecom` | 无 | `webhook_url` |
+| `webhook` | 可选 `hmac_header`（默认 `X-Ach-Signature`） | `webhook_url`、`headers_json`、`hmac_secret` |
+
+通用 Webhook 为 JSON POST `{text, source, sent_at}`，可选签名是原始 UTF-8 请求体的 HMAC-SHA256，Header 为 `sha256=<hex>`。飞书签名遵循 timestamp + secret 的官方算法。禁止 HTTP 重定向携带通知或凭证；HTTP 2xx 内的业务失败码也算失败。通知失败写入脱敏日志，不影响已完成的签到结果；当前不提供持久消息队列或送达保证。
+
+「全部签到」是一批，Scheduler 同一轮到期账号是一批，手动单账号是一批，批次完成立即发汇总。不同排程/抖动产生的多批会分别推送，不冒充跨时区统一日结。异常告警在重试耗尽时发送（不是每次重试），并不自动无限重试。
+
+## 配置与 API
+
+环境变量优先于可选 `config.yaml`。
+
+| 配置 | 环境变量 | 默认值 |
 | --- | --- | --- |
 | `server.addr` | `ACH_SERVER_ADDR` | `127.0.0.1:8080` |
 | `data_dir` | `ACH_DATA_DIR` | `./data` |
-| `master_key` | `ACH_MASTER_KEY` | 未设置时首次启动生成 `data_dir/master.key` |
-| `auth.admin_token` | `ACH_AUTH_ADMIN_TOKEN` | 无 |
-| `auth.admin_password` | `ACH_AUTH_ADMIN_PASSWORD` | 无 |
+| `master_key` | `ACH_MASTER_KEY` | 首次生成 `data/master.key` |
+| `auth.admin_token` / `auth.admin_password` | `ACH_AUTH_ADMIN_TOKEN` / `ACH_AUTH_ADMIN_PASSWORD` | 必须至少一个 |
 | `schedule.checkin_at` | `ACH_SCHEDULE_CHECKIN_AT` | `09:00` |
 | `schedule.jitter_minutes` | `ACH_SCHEDULE_JITTER_MINUTES` | `10` |
 | `schedule.timezone` | `ACH_SCHEDULE_TIMEZONE` | `Asia/Shanghai` |
+| 浏览器（仅环境变量） | `ACH_BROWSER_BIN` / `ACH_BROWSER_CDP_URL` | 自动探测本机浏览器 |
+| 截图保存（仅环境变量） | `ACH_BROWSER_SAVE_SCREENSHOTS` | `false` |
 
-`ACH_MASTER_KEY` / `master_key` 接受 32 字节原始值、64 位十六进制或 Base64/Base64URL 编码的 32 字节密钥。环境变量优先于配置文件，再优先于本地密钥文件。密钥文件和 SQLite 数据库均应纳入安全备份；丢失主密钥后，已有密文无法解密。
+控制台排程保存到 SQLite 并更新账号排程；既有持久账号排程优先于启动环境默认值。主密钥支持 32 字节原始值、64 位 hex 或 Base64；不要在已有数据库上更换，否则密文不可解密。
 
-服务监听地址默认仅绑定回环接口。若需在可信网络内远程访问，请在反向代理上配置 TLS 和访问控制，并显式设置 `server.addr`；不要通过 URL 参数传递令牌。
+除 `/health`、`/auth/login` 外，下列路径均在 `/api/v1` 下且需要 `Authorization: Bearer <token>`：
 
-## API
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/health` | 健康探针，无敏感信息 |
+| POST | `/auth/login` | 管理员凭据换取 12h Session |
+| GET / PUT | `/settings` | 排程 |
+| GET | `/system/info` | 版本、Provider、浏览器配置状态（不探测远端连通） |
+| GET / POST | `/accounts` | 账号列表/创建 |
+| PUT / DELETE | `/accounts/{id}` | 编辑/删除 |
+| POST | `/accounts/{id}/checkin`、`/accounts/{id}/refresh` | 签到/采集 |
+| GET | `/accounts/{id}/logs`、`/jobs`、`/jobs/{id}` | 历史和任务 |
+| POST | `/checkin/run-all`、`/providers/probe` | 全量任务/站点探测 |
+| GET / POST | `/llm-providers`、`/proxies`、`/notify-channels` | 配置列表/创建 |
+| PUT / DELETE | `/{上述资源}/{id}` | 编辑/删除 |
+| POST | `/llm-providers/{id}/test`、`/notify-channels/{id}/test` | 视觉自检/测试通知 |
+| GET | `/challenge-traces?account_id=1&limit=100&since=<RFC3339>` | 过滤审计记录，最多 1000 条 |
 
-| 方法 | 路径 | 鉴权 | 用途 |
-| --- | --- | --- | --- |
-| `GET` | `/api/v1/health` | 否 | 健康状态 |
-| `POST` | `/api/v1/auth/login` | 否 | 通过 `admin_token` 或 `password` 登录并换取短期 Bearer Session |
-| `GET` | `/api/v1/settings` | 是 | 读取全局签到排程 |
-| `PUT` | `/api/v1/settings` | 是 | 校验、持久化并应用到账号的签到排程 |
-| `GET` | `/api/v1/system/info` | 是 | 服务版本及已注册 Provider 能力 |
-| `GET` / `POST` | `/api/v1/accounts` | 是 | 查询、新建账号（秘密仅在创建/编辑请求中传入） |
-| `PUT` / `DELETE` | `/api/v1/accounts/{id}` | 是 | 更新或删除账号 |
-| `POST` | `/api/v1/accounts/{id}/checkin` | 是 | 提交单账号签到任务；重复提交合并到同一账号任务 |
-| `POST` | `/api/v1/accounts/{id}/refresh` | 是 | 刷新账号档案、余额、模型与用量/健康度缓存 |
-| `GET` | `/api/v1/accounts/{id}/logs` | 是 | 查询该账号最近 30 天签到历史 |
-| `POST` | `/api/v1/checkin/run-all` | 是 | 提交全部启用账号的签到任务 |
-| `POST` | `/api/v1/providers/probe` | 是 | 探测站点 Provider 能力 |
-| `GET` | `/api/v1/jobs`、`/api/v1/jobs/{id}` | 是 | 查询运行中的任务状态与进程内任务记录 |
+列表不返回密钥明文。`config` 采用字段白名单；账户凭据不回传。HTTP 配置端点只能由可信管理员使用，它们会访问管理员配置的网络目标；不适合作为多租户公共代理。
 
-敏感 API 使用 `Authorization: Bearer <token>`；Session Token 由主密钥派生的 HMAC-SHA256 密钥签名，默认 12 小时过期。内嵌控制台将 Session Token 保存在当前标签页的 `sessionStorage`。
+## 安全与运维
 
-## 存储与安全
+- SQLite WAL、外键，AES-256-GCM AAD 绑定记录身份；账号轮换使用原子 CAS。
+- `master.key`、SQLite 和浏览器 Profile 都是敏感数据；Profile 不是 Vault 密文，目录必须仅服务账号可读。Windows 使用严格 ACL，备份也需要加密。
+- 控制台 Session 仅保存在标签页 `sessionStorage`；退出清除。不要把 Token 放到 URL、日志或提交到 Git。
+- 使用 TLS、防火墙、反向代理登录限速；不要把管理 API、Webhook 接收器或 CDP 无保护地暴露公网。
+- 外部站点/VLM/通知不可用会有界失败；无人值守不意味着承诺绕过所有验证。截图/通知可能携带运营信息，请自行评估第三方服务数据政策。
+- SIGTERM 停止 HTTP，取消 Runner 浏览器和退避，等待任务退出后关闭数据库。任务历史持久保存；进程内任务 ID 不跨重启。
 
-- SQLite 使用 `modernc.org/sqlite`，开启 WAL、外键约束和幂等迁移。
-- 保险箱使用 AES-256-GCM；凭证的 AEAD associated data 绑定到账户 ID 与凭证名，篡改或跨记录挪用将解密失败。
-- `PutCredential` 使用版本 CAS：新建传入 `expectedVersion=0`；更新传入读取到的版本号。版本不匹配返回 `storage.ErrVersionConflict`。
-- `master.key` 首次通过独占创建写入，POSIX 系统使用 `0600` 模式；Windows 部署应确保数据目录 ACL 仅允许可信账户访问。建议将该文件与数据库一起安全备份。
-- 服务配置和日志不回显管理员密码、令牌或主密钥。
-
-## 开发验证
+## 验证与 CI
 
 ```sh
 CGO_ENABLED=0 go test ./...
 CGO_ENABLED=0 go vet ./...
-CGO_ENABLED=0 go build ./cmd/server
+CGO_ENABLED=0 go build -o auto-checkin-hub ./cmd/server
 node --check internal/web/static/app.js
+node --check internal/web/static/admin.js
+# 仅 race 检测需要开启 CGO，产品构建仍保持零 CGO。
+CGO_ENABLED=1 go test -race ./...
 ```
+
+CI 在 push/PR 执行以上检查并构建 lite/full 镜像。集成测试覆盖：Mock 站点挑战 → 真正 Solver 状态机 → Vault CAS 回写 → NewAPI/Sub2API 成功签到 → Webhook 汇总；还包含通知签名、业务失败码、重定向拒绝、配置 CRUD/脱敏、视觉自检与 7 天清理。真实浏览器 smoke 在未发现 Chrome 的环境会跳过；外部生产站点的兼容性仍需用授权测试账号验收。

@@ -1,0 +1,156 @@
+package web
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"image/png"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/5iFish/auto-checkin-hub/internal/auth"
+	"github.com/5iFish/auto-checkin-hub/internal/config"
+	"github.com/5iFish/auto-checkin-hub/internal/notify"
+	"github.com/5iFish/auto-checkin-hub/internal/storage"
+)
+
+func adminHandler(t *testing.T) (http.Handler, *storage.Store) {
+	t.Helper()
+	v, _ := storage.NewVault(bytes.Repeat([]byte{5}, 32))
+	s, e := storage.Open(t.TempDir(), v)
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { s.Close() })
+	a, e := auth.New(auth.Config{AdminToken: "test-administrator", SessionKey: v.DeriveKey("session")})
+	if e != nil {
+		t.Fatal(e)
+	}
+	return NewWithAccounts(config.Default(), s, a, nil, nil, notify.New(s, nil)), s
+}
+func TestAdminAPICRUDAndAuthentication(t *testing.T) {
+	handler, store := adminHandler(t)
+	ctx := context.Background()
+	for _, path := range []string{"llm-providers", "proxies", "notify-channels", "challenge-traces"} {
+		if got := doRequest(handler, "GET", "/api/v1/"+path, "", nil); got.Code != 401 {
+			t.Fatalf("%s not protected: %d", path, got.Code)
+		}
+	}
+	for _, tc := range []struct{ path, create, update string }{
+		{"llm-providers", `{"name":"vision","provider_type":"openai","config":{"base_url":"https://example.com","model":"vision"},"api_key":"llm-private-secret","enabled":true}`, `{"name":"vision2","provider_type":"openai","config":{"base_url":"https://example.com","model":"vision2"},"enabled":true}`},
+		{"proxies", `{"name":"proxy","url":"http://user:proxy-private-secret@localhost:9090","enabled":true}`, `{"name":"proxy2","url":"http://localhost:9090","enabled":true}`},
+		{"notify-channels", `{"name":"notify","type":"webhook","secrets":{"webhook_url":"https://example.com/notify-private-secret"},"enabled":true}`, `{"name":"notify2","type":"webhook","enabled":true}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			res := doRequest(handler, "POST", "/api/v1/"+tc.path, "test-administrator", []byte(tc.create))
+			if res.Code != 201 {
+				t.Fatalf("create: %d %s", res.Code, res.Body.String())
+			}
+			var item struct {
+				ID int64 `json:"id"`
+			}
+			json.Unmarshal(res.Body.Bytes(), &item)
+			list := doRequest(handler, "GET", "/api/v1/"+tc.path, "test-administrator", nil)
+			if list.Code != 200 || strings.Contains(list.Body.String(), "private-secret") || strings.Contains(res.Body.String(), "private-secret") {
+				t.Fatal("list/create leaked secret")
+			}
+			path := fmt.Sprintf("/api/v1/%s/%d", tc.path, item.ID)
+			res = doRequest(handler, "PUT", path, "test-administrator", []byte(tc.update))
+			if res.Code != 200 {
+				t.Fatalf("update: %d %s", res.Code, res.Body.String())
+			}
+			switch tc.path {
+			case "llm-providers":
+				record, _ := store.GetLLMProvider(ctx, item.ID, true)
+				if record.APIKey != "llm-private-secret" {
+					t.Fatal("lost LLM secret")
+				}
+			case "proxies":
+				record, _ := store.GetProxy(ctx, item.ID)
+				if record.Password != "proxy-private-secret" {
+					t.Fatal("lost proxy password")
+				}
+			case "notify-channels":
+				record, _ := store.GetNotifyChannel(ctx, item.ID, true)
+				if record.Secrets["webhook_url"] != "https://example.com/notify-private-secret" {
+					t.Fatal("lost webhook secret")
+				}
+			}
+			if res := doRequest(handler, "DELETE", path, "test-administrator", nil); res.Code != 204 {
+				t.Fatalf("delete: %d", res.Code)
+			}
+			if res := doRequest(handler, "DELETE", path, "test-administrator", nil); res.Code != 404 {
+				t.Fatalf("missing: %d", res.Code)
+			}
+		})
+	}
+	id, _ := store.CreateAccount(ctx, "account", "newapi", "https://example.com")
+	_, err := store.SaveChallengeTrace(ctx, storage.ChallengeTrace{AccountID: id, ChallengeType: "waf", Status: "done", Metadata: map[string]any{"step": 1, "action": "passive"}, Evidence: []byte("redacted screenshot")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trace := doRequest(handler, "GET", fmt.Sprintf("/api/v1/challenge-traces?account_id=%d", id), "test-administrator", nil)
+	if trace.Code != 200 || !strings.Contains(trace.Body.String(), "screenshot_data_url") {
+		t.Fatalf("trace: %s", trace.Body.String())
+	}
+	if got := doRequest(handler, "GET", "/api/v1/challenge-traces?account_id=bad", "test-administrator", nil); got.Code != 400 {
+		t.Fatal("invalid filter")
+	}
+}
+
+func TestAdminVisualAndNotificationTests(t *testing.T) {
+	handler, store := adminHandler(t)
+	ctx := context.Background()
+	vlm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body)
+		messages := body["messages"].([]any)
+		blocks := messages[1].(map[string]any)["content"].([]any)
+		raw := blocks[1].(map[string]any)["image_url"].(map[string]any)["url"].(string)
+		data, _ := base64.StdEncoding.DecodeString(strings.SplitN(raw, ",", 2)[1])
+		img, err := png.Decode(bytes.NewReader(data))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		red, _, blue, _ := img.At(15, 15).RGBA()
+		mark := 2
+		if red > blue {
+			mark = 1
+		}
+		answer := fmt.Sprintf(`{"action":"click_mark","mark_id":%d}`, mark)
+		json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": answer}}}})
+	}))
+	defer vlm.Close()
+	id, err := store.CreateLLMProvider(ctx, storage.LLMProvider{Name: "visual-test", ProviderType: "openai", Enabled: true, Config: map[string]any{"base_url": vlm.URL, "model": "test"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := doRequest(handler, "POST", fmt.Sprintf("/api/v1/llm-providers/%d/test", id), "test-administrator", nil)
+	if got.Code != 200 {
+		t.Fatalf("visual: %s", got.Body.String())
+	}
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, `{}`) }))
+	defer sink.Close()
+	nid, err := store.CreateNotifyChannel(ctx, storage.NotifyChannel{Name: "test", Type: "webhook", Enabled: true, Secrets: map[string]string{"webhook_url": sink.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = doRequest(handler, "POST", fmt.Sprintf("/api/v1/notify-channels/%d/test", nid), "test-administrator", nil)
+	if got.Code != 200 {
+		t.Fatalf("notify: %s", got.Body.String())
+	}
+	_, err = store.SaveChallengeTrace(ctx, storage.ChallengeTrace{ChallengeType: "old", Status: "done", CreatedAt: time.Now().Add(-8 * 24 * time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := store.CleanupChallengeTraces(ctx, time.Now()); err != nil || removed != 1 {
+		t.Fatalf("cleanup=%d %v", removed, err)
+	}
+}

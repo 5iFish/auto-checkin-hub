@@ -114,6 +114,9 @@ func (p *Provider) CheckIn(ctx context.Context, session provider.Session) (provi
 	if mode == "login" {
 		return p.checkInByLogin(ctx, session)
 	}
+	if mode == "browser_action" {
+		return p.checkInByBrowserAction(ctx, session)
+	}
 	userID, err := p.identity(ctx, session)
 	if err != nil {
 		return provider.CheckInResult{}, err
@@ -642,9 +645,26 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 	siteJar, _ := cookiejar.New(nil)
 	siteClient := *p.client.http
 	siteClient.Jar = siteJar
-	state, err := p.oauthState(ctx, session.Account.BaseURL, providerName, &siteClient)
-	if err != nil {
-		return nil, err
+	siteURL, _ := url.Parse(session.Account.BaseURL)
+	for _, ck := range (&http.Request{Header: http.Header{"Cookie": []string{credential(session, "oauth_site_cookie")}}}).Cookies() {
+		ck.Path = "/"
+		siteJar.SetCookies(siteURL, []*http.Cookie{ck})
+	}
+	solution, solved := provider.ChallengeFromContext(ctx)
+	state := credential(session, "oauth_state")
+	if !solved || solution.Code == "" || state == "" {
+		state, err = p.oauthState(ctx, session.Account.BaseURL, providerName, &siteClient)
+		if err != nil {
+			return nil, err
+		}
+		session.Credentials["oauth_state"] = []byte(state)
+	}
+	parts := []string{}
+	for _, ck := range siteJar.Cookies(siteURL) {
+		parts = append(parts, ck.Name+"="+ck.Value)
+	}
+	if len(parts) > 0 {
+		session.Credentials["oauth_site_cookie"] = []byte(strings.Join(parts, "; "))
 	}
 	endpoint := p.oauthEndpoint(providerName)
 	providerURL, err := url.Parse(endpoint.AuthorizeURL)
@@ -677,7 +697,11 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 	providerURL.RawQuery = query.Encode()
 	current := providerURL.String()
 	var callback *url.URL
-	for hop := 0; hop < 5; hop++ {
+	if solved && solution.Code != "" {
+		callback, _ = url.Parse(session.Account.BaseURL + "/oauth/" + providerName)
+		callback.RawQuery = url.Values{"code": []string{solution.Code}, "state": []string{state}}.Encode()
+	}
+	for hop := 0; hop < 5 && callback == nil; hop++ {
 		req, e := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
 		if e != nil {
 			return nil, e
@@ -690,11 +714,14 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
 		_ = resp.Body.Close()
 		if isChallengePage(body) || resp.Header.Get("Cf-Mitigated") == "challenge" {
-			return nil, oauthChallenge(session.Account.BaseURL, "waf", resp, jar, providerURL, providerName)
+			return nil, oauthChallenge(session.Account.BaseURL, "waf", resp, jar, providerURL, providerName, state, current)
 		}
 		if resp.StatusCode/100 != 3 {
 			if resp.StatusCode == 403 || resp.StatusCode == 401 {
-				return nil, oauthChallenge(session.Account.BaseURL, "waf", resp, jar, providerURL, providerName)
+				return nil, oauthChallenge(session.Account.BaseURL, "waf", resp, jar, providerURL, providerName, state, current)
+			}
+			if resp.StatusCode == http.StatusOK {
+				return nil, oauthChallenge(session.Account.BaseURL, "waf", resp, jar, providerURL, providerName, state, current)
 			}
 			return nil, fmt.Errorf("OAuth authorize returned HTTP %d", resp.StatusCode)
 		}
@@ -752,13 +779,16 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 	return result, nil
 }
 
-func oauthChallenge(base, kind string, response *http.Response, jar http.CookieJar, providerURL *url.URL, providerName string) error {
+func oauthChallenge(base, kind string, response *http.Response, jar http.CookieJar, providerURL *url.URL, providerName, state, current string) error {
 	challenge := challengeError(base, kind, response)
 	var typed *ChallengeError
 	if !errors.As(challenge, &typed) {
 		return challenge
 	}
 	typed.Rotated = rotatedOAuthCredentials(jar, providerURL, providerName)
+	typed.Challenge.Type = provider.ChallengeOAuth
+	typed.Challenge.URL = current
+	typed.Challenge.Metadata = map[string]string{"action": "oauth", "provider": providerName, "state": state, "callback_url": strings.TrimRight(base, "/") + "/oauth/" + providerName}
 	return typed
 }
 

@@ -7,6 +7,7 @@
   <title>自动签到中心</title>
   <link rel="stylesheet" href="/app.css">
   <script src="/app.js" defer></script>
+  <script src="/admin.js" defer></script>
 </head>
 <body>
   <main class="shell">
@@ -16,12 +17,20 @@
     </header>
 
     <section class="intro" aria-labelledby="page-title">
-      <p class="eyebrow">AUTO CHECKIN HUB · PHASE 1</p>
+      <p class="eyebrow">AUTO CHECKIN HUB · OPERATIONS</p>
       <h1 id="page-title">让日常维护，<span>井然有序。</span></h1>
       <p class="lead">独立运行的公益站签到控制台。查看服务状态，管理排程偏好。</p>
     </section>
 
-    <section class="dashboard" aria-label="系统控制台">
+    <nav class="tabs" aria-label="控制台导航">
+      <button type="button" class="tab active" data-tab="accounts-panel" aria-current="page">账号与签到</button>
+      <button type="button" class="tab" data-tab="llm-panel">大模型 VLM</button>
+      <button type="button" class="tab" data-tab="proxies-panel">代理池</button>
+      <button type="button" class="tab" data-tab="notify-panel">通知渠道</button>
+      <button type="button" class="tab" data-tab="traces-panel">过检审计</button>
+      <button type="button" class="tab" data-tab="system-panel">系统与排程</button>
+    </nav>
+    <section id="system-panel" class="dashboard tab-panel" aria-label="系统控制台" hidden>
       <article class="card status-card">
         <div class="card-heading">
           <div><p class="eyebrow">SYSTEM</p><h2>系统状态</h2></div>
@@ -30,6 +39,8 @@
         <dl class="info-grid">
           <div><dt>服务版本</dt><dd id="version">—</dd></div>
           <div><dt>已注册 Provider</dt><dd id="providers">—</dd></div>
+          <div><dt>浏览器配置状态</dt><dd id="browser-status">—</dd></div>
+          <div><dt>审计保存策略</dt><dd>默认保留 7 天，截图默认关闭</dd></div>
         </dl>
       </article>
 
@@ -59,7 +70,7 @@
       </article>
     </section>
 
-    <section class="accounts-section" aria-labelledby="accounts-title">
+    <section id="accounts-panel" class="accounts-section tab-panel" aria-labelledby="accounts-title">
       <div class="section-heading">
         <div><p class="eyebrow">ACCOUNTS</p><h2 id="accounts-title">签到账号</h2></div>
         <div class="section-actions"><button class="button button-quiet" id="run-all" type="button">立即全部签到</button><button class="button button-primary" id="add-account" type="button">添加账号 <span aria-hidden="true">＋</span></button></div>
@@ -68,7 +79,28 @@
       <div id="accounts-list" class="accounts-list"><p class="empty-state">正在读取账号…</p></div>
     </section>
 
-    <footer><span>为稳定、透明、可持续的公益服务而造</span><span>独立运行 · 凭证加密 · 零 CGO</span></footer>
+    <section id="llm-panel" class="tab-panel" hidden>
+      <div class="section-heading"><div><p class="eyebrow">VISION MODELS</p><h2>大模型配置</h2></div><button class="button button-primary" data-add="llm" type="button">添加模型</button></div>
+      <p class="lead">OpenAI 兼容视觉端点，优先级越小越优先；主模型失败自动切换备用。图片仅在配置的授权站点自动化时发往此端点。</p>
+      <p class="form-message" id="llm-message" role="status"></p><div id="llm-list" class="accounts-list"></div>
+    </section>
+    <section id="proxies-panel" class="tab-panel" hidden>
+      <div class="section-heading"><div><p class="eyebrow">NETWORK</p><h2>代理池配置</h2></div><button class="button button-primary" data-add="proxies" type="button">添加代理</button></div>
+      <p class="lead">支持 HTTP / HTTPS / SOCKS5；用于浏览器交互。账号专属代理优先，连续三次连接失败标记不健康，可编辑保存后恢复。</p>
+      <p class="form-message" id="proxies-message" role="status"></p><div id="proxies-list" class="accounts-list"></div>
+    </section>
+    <section id="notify-panel" class="tab-panel" hidden>
+      <div class="section-heading"><div><p class="eyebrow">NOTIFICATIONS</p><h2>通知渠道</h2></div><button class="button button-primary" data-add="notify" type="button">添加渠道</button></div>
+      <p class="lead">签到批次完成后推送汇总与奖励，重试耗尽推送异常告警。Webhook 地址和自定义 Header 均加密保存。</p>
+      <p class="form-message" id="notify-message" role="status"></p><div id="notify-list" class="accounts-list"></div>
+    </section>
+    <section id="traces-panel" class="tab-panel" hidden>
+      <div class="section-heading"><div><p class="eyebrow">AUDIT TRAIL</p><h2>过检审计回放</h2></div></div>
+      <form id="traces-filter" class="filter-row"><label class="field"><span>账号 ID（留空显示全部）</span><input name="account_id" type="number" min="1"></label><button class="button button-primary" type="submit">查询最近 100 步</button></form>
+      <p class="lead">记录步骤动作、模型、坐标、耗时和验证结果。不保存模型自由文本；截图只有显式启用后才保留脱敏版本。</p>
+      <p id="traces-message" class="form-message" role="status"></p><div id="traces-list" class="accounts-list"></div>
+    </section>
+    <footer><span>仅用于自有账号及明确授权的站点</span><span>独立运行 · 凭证加密 · 零 CGO</span></footer>
   </main>
 
   <dialog id="login-dialog" class="login-dialog" aria-labelledby="login-title">
@@ -94,7 +126,7 @@
         <label class="field field-wide"><span>站点地址</span><input name="base_url" type="url" placeholder="https://example.com" required></label>
         <div class="field field-wide probe-row"><p id="probe-message" class="form-message" role="status"></p><button class="button button-quiet" id="probe-site" type="button">探测站点能力</button></div>
         <label class="field"><span>认证方式</span><select name="auth_mode"><option value="token">PAT / 访问令牌</option><option value="password">站点账号密码</option><option value="cookie">站点 Cookie</option><option value="oauth">第三方 OAuth 会话</option></select></label>
-        <label class="field"><span>签到模式</span><select name="checkin_mode"><option value="api">标准接口签到</option><option value="login">登录即签到</option><option value="browser_action">页面动作签到（Sub2API）</option></select></label>
+        <label class="field"><span>签到模式</span><select name="checkin_mode"><option value="api">标准接口签到</option><option value="login">登录即签到</option><option value="browser_action">页面动作签到</option></select></label>
         <label class="field auth-field" data-auth="token"><span>访问令牌 / PAT</span><input name="access_token" type="password" autocomplete="new-password"></label>
         <label class="field auth-field" data-auth="token"><span>New-Api-User ID（可选）</span><input name="user_id" inputmode="numeric" pattern="[0-9]*"></label>
         <label class="field auth-field" data-auth="password"><span>站点邮箱 / 用户名</span><input name="username" autocomplete="username"></label>
@@ -108,6 +140,8 @@
         <label class="field sub2api-field"><span>2FA TOTP 码（可选，仅本次有效）</span><input name="totp_code" inputmode="numeric" pattern="[0-9]{6}" autocomplete="off"></label>
         <label class="field sub2api-field"><span>自定义签到 API 路径（可选）</span><input name="checkin_path" placeholder="/api/v1/user/checkin"></label>
         <label class="field sub2api-field"><span>页面签到路径（可选）</span><input name="checkin_page_path" placeholder="/dashboard"></label>
+        <label class="field"><span>浏览器会话 Token 存储键（可选）</span><input name="browser_token_storage_key" placeholder="例如 access_token，仅按站点实际配置"></label>
+        <label class="field"><span>本地登录成功选择器（可选）</span><input name="challenge_success_selector" placeholder="例如 [data-user-profile]"></label>
         <label class="field"><span>每日签到时间</span><input name="checkin_at" type="time" required></label>
         <label class="field"><span>抖动上限（分钟）</span><input name="jitter_minutes" type="number" min="0" max="1440" required></label>
         <label class="field field-wide"><span>IANA 时区</span><input name="timezone" type="text" placeholder="Asia/Shanghai" required></label>
@@ -120,6 +154,15 @@
 
   <dialog id="history-dialog" class="history-dialog" aria-labelledby="history-title">
     <section class="editor-card"><div class="card-heading"><div><p class="eyebrow">CHECK-IN HISTORY</p><h2 id="history-title">最近 30 天签到记录</h2></div><button class="button button-quiet" id="close-history" type="button">关闭</button></div><pre id="history-content" class="history-content"></pre></section>
+  </dialog>
+  <dialog id="resource-dialog" class="editor-dialog" aria-labelledby="resource-title">
+    <form id="resource-form" class="editor-card" autocomplete="off">
+      <div class="card-heading"><h2 id="resource-title">配置</h2><button id="resource-close" type="button" class="button button-quiet">关闭</button></div>
+      <div id="resource-fields" class="editor-grid"></div>
+      <p class="security-note">密钥留空保留原值。测试会向配置的服务发送测试消息或合成图片。</p>
+      <p id="resource-message" class="form-message error-message" role="alert"></p>
+      <div class="form-footer"><button type="submit" class="button button-primary">保存配置</button></div>
+    </form>
   </dialog>
 </body>
 </html>

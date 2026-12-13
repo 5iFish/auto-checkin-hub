@@ -87,6 +87,14 @@ func (c *Client) request(ctx context.Context, base, method, path, token string, 
 	}
 	var payload []byte
 	if body != nil {
+		if solution, ok := provider.ChallengeFromContext(ctx); ok && solution.Token != "" {
+			var object map[string]any
+			encoded, _ := json.Marshal(body)
+			if json.Unmarshal(encoded, &object) == nil && object != nil {
+				object["turnstile"] = solution.Token
+				body = object
+			}
+		}
 		payload, err = json.Marshal(body)
 		if err != nil {
 			return nil, nil, errors.New("invalid request data")

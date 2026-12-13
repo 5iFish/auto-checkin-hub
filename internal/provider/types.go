@@ -148,6 +148,7 @@ const (
 
 type ChallengeRequest struct {
 	ID        string            `json:"id"`
+	AccountID int64             `json:"account_id,omitempty"`
 	Site      SiteType          `json:"site"`
 	Type      ChallengeType     `json:"type"`
 	URL       string            `json:"url"`
@@ -157,12 +158,24 @@ type ChallengeRequest struct {
 	ExpiresAt time.Time         `json:"expires_at,omitempty"`
 }
 
+type ChallengeCookie struct {
+	Name     string    `json:"name"`
+	Value    string    `json:"value"`
+	Domain   string    `json:"domain"`
+	Path     string    `json:"path,omitempty"`
+	Secure   bool      `json:"secure,omitempty"`
+	HTTPOnly bool      `json:"http_only,omitempty"`
+	Expires  time.Time `json:"expires,omitempty"`
+}
+
 type ChallengeSolution struct {
-	Token     string            `json:"token,omitempty"`
-	Code      string            `json:"code,omitempty"`
-	Headers   map[string]string `json:"headers,omitempty"`
-	Cookies   map[string]string `json:"cookies,omitempty"`
-	ExpiresAt time.Time         `json:"expires_at,omitempty"`
+	ActionCompleted bool              `json:"action_completed,omitempty"`
+	Token           string            `json:"token,omitempty"`
+	Code            string            `json:"code,omitempty"`
+	Headers         map[string]string `json:"headers,omitempty"`
+	Cookies         map[string]string `json:"cookies,omitempty"`
+	CookieJar       []ChallengeCookie `json:"cookie_jar,omitempty"`
+	ExpiresAt       time.Time         `json:"expires_at,omitempty"`
 }
 
 type ChallengeSolver interface {

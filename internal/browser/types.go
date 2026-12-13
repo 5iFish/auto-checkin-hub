@@ -29,6 +29,7 @@ type Proxy struct{ URL, Username, Password string }
 type OpenOptions struct {
 	ProfileKey string
 	Proxy      *Proxy
+	Goal       Goal // OAuth 回调必须在导航前配置，避免浏览器提前消费 code。
 	// AllowedOrigins 是精确的 scheme://host[:port] 白名单。凭据不跨来源填写。
 	AllowedOrigins []string
 	// SensitiveValues 仅供本地截图遮罩，不得进入 VLM 请求。
@@ -46,6 +47,8 @@ type Goal struct {
 	TokenSelector     string
 	CallbackURL       string
 	OAuthState        string
+	SessionOrigin     string
+	SessionTokenKey   string
 	// browser_action 的网络确认必须同时设置响应地址和 JSON 布尔字段。
 	ResponseURL        string
 	ResponseSuccessKey string
@@ -60,6 +63,7 @@ type State struct {
 	Completed     bool
 	Token         string
 	Code          string
+	SiteToken     string
 }
 
 type Snapshot struct {

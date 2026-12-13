@@ -33,9 +33,22 @@ type Job struct {
 	Attempts    int        `json:"attempts"`
 	Message     string     `json:"message,omitempty"`
 	Error       string     `json:"error,omitempty"`
+	Reward      string     `json:"reward,omitempty"`
+	Already     bool       `json:"already_checked_in,omitempty"`
 	CreatedAt   time.Time  `json:"created_at"`
 	StartedAt   *time.Time `json:"started_at,omitempty"`
 	CompletedAt *time.Time `json:"completed_at,omitempty"`
+	batchID     string
+}
+
+type BatchSummary struct {
+	ID          string    `json:"id"`
+	StartedAt   time.Time `json:"started_at"`
+	CompletedAt time.Time `json:"completed_at"`
+	Jobs        []Job     `json:"jobs"`
+	Succeeded   int       `json:"succeeded"`
+	Already     int       `json:"already_checked_in"`
+	Failed      int       `json:"failed"`
 }
 
 type Sleeper func(context.Context, time.Duration) error
@@ -43,18 +56,32 @@ type RunnerOptions struct {
 	ChallengeSolver provider.ChallengeSolver
 	Sleeper         Sleeper
 	Random          func(min, max time.Duration) time.Duration
+	OnBatchComplete func(context.Context, BatchSummary)
+	OnAlert         func(context.Context, storage.Account, string)
+}
+
+type batchState struct {
+	summary   BatchSummary
+	remaining int
 }
 
 type Runner struct {
-	store     *storage.Store
-	registry  *provider.Registry
-	solver    provider.ChallengeSolver
-	sleep     Sleeper
-	random    func(time.Duration, time.Duration) time.Duration
-	mu        sync.Mutex
-	jobs      map[string]*Job
-	active    map[int64]string
-	lastStart time.Time
+	store           *storage.Store
+	registry        *provider.Registry
+	solver          provider.ChallengeSolver
+	sleep           Sleeper
+	random          func(time.Duration, time.Duration) time.Duration
+	onBatchComplete func(context.Context, BatchSummary)
+	onAlert         func(context.Context, storage.Account, string)
+	mu              sync.Mutex
+	jobs            map[string]*Job
+	active          map[int64]string
+	batches         map[string]*batchState
+	lastStart       time.Time
+	life            context.Context
+	cancel          context.CancelFunc
+	workers         sync.WaitGroup
+	closed          bool
 }
 
 func NewRunner(store *storage.Store, registry *provider.Registry, options RunnerOptions) *Runner {
@@ -71,7 +98,8 @@ func NewRunner(store *storage.Store, registry *provider.Registry, options Runner
 			return min + time.Duration(rand.Int63n(int64(max-min)+1))
 		}
 	}
-	return &Runner{store: store, registry: registry, solver: options.ChallengeSolver, sleep: sleep, random: random, jobs: map[string]*Job{}, active: map[int64]string{}}
+	life, cancel := context.WithCancel(context.Background())
+	return &Runner{store: store, registry: registry, solver: options.ChallengeSolver, sleep: sleep, random: random, onBatchComplete: options.OnBatchComplete, onAlert: options.OnAlert, jobs: map[string]*Job{}, active: map[int64]string{}, batches: map[string]*batchState{}, life: life, cancel: cancel}
 }
 
 func (r *Runner) Enqueue(ctx context.Context, accountID int64) (Job, error) {
@@ -82,20 +110,62 @@ func (r *Runner) Enqueue(ctx context.Context, accountID int64) (Job, error) {
 	if !account.Enabled {
 		return Job{}, errors.New("account is disabled")
 	}
-	r.mu.Lock()
-	if id := r.active[accountID]; id != "" {
-		job := cloneJob(r.jobs[id])
-		r.mu.Unlock()
-		return job, nil
+	jobs := r.EnqueueBatch(ctx, []storage.Account{account})
+	if len(jobs) == 0 {
+		return Job{}, errors.New("unable to enqueue account")
 	}
-	id := newJobID()
-	job := &Job{ID: id, AccountID: accountID, Status: JobQueued, CreatedAt: time.Now().UTC()}
-	r.jobs[id] = job
-	r.active[accountID] = id
-	result := cloneJob(job)
+	return jobs[0], nil
+}
+
+// EnqueueBatch starts all eligible accounts as one completion-tracked batch.
+func (r *Runner) EnqueueBatch(_ context.Context, accounts []storage.Account) []Job {
+	type pendingJob struct {
+		id      string
+		account storage.Account
+	}
+	pending := make([]pendingJob, 0, len(accounts))
+	jobs := make([]Job, 0, len(accounts))
+	batchID := newJobID()
+	started := time.Now().UTC()
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return jobs
+	}
+	// 进程内仅保留最近 1000 个已完成任务；持久历史仍在 SQLite。
+	if len(r.jobs) > 1000 {
+		for id, job := range r.jobs {
+			if job.CompletedAt != nil && time.Since(*job.CompletedAt) > time.Hour {
+				delete(r.jobs, id)
+			}
+		}
+	}
+	for _, account := range accounts {
+		if !account.Enabled {
+			continue
+		}
+		if activeID := r.active[account.ID]; activeID != "" {
+			if existing := r.jobs[activeID]; existing != nil {
+				jobs = append(jobs, cloneJob(existing))
+			}
+			continue
+		}
+		id := newJobID()
+		job := &Job{ID: id, AccountID: account.ID, Status: JobQueued, CreatedAt: started, batchID: batchID}
+		r.jobs[id] = job
+		r.active[account.ID] = id
+		pending = append(pending, pendingJob{id: id, account: account})
+		jobs = append(jobs, cloneJob(job))
+	}
+	if len(pending) > 0 {
+		r.batches[batchID] = &batchState{summary: BatchSummary{ID: batchID, StartedAt: started, Jobs: make([]Job, 0, len(pending))}, remaining: len(pending)}
+	}
+	r.workers.Add(len(pending))
 	r.mu.Unlock()
-	go r.execute(id, account)
-	return result, nil
+	for _, item := range pending {
+		go func() { defer r.workers.Done(); r.execute(item.id, item.account) }()
+	}
+	return jobs
 }
 
 func (r *Runner) RunAll(ctx context.Context) ([]Job, error) {
@@ -103,18 +173,7 @@ func (r *Runner) RunAll(ctx context.Context) ([]Job, error) {
 	if err != nil {
 		return nil, err
 	}
-	jobs := make([]Job, 0, len(accounts))
-	for _, account := range accounts {
-		if !account.Enabled {
-			continue
-		}
-		job, enqueueErr := r.Enqueue(ctx, account.ID)
-		if enqueueErr != nil {
-			continue
-		}
-		jobs = append(jobs, job)
-	}
-	return jobs, nil
+	return r.EnqueueBatch(ctx, accounts), nil
 }
 
 func (r *Runner) GetJob(id string) (Job, bool) {
@@ -137,8 +196,18 @@ func (r *Runner) Jobs() []Job {
 	return out
 }
 
+// Close 停止接收任务，取消浏览器和退避并等待回调退出，必须先于 Store.Close。
+func (r *Runner) Close() {
+	r.mu.Lock()
+	r.closed = true
+	r.cancel()
+	r.mu.Unlock()
+	r.workers.Wait()
+}
+
 func (r *Runner) execute(jobID string, account storage.Account) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(r.life, 20*time.Minute)
+	defer cancel()
 	r.updateJob(jobID, func(j *Job) { j.Status = JobRunning; now := time.Now().UTC(); j.StartedAt = &now })
 	_ = r.store.SetAccountStatus(ctx, account.ID, "running", "")
 	if err := r.waitGlobalSpacing(ctx); err != nil {
@@ -150,19 +219,12 @@ func (r *Runner) execute(jobID string, account storage.Account) {
 		r.fail(jobID, account.ID, errors.New("provider unavailable"))
 		return
 	}
-	secrets, err := r.store.ListCredentials(ctx, account.ID)
+	snapshot, err := storage.LoadCredentialSnapshot(ctx, r.store, account.ID)
 	if err != nil {
 		r.fail(jobID, account.ID, errors.New("unable to read encrypted credentials"))
 		return
 	}
-	creds := make(provider.Credentials, len(secrets)+2)
-	versions := make(map[string]uint64, len(secrets))
-	original := make(map[string][]byte, len(secrets))
-	for name, record := range secrets {
-		creds[name] = append([]byte(nil), record.Value...)
-		versions[name] = record.Version
-		original[name] = append([]byte(nil), record.Value...)
-	}
+	creds := provider.Credentials(snapshot.Values)
 	creds["auth_mode"] = []byte(account.AuthMode)
 	creds["checkin_mode"] = []byte(account.CheckInMode)
 	session := provider.Session{Account: provider.SiteAccount{ID: account.ID, Name: account.Name, SiteType: provider.SiteType(account.SiteType), BaseURL: account.BaseURL, Timezone: account.Timezone}, Credentials: creds}
@@ -175,8 +237,21 @@ func (r *Runner) execute(jobID string, account storage.Account) {
 				session.Credentials[name] = append([]byte(nil), value...)
 			}
 		}
-		if saveErr := r.persistRotations(ctx, account.ID, session.Credentials, original, versions); saveErr != nil && runErr == nil {
-			runErr = fmt.Errorf("failed to save rotated credentials")
+		var challenge provider.ChallengeRequest
+		if errors.Is(runErr, provider.ErrChallengeRequired) {
+			if value, ok := runErr.(interface {
+				ChallengeRequest() provider.ChallengeRequest
+			}); ok {
+				challenge = value.ChallengeRequest()
+				challenge.AccountID = account.ID
+				if state := challenge.Metadata["state"]; state != "" {
+					session.Credentials["oauth_state"] = []byte(state)
+				}
+			}
+		}
+		if saveErr := snapshot.Flush(ctx); saveErr != nil {
+			r.fail(jobID, account.ID, errors.New("failed to save rotated credentials (CAS conflict)"))
+			return
 		}
 		if runErr == nil {
 			result.Message = redactMessage(result.Message, creds)
@@ -192,6 +267,8 @@ func (r *Runner) execute(jobID string, account storage.Account) {
 				r.finish(jobID, JobFailed, "", "failed to store check-in result")
 				return
 			}
+			already := strings.Contains(strings.ToLower(result.Message), "already checked")
+			r.updateJob(jobID, func(j *Job) { j.Reward = result.Reward; j.Already = already })
 			r.finish(jobID, jobStatus, result.Message, "")
 			return
 		}
@@ -200,16 +277,23 @@ func (r *Runner) execute(jobID string, account storage.Account) {
 			if r.solver == nil {
 				_ = r.store.SetAccountStatus(ctx, account.ID, "challenge_required", "interactive challenge required")
 				_ = r.store.SaveCheckIn(ctx, account.ID, "challenge_required", "interactive challenge required", time.Now().UTC())
+				r.notifyAlert(ctx, account, "interactive challenge required")
 				r.finish(jobID, JobNeedsChallenge, "", "interactive challenge required")
 				return
 			}
 			if challenge, ok := runErr.(interface {
 				ChallengeRequest() provider.ChallengeRequest
 			}); ok {
-				solution, solveErr := r.solver.Solve(ctx, challenge.ChallengeRequest())
+				challengeRequest := challenge.ChallengeRequest()
+				challengeRequest.AccountID = account.ID
+				solution, solveErr := r.solver.Solve(ctx, challengeRequest)
 				if solveErr != nil {
 					lastErr = errors.New("challenge solver failed")
 				} else {
+					if err := snapshot.Reload(ctx); err != nil {
+						r.fail(jobID, account.ID, errors.New("failed to reload browser credentials"))
+						return
+					}
 					ctx = provider.ContextWithChallenge(ctx, solution)
 					if retry < maxRetries {
 						continue
@@ -236,6 +320,7 @@ func (r *Runner) execute(jobID string, account storage.Account) {
 		}
 	}
 	_ = r.store.SaveCheckIn(ctx, account.ID, "failed", message, time.Now().UTC())
+	r.notifyAlert(ctx, account, message)
 	r.finish(jobID, JobFailed, "", message)
 }
 
@@ -284,8 +369,17 @@ func (r *Runner) waitGlobalSpacing(ctx context.Context) error {
 	return nil
 }
 func (r *Runner) fail(jobID string, accountID int64, err error) {
-	_ = r.store.SetAccountStatus(context.Background(), accountID, "failed", err.Error())
+	ctx := context.Background()
+	_ = r.store.SetAccountStatus(ctx, accountID, "failed", err.Error())
+	if account, getErr := r.store.GetAccount(ctx, accountID); getErr == nil {
+		r.notifyAlert(ctx, account, err.Error())
+	}
 	r.finish(jobID, JobFailed, "", err.Error())
+}
+func (r *Runner) notifyAlert(ctx context.Context, account storage.Account, message string) {
+	if r.onAlert != nil {
+		r.onAlert(ctx, account, message)
+	}
 }
 func (r *Runner) updateJob(id string, update func(*Job)) {
 	r.mu.Lock()
@@ -295,10 +389,12 @@ func (r *Runner) updateJob(id string, update func(*Job)) {
 	}
 }
 func (r *Runner) finish(id string, status JobStatus, message, errText string) {
+	var completed *BatchSummary
+	var callback func(context.Context, BatchSummary)
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	j := r.jobs[id]
 	if j == nil {
+		r.mu.Unlock()
 		return
 	}
 	j.Status = status
@@ -307,6 +403,31 @@ func (r *Runner) finish(id string, status JobStatus, message, errText string) {
 	now := time.Now().UTC()
 	j.CompletedAt = &now
 	delete(r.active, j.AccountID)
+	if j.batchID != "" {
+		if batch := r.batches[j.batchID]; batch != nil {
+			finished := cloneJob(j)
+			batch.summary.Jobs = append(batch.summary.Jobs, finished)
+			if finished.Already {
+				batch.summary.Already++
+			} else if finished.Status == JobSucceeded {
+				batch.summary.Succeeded++
+			} else {
+				batch.summary.Failed++
+			}
+			batch.remaining--
+			if batch.remaining <= 0 {
+				batch.summary.CompletedAt = now
+				summary := batch.summary
+				completed = &summary
+				callback = r.onBatchComplete
+				delete(r.batches, j.batchID)
+			}
+		}
+	}
+	r.mu.Unlock()
+	if completed != nil && callback != nil {
+		callback(r.life, *completed)
+	}
 }
 func cloneJob(j *Job) Job {
 	if j == nil {

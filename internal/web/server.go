@@ -7,13 +7,18 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"os"
+	"os/exec"
 	"sort"
+
+	"github.com/go-rod/rod/lib/launcher"
 	"strings"
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/account"
 	"github.com/5iFish/auto-checkin-hub/internal/auth"
 	"github.com/5iFish/auto-checkin-hub/internal/config"
+	"github.com/5iFish/auto-checkin-hub/internal/notify"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
 )
@@ -31,25 +36,30 @@ type scheduleSettings struct {
 	Timezone      string `json:"timezone"`
 }
 type Server struct {
-	config    config.Config
-	store     *storage.Store
-	auth      *auth.Authenticator
-	providers map[provider.SiteType]provider.SiteProvider
-	accounts  *account.Service
-	version   string
+	config        config.Config
+	store         *storage.Store
+	auth          *auth.Authenticator
+	providers     map[provider.SiteType]provider.SiteProvider
+	accounts      *account.Service
+	notifications *notify.Engine
+	version       string
 }
 
 func New(cfg config.Config, store *storage.Store, authenticator *auth.Authenticator, providers []provider.SiteProvider) http.Handler {
 	return NewWithAccounts(cfg, store, authenticator, providers, nil)
 }
-func NewWithAccounts(cfg config.Config, store *storage.Store, authenticator *auth.Authenticator, providers []provider.SiteProvider, accounts *account.Service) http.Handler {
+func NewWithAccounts(cfg config.Config, store *storage.Store, authenticator *auth.Authenticator, providers []provider.SiteProvider, accounts *account.Service, notifications ...*notify.Engine) http.Handler {
 	registered := make(map[provider.SiteType]provider.SiteProvider, len(providers))
 	for _, p := range providers {
 		if p != nil {
 			registered[p.Type()] = p
 		}
 	}
-	s := &Server{config: cfg, store: store, auth: authenticator, providers: registered, accounts: accounts, version: Version}
+	var notifier *notify.Engine
+	if len(notifications) > 0 {
+		notifier = notifications[0]
+	}
+	s := &Server{config: cfg, store: store, auth: authenticator, providers: registered, accounts: accounts, notifications: notifier, version: Version}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.health)
 	mux.HandleFunc("POST /api/v1/auth/login", s.login)
@@ -67,6 +77,21 @@ func NewWithAccounts(cfg config.Config, store *storage.Store, authenticator *aut
 	mux.Handle("POST /api/v1/providers/probe", s.requireAuth(http.HandlerFunc(s.probeProvider)))
 	mux.Handle("GET /api/v1/jobs", s.requireAuth(http.HandlerFunc(s.listJobs)))
 	mux.Handle("GET /api/v1/jobs/{id}", s.requireAuth(http.HandlerFunc(s.getJob)))
+	mux.Handle("GET /api/v1/llm-providers", s.requireAuth(http.HandlerFunc(s.listLLMProviders)))
+	mux.Handle("POST /api/v1/llm-providers", s.requireAuth(http.HandlerFunc(s.createLLMProvider)))
+	mux.Handle("PUT /api/v1/llm-providers/{id}", s.requireAuth(http.HandlerFunc(s.updateLLMProvider)))
+	mux.Handle("DELETE /api/v1/llm-providers/{id}", s.requireAuth(http.HandlerFunc(s.deleteLLMProvider)))
+	mux.Handle("POST /api/v1/llm-providers/{id}/test", s.requireAuth(http.HandlerFunc(s.testLLMProvider)))
+	mux.Handle("GET /api/v1/proxies", s.requireAuth(http.HandlerFunc(s.listProxies)))
+	mux.Handle("POST /api/v1/proxies", s.requireAuth(http.HandlerFunc(s.createProxy)))
+	mux.Handle("PUT /api/v1/proxies/{id}", s.requireAuth(http.HandlerFunc(s.updateProxy)))
+	mux.Handle("DELETE /api/v1/proxies/{id}", s.requireAuth(http.HandlerFunc(s.deleteProxy)))
+	mux.Handle("GET /api/v1/notify-channels", s.requireAuth(http.HandlerFunc(s.listNotifyChannels)))
+	mux.Handle("POST /api/v1/notify-channels", s.requireAuth(http.HandlerFunc(s.createNotifyChannel)))
+	mux.Handle("PUT /api/v1/notify-channels/{id}", s.requireAuth(http.HandlerFunc(s.updateNotifyChannel)))
+	mux.Handle("DELETE /api/v1/notify-channels/{id}", s.requireAuth(http.HandlerFunc(s.deleteNotifyChannel)))
+	mux.Handle("POST /api/v1/notify-channels/{id}/test", s.requireAuth(http.HandlerFunc(s.testNotifyChannel)))
+	mux.Handle("GET /api/v1/challenge-traces", s.requireAuth(http.HandlerFunc(s.listChallengeTraces)))
 	mux.HandleFunc("/api/v1/", s.apiFallback)
 	mux.Handle("/", http.FileServer(http.FS(staticAssets())))
 	return securityHeaders(mux)
@@ -175,7 +200,19 @@ func (s *Server) systemInfo(w http.ResponseWriter, _ *http.Request) {
 		caps[string(site)] = p.Capabilities()
 	}
 	sort.Strings(types)
-	writeJSON(w, http.StatusOK, map[string]any{"version": s.version, "providers": types, "capabilities": caps})
+	status := "未找到本地浏览器；可配置外部 CDP"
+	if os.Getenv("ACH_BROWSER_CDP_URL") != "" {
+		status = "外部 CDP 已配置（连接将在任务执行时验证）"
+	} else if bin := os.Getenv("ACH_BROWSER_BIN"); bin != "" {
+		if _, err := exec.LookPath(bin); err == nil {
+			status = "本地浏览器已配置"
+		} else {
+			status = "配置的浏览器不可执行"
+		}
+	} else if _, ok := launcher.LookPath(); ok {
+		status = "已检测到本地浏览器"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"version": s.version, "providers": types, "capabilities": caps, "browser": map[string]any{"status": status, "screenshots_enabled": os.Getenv("ACH_BROWSER_SAVE_SCREENSHOTS") == "true"}})
 }
 func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
 	if s.accounts == nil {

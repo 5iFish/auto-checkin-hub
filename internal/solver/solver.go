@@ -30,12 +30,18 @@ type Login struct {
 }
 
 type Access struct {
-	AccountID      int64
-	ProfileKey     string
-	AllowedOrigins []string
-	Cookies        []browser.Cookie
-	Logins         []Login
-	Goal           browser.Goal
+	AccountID          int64
+	ProfileKey         string
+	AllowedOrigins     []string
+	Cookies            []browser.Cookie
+	Logins             []Login
+	Goal               browser.Goal
+	CredentialVersions map[string]uint64
+	CredentialValues   map[string][]byte
+	AuthMode           string
+	OAuthProvider      string
+	SiteOrigin         string
+	OAuthOrigin        string
 }
 
 // Result 保留带域的全部 Cookie，避免把第三方 OAuth Cookie 注入目标站点。
@@ -267,7 +273,7 @@ func (e *auditError) Error() string { return "无法写入交互审计记录" }
 func (e *auditError) Unwrap() error { return e.err }
 
 func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a Access, p storage.Proxy, round int) (Result, error) {
-	opts := browser.OpenOptions{ProfileKey: a.ProfileKey, AllowedOrigins: a.AllowedOrigins}
+	opts := browser.OpenOptions{ProfileKey: a.ProfileKey, AllowedOrigins: a.AllowedOrigins, Goal: a.Goal}
 	if p.ID != 0 {
 		opts.Proxy = &browser.Proxy{URL: p.URL, Username: p.Username, Password: p.Password}
 	}
@@ -529,15 +535,20 @@ func (s *Solver) collect(ctx context.Context, session browser.Session, request p
 	if err != nil {
 		return Result{}, errors.New("无法读取轮换后的授权 Cookie")
 	}
-	result := Result{Cookies: all, Solution: provider.ChallengeSolution{Cookies: map[string]string{}, Code: state.Code}}
+	result := Result{Cookies: all, Solution: provider.ChallengeSolution{Cookies: map[string]string{}, Code: state.Code, ExpiresAt: request.ExpiresAt}}
+	for _, c := range all {
+		result.Solution.CookieJar = append(result.Solution.CookieJar, provider.ChallengeCookie{Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path, Secure: c.Secure, HTTPOnly: c.HTTPOnly, Expires: c.Expires})
+	}
 	for _, c := range siteCookies {
 		if _, exists := result.Solution.Cookies[c.Name]; !exists {
 			result.Solution.Cookies[c.Name] = c.Value
 		}
 	}
-	if a.Goal.Kind == "oauth" {
+	result.Solution.ActionCompleted = a.Goal.Kind == "browser_action" && state.Completed
+	result.SiteToken = state.SiteToken
+	if a.Goal.Kind == "oauth" && result.SiteToken == "" {
 		result.SiteToken = state.Token
-	} else {
+	} else if a.Goal.Kind != "oauth" {
 		result.Solution.Token = state.Token
 	}
 	return result, nil

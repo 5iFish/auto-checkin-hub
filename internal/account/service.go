@@ -53,6 +53,7 @@ type Service struct {
 	registry        *provider.Registry
 	runner          *engine.Runner
 	scheduler       *engine.Scheduler
+	challengeSolver provider.ChallengeSolver
 	mu              sync.RWMutex
 	defaultSchedule config.ScheduleConfig
 }
@@ -63,6 +64,10 @@ func NewService(store *storage.Store, registry *provider.Registry, runner *engin
 		value = defaults[0]
 	}
 	return &Service{store: store, registry: registry, runner: runner, scheduler: scheduler, defaultSchedule: value}
+}
+
+func (s *Service) SetChallengeSolver(challengeSolver provider.ChallengeSolver) {
+	s.challengeSolver = challengeSolver
 }
 
 func (s *Service) List(ctx context.Context) ([]Summary, error) {
@@ -223,44 +228,25 @@ func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultEr
 	if err != nil {
 		return Cache{}, err
 	}
-	records, err := s.store.ListCredentials(ctx, id)
+	snapshot, err := storage.LoadCredentialSnapshot(ctx, s.store, id)
 	if err != nil {
 		return Cache{}, err
 	}
-	credentials := make(provider.Credentials, len(records)+2)
-	versions := make(map[string]uint64)
-	original := make(map[string][]byte)
-	for name, record := range records {
-		credentials[name] = append([]byte(nil), record.Value...)
-		versions[name] = record.Version
-		original[name] = append([]byte(nil), record.Value...)
-	}
+	credentials := provider.Credentials(snapshot.Values)
 	credentials["auth_mode"] = []byte(account.AuthMode)
 	credentials["checkin_mode"] = []byte(account.CheckInMode)
-	// 即使后续用量接口失败，已轮换的双 Token 也必须通过 CAS 落库，避免下一次使用已撤销的旧 Refresh Token。
+	// 即使后续用量接口失败，已轮换的双 Token 也必须通过 CAS 落库。
 	defer func() {
-		changed := map[string][]byte{}
-		expected := map[string]uint64{}
-		for name, value := range credentials {
-			if name == "auth_mode" || name == "checkin_mode" {
-				continue
-			}
-			if old, ok := original[name]; ok && string(old) == string(value) {
-				continue
-			}
-			changed[name] = append([]byte(nil), value...)
-			expected[name] = versions[name]
-		}
-		if len(changed) > 0 {
-			if err := s.store.PutCredentialsCAS(ctx, id, changed, expected); err != nil {
-				result = Cache{}
-				resultErr = fmt.Errorf("persist refreshed credentials: %w", err)
-			}
+		if err := snapshot.Flush(ctx); err != nil {
+			result = Cache{}
+			resultErr = fmt.Errorf("persist refreshed credentials: %w", err)
 		}
 	}()
 	session := provider.Session{Account: provider.SiteAccount{ID: id, Name: account.Name, SiteType: provider.SiteType(account.SiteType), BaseURL: account.BaseURL, Timezone: account.Timezone}, Credentials: credentials}
 	if refresher, ok := p.(provider.Refresher); ok && len(credentials["refresh_cookie"]) > 0 {
-		updated, refreshErr := refresher.Refresh(ctx, session)
+		updated, refreshErr := runWithChallenge(ctx, session, snapshot, s.challengeSolver, func(callCtx context.Context) (provider.Credentials, error) {
+			return refresher.Refresh(callCtx, session)
+		})
 		if refreshErr != nil {
 			return Cache{}, refreshErr
 		}
@@ -268,17 +254,23 @@ func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultEr
 			credentials[name] = append([]byte(nil), value...)
 		}
 	}
-	profile, err := p.GetProfile(ctx, session)
+	profile, err := runWithChallenge(ctx, session, snapshot, s.challengeSolver, func(callCtx context.Context) (provider.AccountProfile, error) {
+		return p.GetProfile(callCtx, session)
+	})
 	if err != nil {
 		return Cache{}, err
 	}
-	usage, err := p.GetUsage(ctx, session)
+	usage, err := runWithChallenge(ctx, session, snapshot, s.challengeSolver, func(callCtx context.Context) (provider.UsageSnapshot, error) {
+		return p.GetUsage(callCtx, session)
+	})
 	if err != nil {
 		return Cache{}, err
 	}
 	cache := Cache{Profile: &profile, Usage: &usage, RefreshedAt: time.Now().UTC()}
 	if statsProvider, ok := p.(provider.UsageStatsProvider); ok {
-		stats, err := statsProvider.GetUsageStats(ctx, session)
+		stats, err := runWithChallenge(ctx, session, snapshot, s.challengeSolver, func(callCtx context.Context) (provider.UsageStats, error) {
+			return statsProvider.GetUsageStats(callCtx, session)
+		})
 		if err == nil {
 			cache.UsageStats = &stats
 		} else if errors.Is(err, provider.ErrChallengeRequired) {
@@ -286,7 +278,9 @@ func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultEr
 		}
 	}
 	if modelsProvider, ok := p.(provider.ModelProvider); ok {
-		models, err := modelsProvider.GetModels(ctx, session)
+		models, err := runWithChallenge(ctx, session, snapshot, s.challengeSolver, func(callCtx context.Context) ([]string, error) {
+			return modelsProvider.GetModels(callCtx, session)
+		})
 		if err == nil {
 			cache.Models = models
 		} else if errors.Is(err, provider.ErrChallengeRequired) {
@@ -366,7 +360,7 @@ func (s *Service) validate(ctx context.Context, in Input) error {
 	if _, err := time.LoadLocation(in.Timezone); err != nil {
 		return fmt.Errorf("invalid timezone")
 	}
-	if in.CheckInMode != "api" && in.CheckInMode != "login" && !(in.SiteType == provider.SiteSub2API && in.CheckInMode == "browser_action") {
+	if in.CheckInMode != "api" && in.CheckInMode != "login" && in.CheckInMode != "browser_action" {
 		return ErrInvalidAccount
 	}
 	if in.AuthMode != "token" && in.AuthMode != "password" && in.AuthMode != "cookie" && in.AuthMode != "oauth" {
@@ -442,6 +436,41 @@ func cleanCredentials(values map[string]string) map[string][]byte {
 		}
 	}
 	return out
+}
+
+func runWithChallenge[T any](ctx context.Context, session provider.Session, snapshot *storage.CredentialSnapshot, solver provider.ChallengeSolver, call func(context.Context) (T, error)) (T, error) {
+	value, err := call(ctx)
+	if !errors.Is(err, provider.ErrChallengeRequired) || solver == nil {
+		return value, err
+	}
+	var challenge interface {
+		error
+		ChallengeRequest() provider.ChallengeRequest
+	}
+	if !errors.As(err, &challenge) {
+		return value, errors.New("provider returned an unsupported challenge")
+	}
+	request := challenge.ChallengeRequest()
+	request.AccountID = session.Account.ID
+	if state := request.Metadata["state"]; state != "" {
+		session.Credentials["oauth_state"] = []byte(state)
+	}
+	if rotated, ok := err.(interface{ RotatedCredentials() provider.Credentials }); ok {
+		for name, data := range rotated.RotatedCredentials() {
+			session.Credentials[name] = append([]byte(nil), data...)
+		}
+	}
+	if err := snapshot.Flush(ctx); err != nil {
+		return value, err
+	}
+	solution, solveErr := solver.Solve(ctx, request)
+	if solveErr != nil {
+		return value, fmt.Errorf("%w: challenge solver failed", provider.ErrChallengeRequired)
+	}
+	if err := snapshot.Reload(ctx); err != nil {
+		return value, err
+	}
+	return call(provider.ContextWithChallenge(ctx, solution))
 }
 
 func ParseID(raw string) (int64, error) {
