@@ -134,6 +134,9 @@ func (c *Client) request(ctx context.Context, base, method, path, token string, 
 		req.Header.Set("Cookie", storedCookie)
 	}
 	provider.ApplyChallengeHeaders(ctx, req.Header)
+	if method == http.MethodGet && (path == "/api/user/self" || strings.HasPrefix(path, "/api/log/self?")) {
+		req.Header.Set("Cache-Control", "no-cache, no-store")
+	}
 	if client == nil {
 		client = c.http
 	}

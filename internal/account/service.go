@@ -293,6 +293,7 @@ func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultEr
 				profile.Metadata = map[string]string{}
 			}
 			profile.Metadata["quota_per_unit"] = strconv.FormatInt(perUnit, 10)
+			profile.Balance = strconv.FormatFloat(float64(profile.Quota)/float64(perUnit), 'f', 2, 64)
 		}
 	}
 	usage, err := runWithChallenge(ctx, session, snapshot, s.challengeSolver, func(callCtx context.Context) (provider.UsageSnapshot, error) {

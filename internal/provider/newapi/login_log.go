@@ -1,0 +1,61 @@
+package newapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/5iFish/auto-checkin-hub/internal/provider"
+)
+
+// AgentRouter leaves setting empty and records the daily login credit as a
+// type-4 system event. Login timestamps and unrelated top-ups are insufficient.
+func needsDailyLog(session provider.Session, user wireUser) bool {
+	return user.Setting.AllowanceDate == "" && usesOAuthCookie(session)
+}
+
+var dailyCredit = regexp.MustCompile(`^每日签到成功[，,！!：:。 ]+增加额度[：: ]+[\s\p{Sc}\p{So}\x{FE0F}]*([0-9]+(?:\.[0-9]+)?)\s*额度$`)
+
+func (p *Provider) dailyCheckInLog(ctx context.Context, session provider.Session, user wireUser, now time.Time) (time.Time, error) {
+	local := now.In(accountLocation(session.Account))
+	start := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, local.Location())
+	path := fmt.Sprintf("/api/log/self?p=1&page_size=20&type=4&start_timestamp=%d&end_timestamp=%d", start.Unix(), now.Unix())
+	data, _, err := p.authorizedRequest(ctx, session, http.MethodGet, path, strconv.FormatInt(user.ID, 10), nil)
+	if err != nil {
+		return time.Time{}, err
+	}
+	var page struct {
+		Total *int `json:"total"`
+		Items []struct {
+			ID        int64  `json:"id"`
+			UserID    int64  `json:"user_id"`
+			Username  string `json:"username"`
+			Type      int    `json:"type"`
+			CreatedAt int64  `json:"created_at"`
+			Content   string `json:"content"`
+		} `json:"items"`
+	}
+	if json.Unmarshal(data, &page) != nil || page.Items == nil || len(page.Items) > 20 {
+		return time.Time{}, errors.New("invalid NewAPI daily check-in log")
+	}
+	for _, entry := range page.Items {
+		if entry.ID <= 0 || entry.Type != 4 || entry.UserID != user.ID || entry.Username != user.Username || entry.CreatedAt < start.Unix() || entry.CreatedAt > now.Unix() {
+			continue
+		}
+		match := dailyCredit.FindStringSubmatch(strings.TrimSpace(entry.Content))
+		if match != nil && strings.ContainsAny(match[1], "123456789") {
+			return time.Unix(entry.CreatedAt, 0), nil
+		}
+	}
+	// A missing record on a partial page is not permission to repeat login.
+	if page.Total == nil || *page.Total != len(page.Items) {
+		return time.Time{}, errors.New("incomplete NewAPI daily check-in log")
+	}
+	return time.Time{}, nil
+}
