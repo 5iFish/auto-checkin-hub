@@ -183,7 +183,10 @@
         <label class="field auth-field" data-auth="cookie"><span>站点 Cookie</span><input name="cookie" type="password" autocomplete="new-password"></label>
         <label class="field auth-field" data-auth="cookie"><span>new_api_refresh（可选）</span><input name="refresh_cookie" type="password" autocomplete="new-password"></label>
         <label class="field auth-field" data-auth="oauth"><span>OAuth Provider</span><select name="oauth_provider"><option value="github">GitHub</option><option value="linuxdo">LinuxDO</option></select></label>
-        <label class="field auth-field field-wide" data-auth="oauth"><span>第三方 OAuth Cookie</span><input name="oauth_cookie" type="password" autocomplete="new-password"></label>
+        <label class="field auth-field" data-auth="oauth"><span>第三方账号 / 邮箱</span><input name="oauth_username" autocomplete="username" placeholder="不填 Cookie 时必填"></label>
+        <label class="field auth-field" data-auth="oauth"><span>第三方密码</span><input name="oauth_password" type="password" autocomplete="new-password"></label>
+        <label class="field auth-field" data-auth="oauth"><span>第三方 2FA TOTP 密钥（可选）</span><input name="oauth_totp_secret" type="password" autocomplete="new-password"></label>
+        <label class="field auth-field field-wide" data-auth="oauth"><span>第三方 OAuth Cookie（可选，留空将通过账密自动登录获取）</span><input name="oauth_cookie" type="password" autocomplete="new-password"></label>
         <label class="field sub2api-field"><span>Refresh Token（可选）</span><input name="refresh_token" type="password" autocomplete="new-password"></label>
         <label class="field sub2api-field"><span>TOTP 密钥（可选，用于自动 2FA）</span><input name="totp_secret" type="password" autocomplete="new-password"></label>
         <label class="field sub2api-field"><span>2FA TOTP 码（可选，仅本次有效）</span><input name="totp_code" inputmode="numeric" pattern="[0-9]{6}" autocomplete="off"></label>

@@ -45,3 +45,107 @@ func TestOAuthChallengeReturnsRotatedProviderCookie(t *testing.T) {
 		t.Fatalf("rotated third-party cookie missing: %#v", challenge.Rotated)
 	}
 }
+
+func TestOAuthWithoutCookieTriggersChallengeWhenCredentialsPresent(t *testing.T) {
+	stateCalls := 0
+	callbackCalls := 0
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/status":
+			fmt.Fprint(w, envelopeJSON(map[string]any{"linuxdo_oauth": true, "linuxdo_client_id": "ld-client"}))
+		case "/api/oauth/state":
+			stateCalls++
+			fmt.Fprint(w, envelopeJSON(map[string]any{"flow_token": "ld-state-123"}))
+		case "/api/oauth/linuxdo":
+			callbackCalls++
+			if r.URL.Query().Get("code") != "browser-code" || r.URL.Query().Get("state") != "ld-state-123" {
+				t.Errorf("unexpected callback query: %s", r.URL.RawQuery)
+			}
+			fmt.Fprint(w, envelopeJSON(map[string]any{
+				"access_token": "site-access-token",
+				"user":         map[string]any{"id": 7, "username": "ld-user"},
+			}))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer site.Close()
+
+	p := New(site.Client())
+	// 1. 既无 oauth_cookie 也无账密时报错
+	if _, err := p.oauthLogin(context.Background(), testSession(site.URL, provider.Credentials{
+		"oauth_provider": []byte("linuxdo"),
+	})); err == nil || errors.Is(err, provider.ErrChallengeRequired) {
+		t.Fatalf("expected non-challenge error when both cookie and credentials missing, got: %v", err)
+	}
+
+	// 2. 无 oauth_cookie 但有账密时先获取 state 并返回 ChallengeOAuth
+	session := testSession(site.URL, provider.Credentials{
+		"auth_mode":      []byte("oauth"),
+		"oauth_provider": []byte("linuxdo"),
+		"oauth_username": []byte("alice"),
+		"oauth_password": []byte("secret"),
+	})
+	_, err := p.oauthLogin(context.Background(), session)
+	var challenge *ChallengeError
+	if !errors.Is(err, provider.ErrChallengeRequired) || !errors.As(err, &challenge) {
+		t.Fatalf("expected ChallengeOAuth when cookie missing but credentials present, got: %v", err)
+	}
+	if stateCalls != 1 {
+		t.Fatalf("expected 1 oauth/state call, got %d", stateCalls)
+	}
+	if challenge.Challenge.Type != provider.ChallengeOAuth {
+		t.Fatalf("expected ChallengeOAuth, got %s", challenge.Challenge.Type)
+	}
+	if challenge.Challenge.Metadata["provider"] != "linuxdo" || challenge.Challenge.Metadata["state"] != "ld-state-123" || challenge.Challenge.Metadata["callback_url"] != site.URL+"/oauth/linuxdo" {
+		t.Fatalf("unexpected challenge metadata: %#v", challenge.Challenge.Metadata)
+	}
+	if !strings.HasPrefix(challenge.Challenge.URL, "https://connect.linux.do/oauth2/authorize?") || !strings.Contains(challenge.Challenge.URL, "client_id=ld-client") || !strings.Contains(challenge.Challenge.URL, "state=ld-state-123") || !strings.Contains(challenge.Challenge.URL, "response_type=code") {
+		t.Fatalf("unexpected authorize URL: %s", challenge.Challenge.URL)
+	}
+
+	// 3. 浏览器完成求解拿到 code 后，重试完成站点登录
+	solvedCtx := provider.ContextWithChallenge(context.Background(), provider.ChallengeSolution{Code: "browser-code"})
+	creds, err := p.oauthLogin(solvedCtx, session)
+	if err != nil {
+		t.Fatalf("oauthLogin after browser solution failed: %v", err)
+	}
+	if callbackCalls != 1 || string(creds["access_token"]) != "site-access-token" {
+		t.Fatalf("unexpected callback result: calls=%d creds=%#v", callbackCalls, creds)
+	}
+}
+
+func TestLinuxDOExpiredCookieRedirectToLinuxDoTriggersChallenge(t *testing.T) {
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://linux.do/login", http.StatusFound)
+	}))
+	defer idp.Close()
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/status":
+			fmt.Fprint(w, envelopeJSON(map[string]any{"linuxdo_oauth": true, "linuxdo_client_id": "ld-client"}))
+		case "/api/oauth/state":
+			fmt.Fprint(w, envelopeJSON(map[string]any{"flow_token": "ld-state-exp"}))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer site.Close()
+
+	p := New(site.Client())
+	p.OAuthEndpoints["linuxdo"] = OAuthEndpoint{AuthorizeURL: idp.URL + "/oauth2/authorize", CookieDomain: "127.0.0.1"}
+	_, err := p.oauthLogin(context.Background(), testSession(site.URL, provider.Credentials{
+		"auth_mode":      []byte("oauth"),
+		"oauth_provider": []byte("linuxdo"),
+		"oauth_cookie":   []byte("session=expired"),
+		"oauth_username": []byte("alice"),
+		"oauth_password": []byte("secret"),
+	}))
+	var challenge *ChallengeError
+	if !errors.Is(err, provider.ErrChallengeRequired) || !errors.As(err, &challenge) {
+		t.Fatalf("expected ChallengeOAuth on linux.do login redirect, got: %v", err)
+	}
+	if challenge.Challenge.Type != provider.ChallengeOAuth || challenge.Challenge.Metadata["state"] != "ld-state-exp" {
+		t.Fatalf("unexpected challenge: %+v", challenge.Challenge)
+	}
+}

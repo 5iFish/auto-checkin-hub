@@ -60,19 +60,21 @@ func StoreResolver(store *storage.Store) func(context.Context, provider.Challeng
 			switch access.OAuthProvider {
 			case "github":
 				access.OAuthOrigin = "https://github.com"
+				access.OAuthOrigins = []string{"https://github.com"}
 			case "linuxdo":
 				access.OAuthOrigin = "https://connect.linux.do"
+				access.OAuthOrigins = []string{"https://connect.linux.do", "https://linux.do"}
 			}
-			if access.OAuthOrigin != "" {
-				access.AllowedOrigins = append(access.AllowedOrigins, access.OAuthOrigin)
+			if len(access.OAuthOrigins) > 0 {
+				access.AllowedOrigins = append(access.AllowedOrigins, access.OAuthOrigins...)
 			}
 		}
 
 		access.Cookies = append(access.Cookies, parseCookies(text["cookie"], base)...)
 		access.Cookies = append(access.Cookies, parseCookies(text["refresh_cookie"], base)...)
 		access.Cookies = append(access.Cookies, parseCookies(text["oauth_site_cookie"], base)...)
-		if access.OAuthOrigin != "" {
-			oauthURL, _ := url.Parse(access.OAuthOrigin)
+		for _, origin := range access.OAuthOrigins {
+			oauthURL, _ := url.Parse(origin)
 			access.Cookies = append(access.Cookies, parseCookies(text["oauth_cookie"], oauthURL)...)
 		}
 		// 显式 HTTP 凭据优先于旧浏览器快照，避免重新注入已被手工或 HTTP 更新的同名 Cookie。
@@ -99,6 +101,18 @@ func StoreResolver(store *storage.Store) func(context.Context, provider.Challeng
 				},
 				TOTPSecret: text["totp_secret"],
 			})
+		}
+		if oauthUser := strings.TrimSpace(text["oauth_username"]); oauthUser != "" && text["oauth_password"] != "" && len(access.OAuthOrigins) > 0 {
+			for _, origin := range access.OAuthOrigins {
+				access.Logins = append(access.Logins, Login{
+					Input: browser.LoginInput{
+						Origin:   origin,
+						Username: oauthUser,
+						Password: text["oauth_password"],
+					},
+					TOTPSecret: text["oauth_totp_secret"],
+				})
+			}
 		}
 
 		kind := string(request.Type)
@@ -160,7 +174,13 @@ func StorePersister(store *storage.Store) func(context.Context, Access, Result) 
 		if err != nil || accountURL.Hostname() == "" {
 			return errors.New("challenge site origin is invalid")
 		}
-		oauthURL, _ := url.Parse(access.OAuthOrigin)
+		oauthOrigins := oauthOriginsFor(access)
+		oauthURLs := make([]*url.URL, 0, len(oauthOrigins))
+		for _, origin := range oauthOrigins {
+			if parsed, parseErr := url.Parse(origin); parseErr == nil && parsed.Hostname() != "" {
+				oauthURLs = append(oauthURLs, parsed)
+			}
+		}
 		grouped := map[string][]browser.Cookie{}
 		for _, cookie := range result.Cookies {
 			if !cookieAllowed(cookie, access.AllowedOrigins) {
@@ -174,8 +194,11 @@ func StorePersister(store *storage.Store) func(context.Context, Access, Result) 
 				grouped["site"] = append(grouped["site"], cookie)
 				continue
 			}
-			if oauthURL != nil && (domain == strings.ToLower(oauthURL.Hostname()) || strings.HasSuffix(strings.ToLower(oauthURL.Hostname()), "."+domain)) {
-				grouped["oauth"] = append(grouped["oauth"], cookie)
+			for _, oauthURL := range oauthURLs {
+				if domain == strings.ToLower(oauthURL.Hostname()) || strings.HasSuffix(strings.ToLower(oauthURL.Hostname()), "."+domain) {
+					grouped["oauth"] = append(grouped["oauth"], cookie)
+					break
+				}
 			}
 		}
 		updates := map[string][]byte{}
@@ -201,7 +224,20 @@ func StorePersister(store *storage.Store) func(context.Context, Access, Result) 
 			}
 		}
 		if len(grouped["oauth"]) > 0 {
-			if header := CookieHeader(grouped["oauth"], access.OAuthOrigin+"/"); header != "" {
+			header := ""
+			for _, origin := range oauthOrigins {
+				part := CookieHeader(grouped["oauth"], origin+"/")
+				if part == "" {
+					continue
+				}
+				parsed := (&http.Request{Header: http.Header{"Cookie": []string{part}}}).Cookies()
+				batch := make([]browser.Cookie, 0, len(parsed))
+				for _, ck := range parsed {
+					batch = append(batch, browser.Cookie{Name: ck.Name, Value: ck.Value})
+				}
+				header = mergeCookieHeader(header, batch)
+			}
+			if header != "" {
 				updates["oauth_cookie"] = []byte(header)
 			}
 		}
@@ -286,6 +322,16 @@ func cookieAllowed(c browser.Cookie, origins []string) bool {
 		}
 	}
 	return false
+}
+
+func oauthOriginsFor(access Access) []string {
+	if len(access.OAuthOrigins) > 0 {
+		return access.OAuthOrigins
+	}
+	if access.OAuthOrigin != "" {
+		return []string{access.OAuthOrigin}
+	}
+	return nil
 }
 
 func safeRelativePath(path string) bool {
