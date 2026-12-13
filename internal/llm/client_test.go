@@ -1,0 +1,182 @@
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"image/png"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func writeDecision(w http.ResponseWriter, content string) {
+	_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"content": content}}}})
+}
+
+func TestMultimodalPayloadAndURLRedaction(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer test-key" {
+			t.Errorf("unexpected HTTP request: %s", r.URL.Path)
+		}
+		body, _ := io.ReadAll(r.Body)
+		var data map[string]any
+		if err := json.Unmarshal(body, &data); err != nil {
+			t.Error(err)
+		}
+		if data["model"] != "vision-test" || !strings.Contains(string(body), "data:image/png;base64,") {
+			t.Errorf("missing model/image: %s", body)
+		}
+		if strings.Contains(string(body), "secret-query") || strings.Contains(string(body), "secret-user") {
+			t.Error("URL secrets leaked")
+		}
+		writeDecision(w, "```json\n{\"action\":\"click_mark\",\"mark_id\":2,\"confidence\":0.9}\n```")
+	}))
+	defer server.Close()
+	c, err := NewClient([]Provider{{Name: "primary", BaseURL: server.URL, Model: "vision-test", APIKey: "test-key", Enabled: true}}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, model, err := c.Decide(context.Background(), DecisionRequest{Image: []byte("png"), Marks: []ElementMark{{ID: 2, Tag: "secret-tag", Text: "secret-user"}}, URL: "https://secret-user:secret-pass@example.test/task?token=secret-query#secret-query"})
+	if err != nil || d.Action != ActionClickMark || d.MarkID != 2 || model != "primary" {
+		t.Fatalf("%+v %s %v", d, model, err)
+	}
+}
+
+func TestProviderFailover(t *testing.T) {
+	for _, mode := range []string{"429", "503", "timeout", "invalid", "non-json"} {
+		t.Run(mode, func(t *testing.T) {
+			var backupCalls atomic.Int32
+			first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch mode {
+				case "429":
+					w.WriteHeader(429)
+				case "503":
+					w.WriteHeader(503)
+				case "timeout":
+					select {
+					case <-r.Context().Done():
+					case <-time.After(300 * time.Millisecond):
+					}
+				case "invalid":
+					writeDecision(w, `{"action":"execute_shell"}`)
+				case "non-json":
+					fmt.Fprint(w, "not-json")
+				}
+			}))
+			defer first.Close()
+			backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				backupCalls.Add(1)
+				writeDecision(w, `{"action":"wait","wait_ms":1}`)
+			}))
+			defer backup.Close()
+			c, err := NewClient([]Provider{
+				{Name: "backup", BaseURL: backup.URL + "/v1", Model: "vision", Priority: 2, Enabled: true},
+				{Name: "primary", BaseURL: first.URL, Model: "vision", Priority: 1, Enabled: true},
+			}, Options{Timeout: 100 * time.Millisecond})
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, name, err := c.Decide(context.Background(), DecisionRequest{Image: []byte("png")})
+			if err != nil || name != "backup" || d.Action != ActionWait || backupCalls.Load() != 1 {
+				t.Fatalf("%+v %s %v", d, name, err)
+			}
+		})
+	}
+}
+
+func TestParseDecisionValidation(t *testing.T) {
+	for _, content := range []string{`{"action":"done"}`, "```json\n{\"action\":\"done\",\"reason\":\"brace } inside\"}\n```", "prefix {\"action\":\"done\"} suffix"} {
+		d, err := ParseDecision(content)
+		if err != nil || d.Validate() != nil {
+			t.Fatalf("parse %s: %+v %v", content, d, err)
+		}
+	}
+	for _, content := range []string{"", "```not JSON```", `{"action":`, `{"action":9}`} {
+		if _, err := ParseDecision(content); err == nil {
+			t.Errorf("accepted %s", content)
+		}
+	}
+	for _, d := range []Decision{{Action: "unknown"}, {Action: ActionClickMark}, {Action: ActionClick, X: -1}, {Action: ActionDrag, X2: 20000}, {Action: ActionWait, WaitMS: 20000}, {Action: ActionType, Text: "123456"}, {Action: ActionDone, Confidence: 2}} {
+		if err := d.Validate(); err == nil {
+			t.Errorf("accepted %+v", d)
+		}
+	}
+}
+
+func TestVisionProbe(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		var blocks []struct {
+			Image struct {
+				URL string `json:"url"`
+			} `json:"image_url"`
+		}
+		if err := json.Unmarshal(req.Messages[1].Content, &blocks); err != nil {
+			t.Error(err)
+			return
+		}
+		data, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(blocks[1].Image.URL, "data:image/png;base64,"))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		img, err := png.Decode(bytes.NewReader(data))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		red, _, blue, _ := img.At(20, 20).RGBA()
+		id := 2
+		if red > blue {
+			id = 1
+		}
+		writeDecision(w, fmt.Sprintf(`{"action":"click_mark","mark_id":%d}`, id))
+	}))
+	defer server.Close()
+	c, err := NewClient([]Provider{{Name: "vision", BaseURL: server.URL, Model: "vision", Enabled: true}}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.TestProvider(context.Background(), "vision"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.TestProvider(context.Background(), "missing"); err == nil {
+		t.Fatal("missing provider accepted")
+	}
+}
+
+func TestCancellationAndInvalidInput(t *testing.T) {
+	if _, err := NewClient(nil, Options{}); err == nil {
+		t.Fatal("empty provider list")
+	}
+	if _, err := NewClient([]Provider{{Enabled: true, Name: "x", Model: "x", BaseURL: "file:///x"}}, Options{}); err == nil {
+		t.Fatal("invalid endpoint")
+	}
+	c, err := NewClient([]Provider{{Enabled: true, Name: "x", Model: "x", BaseURL: "http://127.0.0.1:1"}}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.Decide(context.Background(), DecisionRequest{}); err == nil {
+		t.Fatal("empty image")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := c.Decide(ctx, DecisionRequest{Image: []byte("x")}); err != context.Canceled {
+		t.Fatalf("%v", err)
+	}
+}
