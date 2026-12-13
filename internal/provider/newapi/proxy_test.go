@@ -3,10 +3,12 @@ package newapi
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -187,5 +189,91 @@ func TestNewAPIOAuthReplayUsesBoundProxy(t *testing.T) {
 	}
 	if proxy.Requests() == 0 {
 		t.Fatal("bound HTTP proxy was never used for OAuth replay")
+	}
+}
+
+func TestNewAPIOAuthStateAndCallbackUseBoundProxy(t *testing.T) {
+	proxy := proxytest.NewHTTPProxy(t, "user", "pass")
+	var totalSiteRequests atomic.Int64
+	var statePostCalls, stateGetCalls, callbackCalls atomic.Int64
+
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		totalSiteRequests.Add(1)
+		if r.Header.Get("X-Proxy-Used") != "1" {
+			t.Errorf("%s %s bypassed the bound proxy", r.Method, r.URL.Path)
+		}
+		switch r.URL.Path {
+		case "/api/status":
+			fmt.Fprint(w, envelopeJSON(map[string]any{
+				"linuxdo_oauth":     true,
+				"linuxdo_client_id": "ld-client",
+			}))
+		case "/api/oauth/state":
+			if r.Method == http.MethodPost {
+				statePostCalls.Add(1)
+				w.WriteHeader(http.StatusNotFound)
+				fmt.Fprint(w, `{"success":false,"message":"not found"}`)
+				return
+			}
+			stateGetCalls.Add(1)
+			http.SetCookie(w, &http.Cookie{Name: "oauth_site_sid", Value: "site-sid-1", Path: "/"})
+			fmt.Fprint(w, envelopeJSON("ld-state-proxy"))
+		case "/api/oauth/linuxdo":
+			callbackCalls.Add(1)
+			if r.URL.Query().Get("code") != "browser-code" || r.URL.Query().Get("state") != "ld-state-proxy" {
+				t.Errorf("unexpected callback query: %s", r.URL.RawQuery)
+			}
+			if !strings.Contains(r.Header.Get("Cookie"), "oauth_site_sid=site-sid-1") {
+				t.Errorf("site OAuth cookie missing on callback: %q", r.Header.Get("Cookie"))
+			}
+			fmt.Fprint(w, envelopeJSON(map[string]any{
+				"access_token":      "proxy-oauth-token",
+				"access_expires_at": time.Now().Add(time.Hour).Unix(),
+				"session":           map[string]any{"sid": "sid-proxy", "expires_at": time.Now().Add(time.Hour).Unix()},
+				"user":              map[string]any{"id": 9, "username": "proxy-oauth-user"},
+			}))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer site.Close()
+
+	transport := mustProxyTransport(t, provider.ProxyConfig{URL: proxy.URL, Username: "user", Password: "pass"})
+	ctx := provider.ContextWithProxyTransport(context.Background(), transport)
+	p := New(nil)
+	session := testSession(site.URL, provider.Credentials{
+		"auth_mode":      []byte("oauth"),
+		"oauth_provider": []byte("linuxdo"),
+		"oauth_username": []byte("alice"),
+		"oauth_password": []byte("secret"),
+	})
+
+	// Phase 1: fetch /api/status and /api/oauth/state (POST -> GET fallback), then emit ChallengeOAuth.
+	_, err := p.oauthLogin(ctx, session)
+	var challenge *ChallengeError
+	if !errors.Is(err, provider.ErrChallengeRequired) || !errors.As(err, &challenge) {
+		t.Fatalf("expected ChallengeOAuth, got: %v", err)
+	}
+	if challenge.Challenge.Type != provider.ChallengeOAuth {
+		t.Fatalf("expected ChallengeOAuth, got %s", challenge.Challenge.Type)
+	}
+	if statePostCalls.Load() != 1 || stateGetCalls.Load() != 1 {
+		t.Fatalf("expected POST+GET /api/oauth/state calls through proxy, got post=%d get=%d", statePostCalls.Load(), stateGetCalls.Load())
+	}
+
+	// Phase 2: exchange browser-solved OAuth code via /api/oauth/linuxdo through the same bound proxy.
+	solvedCtx := provider.ContextWithChallenge(ctx, provider.ChallengeSolution{Code: "browser-code"})
+	credentials, err := p.oauthLogin(solvedCtx, session)
+	if err != nil {
+		t.Fatalf("OAuth callback exchange through proxy failed: %v", err)
+	}
+	if string(credentials["access_token"]) != "proxy-oauth-token" {
+		t.Fatalf("unexpected OAuth credentials: %#v", credentials)
+	}
+	if callbackCalls.Load() != 1 {
+		t.Fatalf("expected 1 callback call, got %d", callbackCalls.Load())
+	}
+	if got, want := proxy.Requests(), totalSiteRequests.Load(); got != want || want == 0 {
+		t.Fatalf("proxy request count mismatch: proxy=%d site=%d", got, want)
 	}
 }

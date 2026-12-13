@@ -744,8 +744,9 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 	}
 	jar, _ := cookiejar.New(nil)
 	siteJar, _ := cookiejar.New(nil)
-	siteClient := *p.client.http
-	siteClient.Jar = siteJar
+	rawSiteClient := *p.client.http
+	rawSiteClient.Jar = siteJar
+	siteClient := provider.ApplyProxyTransport(ctx, &rawSiteClient)
 	siteURL, _ := url.Parse(session.Account.BaseURL)
 	for _, ck := range (&http.Request{Header: http.Header{"Cookie": []string{credential(session, "oauth_site_cookie")}}}).Cookies() {
 		ck.Path = "/"
@@ -753,7 +754,7 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 	}
 	state := credential(session, "oauth_state")
 	if !solved || solution.Code == "" || state == "" {
-		state, err = p.oauthState(ctx, session.Account.BaseURL, providerName, &siteClient)
+		state, err = p.oauthState(ctx, session.Account.BaseURL, providerName, siteClient)
 		if err != nil {
 			return nil, err
 		}
@@ -861,7 +862,7 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 		return nil, errors.New("OAuth callback did not include an authorization code")
 	}
 	callbackPath := "/api/oauth/" + providerName + "?code=" + url.QueryEscape(code) + "&state=" + url.QueryEscape(state)
-	data, res, err := p.client.request(ctx, session.Account.BaseURL, http.MethodGet, callbackPath, "", "", nil, "", &siteClient)
+	data, res, err := p.client.request(ctx, session.Account.BaseURL, http.MethodGet, callbackPath, "", "", nil, "", siteClient)
 	if err != nil {
 		var challenge *ChallengeError
 		if errors.As(err, &challenge) {
