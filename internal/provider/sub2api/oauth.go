@@ -106,8 +106,9 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 			}
 		}
 	}
-	client := *p.client.http
-	client.Jar = jar
+	rawClient := *p.client.http
+	rawClient.Jar = jar
+	client := provider.ApplyProxyTransport(ctx, &rawClient)
 	defer func() {
 		parts := []string{}
 		for _, ck := range jar.Cookies(trusted) {

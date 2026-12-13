@@ -13,7 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 2
+const schemaVersion = 3
 
 var ErrVersionConflict = errors.New("stale credential version")
 
@@ -70,33 +70,42 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	)`); err != nil {
 		return fmt.Errorf("create migration ledger: %w", err)
 	}
-	var applied bool
-	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?)`, schemaVersion).Scan(&applied); err != nil {
-		return fmt.Errorf("read migration ledger: %w", err)
+	migrations := []struct {
+		version    int
+		statements []string
+	}{
+		{1, schemaV1},
+		{2, schemaV2},
+		{3, schemaV3},
 	}
-	if applied {
-		return nil
+	if len(migrations) == 0 || migrations[len(migrations)-1].version != schemaVersion {
+		return errors.New("schema migration list does not match schemaVersion")
 	}
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin schema migration: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	for _, statement := range schemaV1 {
-		if _, err := tx.ExecContext(ctx, statement); err != nil {
-			return fmt.Errorf("apply schema migration 1: %w", err)
+	for _, migration := range migrations {
+		var applied bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?)`, migration.version).Scan(&applied); err != nil {
+			return fmt.Errorf("read migration ledger: %w", err)
 		}
-	}
-	for _, statement := range schemaV2 {
-		if _, err := tx.ExecContext(ctx, statement); err != nil {
-			return fmt.Errorf("apply schema migration %d: %w", schemaVersion, err)
+		if applied {
+			continue
 		}
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version) VALUES (?)`, schemaVersion); err != nil {
-		return fmt.Errorf("record schema migration: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit schema migration: %w", err)
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin schema migration %d: %w", migration.version, err)
+		}
+		for _, statement := range migration.statements {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("apply schema migration %d: %w", migration.version, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version) VALUES (?)`, migration.version); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("record schema migration %d: %w", migration.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit schema migration %d: %w", migration.version, err)
+		}
 	}
 	return nil
 }
@@ -111,6 +120,10 @@ var schemaV2 = []string{
 	`ALTER TABLE accounts ADD COLUMN last_error TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE accounts ADD COLUMN last_checkin_at TEXT`,
 	`ALTER TABLE accounts ADD COLUMN planned_at TEXT`,
+}
+
+var schemaV3 = []string{
+	`ALTER TABLE accounts ADD COLUMN proxy_id INTEGER REFERENCES proxies(id) ON DELETE SET NULL`,
 }
 
 var schemaV1 = []string{

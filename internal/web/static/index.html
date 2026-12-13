@@ -86,7 +86,7 @@
     </section>
     <section id="proxies-panel" class="tab-panel" hidden>
       <div class="section-heading"><div><p class="eyebrow">NETWORK</p><h2>代理池配置</h2></div><button class="button button-primary" data-add="proxies" type="button">添加代理</button></div>
-      <p class="lead">支持 HTTP / HTTPS / SOCKS5；用于浏览器交互。账号专属代理优先，连续三次连接失败标记不健康，可编辑保存后恢复。</p>
+      <p class="lead">支持 HTTP / HTTPS / SOCKS5（含用户名密码认证）。在账号编辑页为每个公益站绑定专属代理后，该账号的探测、余额/用量/模型刷新、签到、OAuth 回放与浏览器过检均强制走该代理；连续三次连接失败标记不健康，可编辑保存后恢复。</p>
       <p class="form-message" id="proxies-message" role="status"></p><div id="proxies-list" class="accounts-list"></div>
     </section>
     <section id="notify-panel" class="tab-panel" hidden>
@@ -125,6 +125,7 @@
         <label class="field"><span>Provider</span><select name="site_type"><option value="newapi">NewAPI</option><option value="sub2api">Sub2API（新 / 老版）</option></select></label>
         <label class="field field-wide"><span>站点地址</span><input name="base_url" type="url" placeholder="https://example.com" required></label>
         <div class="field field-wide probe-row"><p id="probe-message" class="form-message" role="status"></p><button class="button button-quiet" id="probe-site" type="button">探测站点能力</button></div>
+        <label class="field field-wide"><span>专属代理（留空直连）</span><select name="proxy_id"><option value="">直连（不使用代理）</option></select></label>
         <label class="field"><span>认证方式</span><select name="auth_mode"><option value="token">PAT / 访问令牌</option><option value="password">站点账号密码</option><option value="cookie">站点 Cookie</option><option value="oauth">第三方 OAuth 会话</option></select></label>
         <label class="field"><span>签到模式</span><select name="checkin_mode"><option value="api">标准接口签到</option><option value="login">登录即签到</option><option value="browser_action">页面动作签到</option></select></label>
         <label class="field auth-field" data-auth="token"><span>访问令牌 / PAT</span><input name="access_token" type="password" autocomplete="new-password"></label>

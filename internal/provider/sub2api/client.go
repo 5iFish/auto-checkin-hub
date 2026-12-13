@@ -95,7 +95,8 @@ func (c *Client) request(ctx context.Context, base, method, path, token, cookie 
 		req.Header.Set("Cookie", cookie)
 	}
 	provider.ApplyChallengeHeaders(ctx, req.Header)
-	res, err := c.http.Do(req)
+	client := provider.ApplyProxyTransport(ctx, c.http)
+	res, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()

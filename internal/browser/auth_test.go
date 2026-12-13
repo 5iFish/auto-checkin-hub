@@ -48,6 +48,35 @@ func TestRodHTTPProxyAuthentication(t *testing.T) {
 	}
 }
 
+func TestRodHTTPProxyWithoutAuthentication(t *testing.T) {
+	bin, found := launcher.LookPath()
+	if !found {
+		t.Skip("没有系统浏览器")
+	}
+	var proxied atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied.Add(1)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprint(w, `<body><button id="success">Continue</button></body>`)
+	}))
+	defer proxy.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	manager := NewManager(Config{DataDir: t.TempDir(), Binary: bin})
+	session, err := manager.Open(ctx, OpenOptions{ProfileKey: "http-proxy-no-auth", AllowedOrigins: []string{"http://local-mock.test"}, Proxy: &Proxy{URL: proxy.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if err := session.Navigate(ctx, "http://local-mock.test/"); err != nil {
+		t.Fatal(err)
+	}
+	state, err := session.Observe(ctx, Goal{SuccessSelector: "#success"})
+	if err != nil || !state.Completed || proxied.Load() == 0 {
+		t.Fatalf("%+v %v proxied=%d", state, err, proxied.Load())
+	}
+}
+
 func TestRodBlocksCrossOriginRedirectBeforeRequest(t *testing.T) {
 	bin, found := launcher.LookPath()
 	if !found {

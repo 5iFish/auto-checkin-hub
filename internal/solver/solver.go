@@ -226,6 +226,14 @@ func (s *Solver) proxyCandidates(ctx context.Context, accountID int64) ([]storag
 	if s.options.Store == nil {
 		return []storage.Proxy{{}}, nil
 	}
+	if proxy, bound, err := s.options.Store.AccountProxy(ctx, accountID); err != nil {
+		return nil, err
+	} else if bound {
+		if !proxy.Healthy {
+			return nil, errors.New("绑定的代理不可用，禁止静默直连")
+		}
+		return []storage.Proxy{proxy}, nil
+	}
 	all, err := s.options.Store.ListProxies(ctx)
 	if err != nil {
 		return nil, err

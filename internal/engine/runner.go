@@ -219,6 +219,20 @@ func (r *Runner) execute(jobID string, account storage.Account) {
 		r.fail(jobID, account.ID, errors.New("provider unavailable"))
 		return
 	}
+	proxy, bound, err := r.store.AccountProxy(ctx, account.ID)
+	if err != nil {
+		r.fail(jobID, account.ID, err)
+		return
+	}
+	if bound {
+		transport, err := provider.NewProxyTransport(provider.ProxyConfig{URL: proxy.URL, Username: proxy.Username, Password: proxy.Password})
+		if err != nil {
+			r.fail(jobID, account.ID, err)
+			return
+		}
+		defer transport.CloseIdleConnections()
+		ctx = provider.ContextWithProxyTransport(ctx, transport)
+	}
 	snapshot, err := storage.LoadCredentialSnapshot(ctx, r.store, account.ID)
 	if err != nil {
 		r.fail(jobID, account.ID, errors.New("unable to read encrypted credentials"))

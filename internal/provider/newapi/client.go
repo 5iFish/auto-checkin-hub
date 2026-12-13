@@ -137,6 +137,7 @@ func (c *Client) request(ctx context.Context, base, method, path, token string, 
 	if client == nil {
 		client = c.http
 	}
+	client = provider.ApplyProxyTransport(ctx, client)
 	res, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {

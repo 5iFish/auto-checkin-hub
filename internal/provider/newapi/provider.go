@@ -716,8 +716,9 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 		cookies = append(cookies, &http.Cookie{Name: name, Value: strings.TrimSpace(value), Path: "/"})
 	}
 	jar.SetCookies(providerURL, cookies)
-	client := *p.client.http
-	client.Jar = jar
+	rawClient := *p.client.http
+	rawClient.Jar = jar
+	client := provider.ApplyProxyTransport(ctx, &rawClient)
 	query := url.Values{}
 	query.Set("client_id", clientID)
 	query.Set("state", state)

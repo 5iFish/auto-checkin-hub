@@ -12,6 +12,7 @@
   const accountForm = document.querySelector("#account-form");
   const historyDialog = document.querySelector("#history-dialog");
   let schedule = { checkin_at: "09:00", jitter_minutes: 10, timezone: "Asia/Shanghai" };
+  let proxies = [];
 
   function sessionToken() { return sessionStorage.getItem(tokenKey) || ""; }
 
@@ -74,7 +75,7 @@
     name.textContent = account.name;
     const subtitle = document.createElement("p");
     subtitle.className = "account-subtitle";
-    subtitle.textContent = `${account.site_type.toUpperCase()} · ${account.auth_mode} · ${account.checkin_mode}`;
+    subtitle.textContent = `${account.site_type.toUpperCase()} · ${account.auth_mode} · ${account.checkin_mode} · 代理 ${account.proxy_name || "直连"}`;
     title.append(name, subtitle);
     const status = document.createElement("span");
     status.className = `account-status ${account.status === "succeeded" ? "is-good" : account.status === "failed" || account.status === "challenge_required" ? "is-error" : ""}`;
@@ -132,7 +133,8 @@
 
   async function loadAccounts() {
     try {
-      const result = await api("/api/v1/accounts");
+      const [result, proxyResult] = await Promise.all([api("/api/v1/accounts"), api("/api/v1/proxies")]);
+      proxies = proxyResult.proxies || [];
       accountsList.replaceChildren();
       if (!result.accounts?.length) {
         const empty = document.createElement("p");
@@ -189,6 +191,24 @@
     accountForm.elements.checkin_mode.querySelector('[value="browser_action"]').disabled = false;
   }
 
+  function populateProxyOptions(selected) {
+    const select = accountForm.elements.proxy_id;
+    select.replaceChildren();
+    const direct = document.createElement("option");
+    direct.value = "";
+    direct.textContent = "直连（不使用代理）";
+    select.append(direct);
+    for (const proxy of proxies) {
+      const option = document.createElement("option");
+      option.value = String(proxy.id);
+      option.textContent = `${proxy.name}${proxy.enabled === false ? "（已禁用）" : ""}`;
+      select.append(option);
+    }
+    const wanted = selected ? String(selected) : "";
+    select.value = wanted;
+    if (select.value !== wanted) select.value = "";
+  }
+
   function showAccountEditor(account = null) {
     accountForm.reset();
     accountForm.elements.id.value = account?.id || "";
@@ -208,6 +228,7 @@
     document.querySelector("#account-editor-title").textContent = account ? "编辑签到账号" : "添加签到账号";
     document.querySelector("#account-form-message").textContent = "";
     document.querySelector("#probe-message").textContent = "";
+    populateProxyOptions(account?.proxy_id || 0);
     updateSiteFields();
     accountDialog.showModal();
   }
@@ -320,6 +341,7 @@
       name: values.get("name"), site_type: values.get("site_type"), base_url: values.get("base_url"),
       enabled: accountForm.elements.enabled.checked, auth_mode: values.get("auth_mode"), checkin_mode: values.get("checkin_mode"),
       checkin_at: values.get("checkin_at"), jitter_minutes: Number(values.get("jitter_minutes")), timezone: values.get("timezone"),
+      proxy_id: Number(values.get("proxy_id") || 0),
       credentials: credentialsFromForm(),
     };
     const submit = accountForm.querySelector("button[type=submit]");
@@ -340,7 +362,7 @@
     const message = document.querySelector("#probe-message");
     message.textContent = "正在探测…";
     try {
-      const result = await api("/api/v1/providers/probe", { method: "POST", body: JSON.stringify({ site_type: accountForm.elements.site_type.value, base_url: accountForm.elements.base_url.value }) });
+      const result = await api("/api/v1/providers/probe", { method: "POST", body: JSON.stringify({ site_type: accountForm.elements.site_type.value, base_url: accountForm.elements.base_url.value, proxy_id: Number(accountForm.elements.proxy_id.value || 0) }) });
       const capabilities = result.capabilities || {};
       message.textContent = `探测成功${capabilities.legacy ? "（legacy 兼容模式）" : capabilities.version ? `（${capabilities.version}）` : ""}：签到 ${capabilities.check_in ? "可尝试" : "关闭"} · OAuth ${capabilities.oauth_providers?.join(" / ") || (capabilities.oauth ? "支持" : "未启用")} · Turnstile ${capabilities.turnstile ? "检测到" : "未检测到"}`;
     } catch (error) {

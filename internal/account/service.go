@@ -29,6 +29,7 @@ type Input struct {
 	CheckInAt     string            `json:"checkin_at"`
 	JitterMinutes int               `json:"jitter_minutes"`
 	Timezone      string            `json:"timezone"`
+	ProxyID       int64             `json:"proxy_id"`
 	Credentials   map[string]string `json:"credentials,omitempty"`
 }
 
@@ -101,7 +102,7 @@ func (s *Service) Create(ctx context.Context, in Input) (storage.Account, error)
 	if in.Enabled != nil {
 		enabled = *in.Enabled
 	}
-	id, err := s.store.CreateAccountWithOptions(ctx, storage.AccountInput{Name: strings.TrimSpace(in.Name), SiteType: string(in.SiteType), BaseURL: strings.TrimRight(strings.TrimSpace(in.BaseURL), "/"), Enabled: enabled, AuthMode: in.AuthMode, CheckInMode: in.CheckInMode, CheckInAt: in.CheckInAt, JitterMinutes: in.JitterMinutes, Timezone: in.Timezone})
+	id, err := s.store.CreateAccountWithOptions(ctx, storage.AccountInput{Name: strings.TrimSpace(in.Name), SiteType: string(in.SiteType), BaseURL: strings.TrimRight(strings.TrimSpace(in.BaseURL), "/"), Enabled: enabled, AuthMode: in.AuthMode, CheckInMode: in.CheckInMode, CheckInAt: in.CheckInAt, JitterMinutes: in.JitterMinutes, Timezone: in.Timezone, ProxyID: in.ProxyID})
 	if err != nil {
 		return storage.Account{}, err
 	}
@@ -152,7 +153,7 @@ func (s *Service) Update(ctx context.Context, id int64, in Input) (storage.Accou
 	if in.Enabled != nil {
 		enabled = *in.Enabled
 	}
-	err = s.store.UpdateAccount(ctx, id, storage.AccountInput{Name: strings.TrimSpace(in.Name), SiteType: string(in.SiteType), BaseURL: strings.TrimRight(strings.TrimSpace(in.BaseURL), "/"), Enabled: enabled, AuthMode: in.AuthMode, CheckInMode: in.CheckInMode, CheckInAt: in.CheckInAt, JitterMinutes: in.JitterMinutes, Timezone: in.Timezone})
+	err = s.store.UpdateAccount(ctx, id, storage.AccountInput{Name: strings.TrimSpace(in.Name), SiteType: string(in.SiteType), BaseURL: strings.TrimRight(strings.TrimSpace(in.BaseURL), "/"), Enabled: enabled, AuthMode: in.AuthMode, CheckInMode: in.CheckInMode, CheckInAt: in.CheckInAt, JitterMinutes: in.JitterMinutes, Timezone: in.Timezone, ProxyID: in.ProxyID})
 	if err != nil {
 		return storage.Account{}, err
 	}
@@ -223,6 +224,18 @@ func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultEr
 	account, err := s.store.GetAccount(ctx, id)
 	if err != nil {
 		return Cache{}, err
+	}
+	proxy, bound, err := s.store.AccountProxy(ctx, id)
+	if err != nil {
+		return Cache{}, err
+	}
+	if bound {
+		transport, err := provider.NewProxyTransport(provider.ProxyConfig{URL: proxy.URL, Username: proxy.Username, Password: proxy.Password})
+		if err != nil {
+			return Cache{}, err
+		}
+		defer transport.CloseIdleConnections()
+		ctx = provider.ContextWithProxyTransport(ctx, transport)
 	}
 	p, err := s.registry.Get(provider.SiteType(account.SiteType))
 	if err != nil {
@@ -343,6 +356,14 @@ func (s *Service) validate(ctx context.Context, in Input) error {
 	}
 	if in.SiteType == "" {
 		return ErrInvalidAccount
+	}
+	if in.ProxyID < 0 {
+		return ErrInvalidAccount
+	}
+	if in.ProxyID > 0 {
+		if _, err := s.store.GetProxy(ctx, in.ProxyID); err != nil {
+			return errors.New("selected proxy does not exist")
+		}
 	}
 	p, err := s.registry.Get(in.SiteType)
 	if err != nil {

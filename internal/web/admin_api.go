@@ -150,6 +150,20 @@ func (s *Server) listProxies(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to list proxies")
 		return
 	}
+	accounts, err := s.store.ListAccounts(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list account proxy bindings")
+		return
+	}
+	bindings := map[int64][]string{}
+	for _, account := range accounts {
+		if account.ProxyID > 0 {
+			bindings[account.ProxyID] = append(bindings[account.ProxyID], account.Name)
+		}
+	}
+	for i := range items {
+		items[i].BoundAccounts = bindings[items[i].ID]
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"proxies": items})
 }
 

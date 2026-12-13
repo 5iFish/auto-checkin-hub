@@ -257,6 +257,8 @@ type Proxy struct {
 	Healthy      bool   `json:"healthy"`
 	FailureCount int    `json:"failure_count"`
 	Version      int64  `json:"version,omitempty"`
+	// BoundAccounts is display-only and is populated by the console API.
+	BoundAccounts []string `json:"bound_accounts,omitempty"`
 }
 
 func (s *Store) CreateProxy(ctx context.Context, proxy Proxy) (int64, error) {
@@ -362,7 +364,43 @@ func (s *Store) ListProxies(ctx context.Context) ([]Proxy, error) {
 	return proxies, nil
 }
 
+// AccountProxy returns the proxy explicitly bound to an account. A bound
+// proxy is authoritative: callers must fail instead of silently going direct
+// when it is disabled or missing.
+func (s *Store) AccountProxy(ctx context.Context, accountID int64) (Proxy, bool, error) {
+	if accountID <= 0 {
+		return Proxy{}, false, nil
+	}
+	var proxyID sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT proxy_id FROM accounts WHERE id=?`, accountID).Scan(&proxyID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			// 调用方已校验账号存在；审计/清理路径可能传入已删除的账号。
+			return Proxy{}, false, nil
+		}
+		return Proxy{}, false, fmt.Errorf("read account proxy binding: %w", err)
+	}
+	if !proxyID.Valid || proxyID.Int64 <= 0 {
+		return Proxy{}, false, nil
+	}
+	proxy, err := s.GetProxy(ctx, proxyID.Int64)
+	if err != nil {
+		return Proxy{}, false, fmt.Errorf("read bound proxy: %w", err)
+	}
+	if !proxy.Enabled {
+		return Proxy{}, false, fmt.Errorf("bound proxy %q is disabled", proxy.Name)
+	}
+	return proxy, true, nil
+}
+
 func (s *Store) SelectProxy(ctx context.Context, accountID int64) (Proxy, error) {
+	if proxy, bound, err := s.AccountProxy(ctx, accountID); err != nil {
+		return Proxy{}, err
+	} else if bound {
+		if !proxy.Healthy {
+			return Proxy{}, errors.New("bound proxy is unhealthy")
+		}
+		return proxy, nil
+	}
 	proxies, err := s.ListProxies(ctx)
 	if err != nil {
 		return Proxy{}, err

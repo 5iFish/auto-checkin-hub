@@ -1,0 +1,191 @@
+package newapi
+
+import (
+	"context"
+	"crypto/tls"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/5iFish/auto-checkin-hub/internal/provider"
+	"github.com/5iFish/auto-checkin-hub/internal/provider/proxytest"
+)
+
+func mustProxyTransport(t *testing.T, config provider.ProxyConfig) *http.Transport {
+	t.Helper()
+	transport, err := provider.NewProxyTransport(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	return transport
+}
+
+func TestProxyTransportHTTPAndSOCKS5Authentication(t *testing.T) {
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "ok")
+	}))
+	defer target.Close()
+
+	t.Run("http without auth", func(t *testing.T) {
+		proxy := proxytest.NewHTTPProxy(t, "", "")
+		transport := mustProxyTransport(t, provider.ProxyConfig{URL: proxy.URL})
+		ctx := provider.ContextWithProxyTransport(context.Background(), transport)
+		client := provider.ApplyProxyTransport(ctx, &http.Client{Timeout: 10 * time.Second})
+		response, err := client.Get(target.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
+		if proxy.Connects() == 0 {
+			t.Fatal("HTTP proxy was not used")
+		}
+	})
+
+	t.Run("http with auth", func(t *testing.T) {
+		proxy := proxytest.NewHTTPProxy(t, "user", "pass")
+		transport := mustProxyTransport(t, provider.ProxyConfig{URL: proxy.URL, Username: "user", Password: "pass"})
+		ctx := provider.ContextWithProxyTransport(context.Background(), transport)
+		client := provider.ApplyProxyTransport(ctx, &http.Client{Timeout: 10 * time.Second})
+		response, err := client.Get(target.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
+		if proxy.Connects() == 0 {
+			t.Fatal("authenticated HTTP proxy was not used")
+		}
+	})
+
+	t.Run("socks5 without auth", func(t *testing.T) {
+		listener := proxytest.SOCKS5Proxy(t, "", "")
+		transport := mustProxyTransport(t, provider.ProxyConfig{URL: "socks5://" + listener.Addr().String()})
+		ctx := provider.ContextWithProxyTransport(context.Background(), transport)
+		client := provider.ApplyProxyTransport(ctx, &http.Client{Timeout: 10 * time.Second})
+		response, err := client.Get(target.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
+	})
+
+	t.Run("socks5 with auth", func(t *testing.T) {
+		listener := proxytest.SOCKS5Proxy(t, "user", "pass")
+		transport := mustProxyTransport(t, provider.ProxyConfig{URL: "socks5://" + listener.Addr().String(), Username: "user", Password: "pass"})
+		ctx := provider.ContextWithProxyTransport(context.Background(), transport)
+		client := provider.ApplyProxyTransport(ctx, &http.Client{Timeout: 10 * time.Second})
+		response, err := client.Get(target.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
+	})
+
+	t.Run("socks5 wrong password", func(t *testing.T) {
+		listener := proxytest.SOCKS5Proxy(t, "user", "pass")
+		transport := mustProxyTransport(t, provider.ProxyConfig{URL: "socks5://" + listener.Addr().String(), Username: "user", Password: "wrong"})
+		ctx := provider.ContextWithProxyTransport(context.Background(), transport)
+		client := provider.ApplyProxyTransport(ctx, &http.Client{Timeout: 10 * time.Second})
+		if response, err := client.Get(target.URL); err == nil {
+			_ = response.Body.Close()
+			t.Fatal("wrong SOCKS5 password must fail")
+		}
+	})
+}
+
+func TestNewAPIOperationsUseBoundProxy(t *testing.T) {
+	proxy := proxytest.NewHTTPProxy(t, "user", "pass")
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Proxy-Used") != "1" {
+			t.Errorf("%s %s bypassed the bound proxy", r.Method, r.URL.Path)
+		}
+		switch r.URL.Path {
+		case "/api/status":
+			fmt.Fprint(w, envelopeJSON(map[string]any{"checkin_enabled": true}))
+		case "/api/user/self":
+			fmt.Fprint(w, envelopeJSON(map[string]any{"id": 1, "username": "proxy-user", "quota": 1000000, "used_quota": 250000}))
+		case "/api/user/checkin":
+			if r.Method == http.MethodGet {
+				fmt.Fprint(w, envelopeJSON(map[string]any{"enabled": true, "stats": map[string]any{"checked_in_today": false}}))
+				return
+			}
+			fmt.Fprint(w, envelopeJSON(map[string]any{"checkin_date": time.Now().Format("2006-01-02"), "quota_awarded": 500000}))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer site.Close()
+	transport := mustProxyTransport(t, provider.ProxyConfig{URL: proxy.URL, Username: "user", Password: "pass"})
+	ctx := provider.ContextWithProxyTransport(context.Background(), transport)
+	p := New(nil)
+	capabilities, err := p.Probe(ctx, site.URL)
+	if err != nil || !capabilities.CheckIn {
+		t.Fatalf("probe through proxy failed: %+v %v", capabilities, err)
+	}
+	session := testSession(site.URL, provider.Credentials{"access_token": []byte("token"), "user_id": []byte("1"), "checkin_mode": []byte("api")})
+	profile, err := p.GetProfile(ctx, session)
+	if err != nil || profile.Username != "proxy-user" {
+		t.Fatalf("profile through proxy failed: %+v %v", profile, err)
+	}
+	result, err := p.CheckIn(ctx, session)
+	if err != nil || !result.Succeeded {
+		t.Fatalf("check-in through proxy failed: %+v %v", result, err)
+	}
+	if proxy.Requests() == 0 {
+		t.Fatal("bound HTTP proxy was never used")
+	}
+}
+
+func TestNewAPIOAuthReplayUsesBoundProxy(t *testing.T) {
+	proxy := proxytest.NewHTTPProxy(t, "user", "pass")
+	var siteURL string
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Proxy-Used") != "1" {
+			t.Error("OAuth provider bypassed the bound proxy")
+		}
+		if !strings.Contains(r.Header.Get("Cookie"), "session=idp") {
+			t.Errorf("third-party cookie missing: %q", r.Header.Get("Cookie"))
+		}
+		http.Redirect(w, r, siteURL+"/oauth/github?code=code&state=state", http.StatusFound)
+	}))
+	defer idp.Close()
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Proxy-Used") != "1" {
+			t.Errorf("%s %s bypassed the bound proxy", r.Method, r.URL.Path)
+		}
+		switch r.URL.Path {
+		case "/api/status":
+			fmt.Fprint(w, envelopeJSON(map[string]any{"github_oauth": true, "github_client_id": "client"}))
+		case "/api/oauth/state":
+			fmt.Fprint(w, envelopeJSON(map[string]any{"flow_token": "state"}))
+		case "/api/oauth/github":
+			fmt.Fprint(w, envelopeJSON(map[string]any{
+				"access_token": "new-token", "access_expires_at": time.Now().Add(time.Hour).Unix(),
+				"session": map[string]any{"sid": "sid", "expires_at": time.Now().Add(time.Hour).Unix()},
+				"user":    map[string]any{"id": 1, "username": "proxy-user"},
+			}))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer site.Close()
+	siteURL = site.URL
+	p := New(nil)
+	p.OAuthEndpoints["github"] = OAuthEndpoint{AuthorizeURL: idp.URL + "/authorize", CookieDomain: "127.0.0.1"}
+	transport := mustProxyTransport(t, provider.ProxyConfig{URL: proxy.URL, Username: "user", Password: "pass"})
+	ctx := provider.ContextWithProxyTransport(context.Background(), transport)
+	session := testSession(site.URL, provider.Credentials{"auth_mode": []byte("oauth"), "oauth_provider": []byte("github"), "oauth_cookie": []byte("session=idp")})
+	credentials, err := p.oauthLogin(ctx, session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(credentials["access_token"]) != "new-token" {
+		t.Fatalf("unexpected OAuth credentials: %#v", credentials)
+	}
+	if proxy.Requests() == 0 {
+		t.Fatal("bound HTTP proxy was never used for OAuth replay")
+	}
+}
