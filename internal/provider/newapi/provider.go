@@ -345,15 +345,33 @@ func (p *Provider) GetUsageStats(ctx context.Context, session provider.Session) 
 	}
 	now := time.Now().UTC()
 	start := now.Add(-30 * 24 * time.Hour)
-	stats := provider.UsageStats{FetchedAt: now, Health24Hours: make([]int64, 48)}
-	requestCounts := make([]int64, 48)
-	errorCounts := make([]int64, 48)
-	usage, err := p.fetchLogs(ctx, session, userID, 2, start, now)
+	healthEnd := now.Unix()
+	healthStart := healthEnd - 48*1800
+	health := &provider.AccountHealth{
+		Start:    healthStart,
+		End:      healthEnd,
+		Buckets:  make([]provider.HealthBucket, 48),
+		Complete: true,
+		SyncedAt: now,
+	}
+	for i := range health.Buckets {
+		health.Buckets[i].Start = healthStart + int64(i)*1800
+	}
+	stats := provider.UsageStats{FetchedAt: now, Health24Hours: make([]int64, 48), Health: health}
+	usage, usageTruncated, err := p.fetchLogs(ctx, session, userID, 2, start, now, 50)
 	if err != nil {
 		return stats, err
 	}
+	var oldestUsage int64
 	for _, entry := range usage {
-		age := now.Sub(time.Unix(entry.CreatedAt, 0))
+		ts := entry.CreatedAt
+		if ts > 1e12 {
+			ts /= 1000
+		}
+		if oldestUsage == 0 || (ts > 0 && ts < oldestUsage) {
+			oldestUsage = ts
+		}
+		age := now.Sub(time.Unix(ts, 0))
 		period := provider.UsagePeriod{Requests: 1, Tokens: entry.PromptTokens + entry.CompletionTokens, Quota: entry.Quota}
 		stats.Last30Days.Requests += period.Requests
 		stats.Last30Days.Tokens += period.Tokens
@@ -367,33 +385,58 @@ func (p *Provider) GetUsageStats(ctx context.Context, session provider.Session) 
 			stats.Last24Hours.Requests++
 			stats.Last24Hours.Tokens += period.Tokens
 			stats.Last24Hours.Quota += period.Quota
-			slot := int((now.Sub(time.Unix(entry.CreatedAt, 0))).Minutes() / 30)
-			if slot >= 0 && slot < 48 {
-				requestCounts[47-slot]++
+		}
+		if ts >= healthStart && ts < healthEnd {
+			idx := int((ts - healthStart) / 1800)
+			if idx >= 0 && idx < 48 {
+				health.Buckets[idx].Success++
+				health.Success++
 			}
 		}
 	}
-	failures, err := p.fetchLogs(ctx, session, userID, 5, now.Add(-24*time.Hour), now)
+	if usageTruncated && (oldestUsage == 0 || oldestUsage > healthStart) {
+		health.Complete = false
+		health.Truncated = true
+		health.Error = "health_truncated"
+	}
+	failures, errTruncated, err := p.fetchLogs(ctx, session, userID, 5, time.Unix(healthStart, 0).UTC(), time.Unix(healthEnd, 0).UTC(), 20)
 	if err != nil {
-		return stats, err
-	}
-	for _, entry := range failures {
-		slot := int(now.Sub(time.Unix(entry.CreatedAt, 0)).Minutes() / 30)
-		if slot >= 0 && slot < 48 {
-			errorCounts[47-slot]++
+		if errors.Is(err, provider.ErrChallengeRequired) {
+			return stats, err
 		}
-		stats.Last24Hours.Errors++
+		health.Complete = false
+		if health.Error == "" {
+			health.Error = "error_logs_unavailable"
+		}
+	} else {
+		for _, entry := range failures {
+			ts := entry.CreatedAt
+			if ts > 1e12 {
+				ts /= 1000
+			}
+			if ts >= healthStart && ts < healthEnd {
+				idx := int((ts - healthStart) / 1800)
+				if idx >= 0 && idx < 48 {
+					health.Buckets[idx].Failed++
+					health.Failed++
+				}
+			}
+			stats.Last24Hours.Errors++
+		}
+		if errTruncated {
+			health.Complete = false
+			health.Truncated = true
+			if health.Error == "" {
+				health.Error = "health_truncated"
+			}
+		}
 	}
-	for i, requests := range requestCounts {
-		if requests == 0 {
+	for i, bucket := range health.Buckets {
+		total := bucket.Success + bucket.Failed
+		if total == 0 {
 			continue
 		}
-		failures := errorCounts[i]
-		if failures >= requests {
-			stats.Health24Hours[i] = 0
-			continue
-		}
-		stats.Health24Hours[i] = (requests - failures) * 100 / requests
+		stats.Health24Hours[i] = bucket.Success * 100 / total
 	}
 	return stats, nil
 }
@@ -406,34 +449,51 @@ type logEntry struct {
 	Type             int   `json:"type"`
 }
 
-func (p *Provider) fetchLogs(ctx context.Context, session provider.Session, userID string, logType int, start, end time.Time) ([]logEntry, error) {
+func (p *Provider) fetchLogs(ctx context.Context, session provider.Session, userID string, logType int, start, end time.Time, maxPages int) ([]logEntry, bool, error) {
+	if maxPages < 1 {
+		maxPages = 20
+	}
 	out := []logEntry{}
-	for page := 1; page <= 50; page++ {
+	fetched := 0
+	truncated := false
+	for page := 1; page <= maxPages; page++ {
 		path := fmt.Sprintf("/api/log/self?p=%d&page_size=100&type=%d&start_timestamp=%d&end_timestamp=%d", page, logType, start.Unix(), end.Unix())
 		data, _, err := p.authorizedRequest(ctx, session, http.MethodGet, path, userID, nil)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		var wire struct {
 			Items []logEntry `json:"items"`
 			Total int        `json:"total"`
 		}
 		if err := json.Unmarshal(data, &wire); err != nil || wire.Items == nil || len(wire.Items) > 100 {
-			return nil, errors.New("invalid NewAPI usage log response")
+			return nil, false, errors.New("invalid NewAPI usage log response")
 		}
 		for _, entry := range wire.Items {
 			if entry.Type != 0 && entry.Type != logType {
-				return nil, errors.New("unexpected log type")
+				return nil, false, errors.New("unexpected log type")
 			}
-			if entry.CreatedAt >= start.Unix() && entry.CreatedAt < end.Unix() {
+			ts := entry.CreatedAt
+			if ts > 1e12 {
+				ts /= 1000
+			}
+			if ts >= start.Unix() && ts < end.Unix() {
 				out = append(out, entry)
 			}
 		}
-		if len(wire.Items) < 100 || wire.Total > 0 && len(out) >= wire.Total {
+		fetched += len(wire.Items)
+		if len(wire.Items) == 0 || (wire.Total > 0 && fetched >= wire.Total) {
+			break
+		}
+		if page >= maxPages {
+			truncated = wire.Total == 0 || fetched < wire.Total
+			break
+		}
+		if len(wire.Items) < 100 {
 			break
 		}
 	}
-	return out, nil
+	return out, truncated, nil
 }
 
 func (p *Provider) identity(ctx context.Context, session provider.Session) (string, error) {
@@ -477,7 +537,7 @@ func (p *Provider) self(ctx context.Context, session provider.Session) (json.Raw
 		mergeCredentials(session.Credentials, updated)
 	}
 	id := credential(session, "user_id")
-	token := credential(session, "access_token")
+	token := bearerToken(session)
 	cookie := credential(session, "cookie")
 	if token == "" && cookie == "" {
 		return nil, nil, errors.New("NewAPI credentials are missing")
@@ -485,10 +545,19 @@ func (p *Provider) self(ctx context.Context, session provider.Session) (json.Raw
 	return p.authorizedRequest(ctx, session, http.MethodGet, "/api/user/self", id, nil)
 }
 
+func bearerToken(session provider.Session) string {
+	for _, key := range []string{"access_token", "pat", "token"} {
+		if value := credential(session, key); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
 func (p *Provider) authorizedRequest(ctx context.Context, session provider.Session, method, path, userID string, body any) (json.RawMessage, *http.Response, error) {
 	ctx = withCredentials(ctx, session.Credentials)
 	request := func() (json.RawMessage, *http.Response, error) {
-		return p.client.request(ctx, session.Account.BaseURL, method, path, credential(session, "access_token"), userID, body, credential(session, "cookie"), nil)
+		return p.client.request(ctx, session.Account.BaseURL, method, path, bearerToken(session), userID, body, credential(session, "cookie"), nil)
 	}
 	data, res, err := request()
 	if err == nil || res == nil || res.StatusCode != http.StatusUnauthorized || credential(session, "refresh_cookie") == "" && credential(session, "new_api_refresh") == "" {

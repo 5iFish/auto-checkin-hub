@@ -177,7 +177,13 @@ func (s *Service) Update(ctx context.Context, id int64, in Input) (storage.Accou
 	return s.store.GetAccount(ctx, id)
 }
 
-func (s *Service) Delete(ctx context.Context, id int64) error { return s.store.DeleteAccount(ctx, id) }
+func (s *Service) Delete(ctx context.Context, id int64) error {
+	if err := s.store.DeleteAccount(ctx, id); err != nil {
+		return err
+	}
+	_ = s.store.ClearUsageSummaryCache(ctx, "")
+	return nil
+}
 func (s *Service) Probe(ctx context.Context, site provider.SiteType, base string) (provider.SiteCapabilities, error) {
 	p, err := s.registry.Get(site)
 	if err != nil {
@@ -272,6 +278,16 @@ func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultEr
 	})
 	if err != nil {
 		return Cache{}, err
+	}
+	if ratioProvider, ok := p.(interface {
+		QuotaPerUnit(context.Context, string) int64
+	}); ok {
+		if perUnit := ratioProvider.QuotaPerUnit(ctx, account.BaseURL); perUnit > 0 {
+			if profile.Metadata == nil {
+				profile.Metadata = map[string]string{}
+			}
+			profile.Metadata["quota_per_unit"] = strconv.FormatInt(perUnit, 10)
+		}
 	}
 	usage, err := runWithChallenge(ctx, session, snapshot, s.challengeSolver, func(callCtx context.Context) (provider.UsageSnapshot, error) {
 		return p.GetUsage(callCtx, session)

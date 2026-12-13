@@ -35,7 +35,7 @@ func (p *Provider) GetUsageStats(ctx context.Context, session provider.Session) 
 		if !found {
 			if periods, ok := explicitPeriods(object); ok {
 				stats.Last24Hours, stats.Last7Days, stats.Last30Days = periods[0], periods[1], periods[2]
-				found = true
+				timed, found = true, true
 			}
 		}
 		if !explicitHealth {
@@ -117,6 +117,28 @@ func (p *Provider) GetUsageStats(ctx context.Context, session provider.Session) 
 			}
 		}
 	}
+	healthEnd := now.Unix()
+	healthStart := healthEnd - 48*1800
+	health := &provider.AccountHealth{
+		Start:    healthStart,
+		End:      healthEnd,
+		Buckets:  make([]provider.HealthBucket, 48),
+		Complete: timed || errorsSupported,
+		SyncedAt: now,
+	}
+	for i := 0; i < 48; i++ {
+		health.Buckets[i] = provider.HealthBucket{
+			Start:   healthStart + int64(i)*1800,
+			Success: successCounts[i],
+			Failed:  errorCounts[i],
+		}
+		health.Success += successCounts[i]
+		health.Failed += errorCounts[i]
+	}
+	if !health.Complete {
+		health.Error = "unsupported_site"
+	}
+	stats.Health = health
 	return stats, nil
 }
 

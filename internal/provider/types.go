@@ -123,12 +123,163 @@ type UsagePeriod struct {
 	Errors   int64 `json:"errors"`
 }
 
+type HealthBucket struct {
+	Start   int64 `json:"start"`
+	Success int64 `json:"success"`
+	Failed  int64 `json:"failed"`
+}
+
+type AccountHealth struct {
+	Start     int64          `json:"start"`
+	End       int64          `json:"end"`
+	Buckets   []HealthBucket `json:"buckets"`
+	Success   int64          `json:"success"`
+	Failed    int64          `json:"failed"`
+	Complete  bool           `json:"complete"`
+	Truncated bool           `json:"truncated,omitempty"`
+	SyncedAt  time.Time      `json:"synced_at,omitempty"`
+	Error     string         `json:"error,omitempty"`
+}
+
 type UsageStats struct {
-	Last24Hours   UsagePeriod `json:"last_24_hours"`
-	Last7Days     UsagePeriod `json:"last_7_days"`
-	Last30Days    UsagePeriod `json:"last_30_days"`
-	Health24Hours []int64     `json:"health_24_hours"`
-	FetchedAt     time.Time   `json:"fetched_at"`
+	Last24Hours   UsagePeriod    `json:"last_24_hours"`
+	Last7Days     UsagePeriod    `json:"last_7_days"`
+	Last30Days    UsagePeriod    `json:"last_30_days"`
+	Health24Hours []int64        `json:"health_24_hours"`
+	Health        *AccountHealth `json:"health,omitempty"`
+	FetchedAt     time.Time      `json:"fetched_at"`
+}
+
+// UsageWindowQuery defines one aggregation window and timezone-aligned bucket layout.
+type UsageWindowQuery struct {
+	Window        string
+	Start         int64
+	End           int64
+	BucketSeconds int64
+	BucketOffset  int64
+	Timezone      string
+	MaxPages      int
+}
+
+type UsageTotals struct {
+	Calls            int64   `json:"calls"`
+	PromptTokens     int64   `json:"prompt_tokens"`
+	CompletionTokens int64   `json:"completion_tokens"`
+	TotalTokens      int64   `json:"total_tokens"`
+	CacheTokens      int64   `json:"cache_tokens"`
+	Quota            int64   `json:"quota"`
+	CostUSD          float64 `json:"cost_usd"`
+}
+
+type ModelUsage struct {
+	Model            string  `json:"model"`
+	Calls            int64   `json:"calls"`
+	PromptTokens     int64   `json:"prompt_tokens"`
+	CompletionTokens int64   `json:"completion_tokens"`
+	TotalTokens      int64   `json:"total_tokens"`
+	CacheTokens      int64   `json:"cache_tokens"`
+	UseSeconds       int64   `json:"use_seconds,omitempty"`
+	Quota            int64   `json:"quota"`
+	CostUSD          float64 `json:"cost_usd"`
+}
+
+type UsageModelTokens struct {
+	Model  string `json:"model"`
+	Tokens int64  `json:"tokens"`
+}
+
+type UsageSeriesBucket struct {
+	Start  int64              `json:"start"`
+	Tokens []UsageModelTokens `json:"tokens"`
+}
+
+// SiteUsageSummary is one account's aggregated consumption within a window.
+// Only aggregate counters are retained; raw request details, token names, and
+// IP addresses are never parsed or stored.
+type SiteUsageSummary struct {
+	Totals    UsageTotals         `json:"totals"`
+	Models    []ModelUsage        `json:"models"`
+	Series    []UsageSeriesBucket `json:"series"`
+	PerUnit   int64               `json:"per_unit"`
+	CostKnown bool                `json:"cost_known"`
+	Truncated bool                `json:"truncated,omitempty"`
+}
+
+type UsageSummaryAccount struct {
+	AccountID        int64    `json:"account_id"`
+	Name             string   `json:"name"`
+	SiteType         SiteType `json:"site_type"`
+	BaseURL          string   `json:"base_url"`
+	Calls            int64    `json:"calls"`
+	PromptTokens     int64    `json:"prompt_tokens"`
+	CompletionTokens int64    `json:"completion_tokens"`
+	TotalTokens      int64    `json:"total_tokens"`
+	CacheTokens      int64    `json:"cache_tokens"`
+	Quota            int64    `json:"quota"`
+	PerUnit          int64    `json:"per_unit"`
+	CostKnown        bool     `json:"cost_known"`
+	CostUSD          float64  `json:"cost_usd"`
+	CacheRate        *float64 `json:"cache_rate,omitempty"`
+	AvgRPM           float64  `json:"avg_rpm"`
+	AvgTPM           float64  `json:"avg_tpm"`
+}
+
+type UsageSummaryModel struct {
+	Model            string   `json:"model"`
+	Calls            int64    `json:"calls"`
+	PromptTokens     int64    `json:"prompt_tokens"`
+	CompletionTokens int64    `json:"completion_tokens"`
+	TotalTokens      int64    `json:"total_tokens"`
+	CacheTokens      int64    `json:"cache_tokens"`
+	Quota            int64    `json:"quota"`
+	CostUSD          float64  `json:"cost_usd"`
+	CacheRate        *float64 `json:"cache_rate,omitempty"`
+	AvgRPM           float64  `json:"avg_rpm"`
+	AvgTPM           float64  `json:"avg_tpm"`
+}
+
+type UsageAccountFailure struct {
+	AccountID int64    `json:"account_id"`
+	Name      string   `json:"name"`
+	SiteType  SiteType `json:"site_type"`
+	Error     string   `json:"error"`
+}
+
+// UsageSummary is the cross-account aggregated dashboard payload for one window.
+type UsageSummary struct {
+	Window         string                `json:"window"`
+	Start          int64                 `json:"start"`
+	End            int64                 `json:"end"`
+	BucketSeconds  int64                 `json:"bucket_seconds"`
+	SyncedAt       time.Time             `json:"synced_at"`
+	FromCache      bool                  `json:"from_cache"`
+	Truncated      bool                  `json:"truncated"`
+	PartialCost    bool                  `json:"partial_cost"`
+	Partial        bool                  `json:"partial"`
+	FailedCount    int                   `json:"failed_count"`
+	AccountCount   int                   `json:"account_count"`
+	SucceededCount int                   `json:"succeeded_count"`
+	Totals         UsageTotals           `json:"totals"`
+	CacheRate      *float64              `json:"cache_rate,omitempty"`
+	AvgRPM         float64               `json:"avg_rpm"`
+	AvgTPM         float64               `json:"avg_tpm"`
+	Accounts       []UsageSummaryAccount `json:"accounts"`
+	Models         []UsageSummaryModel   `json:"models"`
+	Series         []UsageSeriesBucket   `json:"series"`
+	Failed         []UsageAccountFailure `json:"failed,omitempty"`
+}
+
+// AlignBucket floors unix timestamp ts to a bucket of size seconds aligned to offset.
+func AlignBucket(ts, size, offset int64) int64 {
+	if size <= 0 {
+		size = 86400
+	}
+	shifted := ts + offset
+	q := shifted / size
+	if shifted < 0 && shifted%size != 0 {
+		q--
+	}
+	return q*size - offset
 }
 
 type ConnectionInfo struct {

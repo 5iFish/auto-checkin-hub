@@ -13,6 +13,778 @@
   const historyDialog = document.querySelector("#history-dialog");
   let schedule = { checkin_at: "09:00", jitter_minutes: 10, timezone: "Asia/Shanghai" };
   let proxies = [];
+  let statsWindow = "7d";
+  let statsDim = "account";
+  let statsData = null;
+  let statsSeq = 0;
+
+  const STATS_COLORS = ["#158058", "#2563eb", "#d97706", "#be185d", "#0891b2", "#7c3aed"];
+  const STATS_OTHER_COLOR = "#94a3b8";
+  const SVG_NS = "http://www.w3.org/2000/svg";
+
+  function el(tag, text, className) {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = String(text);
+    if (className) node.className = className;
+    return node;
+  }
+
+  function svgNode(tag, attrs = {}) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    return node;
+  }
+
+  function svgText(x, y, text, cls) {
+    const node = svgNode("text", { x, y });
+    if (cls) node.setAttribute("class", cls);
+    node.textContent = String(text ?? "");
+    return node;
+  }
+
+  function fmtCompact(value) {
+    const v = Number(value ?? 0);
+    if (!Number.isFinite(v)) return "0";
+    if (v >= 1e9) return `${(v / 1e9).toFixed(2)}B`;
+    if (v >= 1e6) return `${(v / 1e6).toFixed(2)}M`;
+    if (v >= 1e3) return `${(v / 1e3).toFixed(1)}K`;
+    return v === Math.floor(v) ? String(v) : v.toFixed(1);
+  }
+
+  function fmtDateTime(value) {
+    if (!value || String(value).startsWith("0001-")) return "尚无记录";
+    const d = new Date(typeof value === "number" ? value * 1000 : value);
+    return Number.isNaN(d.getTime()) ? "时间未知" : d.toLocaleString("zh-CN", { hour12: false });
+  }
+
+  function fmtSlot(ts) {
+    return new Date(ts * 1000).toLocaleString("zh-CN", {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+  }
+
+  function ratioPct(num, den) {
+    return den > 0 ? `${((num / den) * 100).toFixed(2)}%` : "—";
+  }
+
+  function middleEllipsis(text, max = 28) {
+    const chars = [...String(text ?? "")];
+    if (chars.length <= max) return chars.join("");
+    const keep = max - 1;
+    const head = Math.ceil(keep / 2);
+    const tail = keep - head;
+    return `${chars.slice(0, head).join("")}…${chars.slice(-tail).join("")}`;
+  }
+
+  function lighten(hex, ratio) {
+    const n = parseInt(hex.slice(1), 16);
+    const mix = (c) => Math.round(c + (255 - c) * ratio);
+    return `#${[mix((n >> 16) & 255), mix((n >> 8) & 255), mix(n & 255)]
+      .map((v) => v.toString(16).padStart(2, "0"))
+      .join("")}`;
+  }
+
+  const charW = (ch) => (/[一-鿿]/.test(ch) ? 11 : 6.2);
+
+  function truncateLabel(text, maxPx) {
+    const chars = [...String(text ?? "")];
+    const budget = Math.max(0, maxPx - 12);
+    let total = 0;
+    for (const ch of chars) total += charW(ch);
+    if (total <= budget) return chars.join("");
+    let head = "";
+    let tail = "";
+    let hw = 0;
+    let tw = 0;
+    let i = 0;
+    let j = chars.length - 1;
+    while (i <= j) {
+      if (hw <= tw) {
+        const cw = charW(chars[i]);
+        if (hw + tw + cw <= budget) {
+          head += chars[i];
+          hw += cw;
+          i += 1;
+          continue;
+        }
+      }
+      const cw = charW(chars[j]);
+      if (hw + tw + cw <= budget) {
+        tail = chars[j] + tail;
+        tw += cw;
+        j -= 1;
+        continue;
+      }
+      break;
+    }
+    return `${head}…${tail}`;
+  }
+
+  function healthColor(rate) {
+    const stops = [[220, 68, 68], [240, 178, 36], [24, 152, 98]];
+    const seg = rate < 0.5 ? 0 : 1;
+    const t = seg === 0 ? rate * 2 : (rate - 0.5) * 2;
+    return `rgb(${stops[seg].map((v, idx) => Math.round(v + (stops[seg + 1][idx] - v) * t)).join(", ")})`;
+  }
+
+  function renderSiteLink(rawUrl) {
+    const link = el("a", rawUrl || "—", "account-site-link");
+    try {
+      const parsed = new URL(String(rawUrl || ""));
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        link.href = parsed.href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = `${parsed.href} ↗`;
+      }
+    } catch {
+      // Ignore malformed URLs and render as plain text.
+    }
+    return link;
+  }
+
+  function healthErrorLabel(code) {
+    const map = {
+      health_truncated: "日志超过读取上限，数据不完整",
+      error_logs_unavailable: "站点不支持错误日志过滤，数据不完整",
+      unsupported_site: "站点接口不支持 30 分钟分桶健康度",
+    };
+    return map[code] || code;
+  }
+
+  function renderAccountHealth(account) {
+    const wrap = el("div", undefined, "account-health");
+    const h = account.usage_stats?.health || null;
+    const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
+    const windowValid = h && Number.isSafeInteger(h.start) && h.start > 0 && h.end - h.start === 86400;
+    const countsValid = Boolean(
+      windowValid
+      && Array.isArray(h.buckets)
+      && h.buckets.length === 48
+      && isCount(h.success)
+      && isCount(h.failed)
+      && h.buckets.every((b, idx) => b && b.start === h.start + idx * 1800 && isCount(b.success) && isCount(b.failed))
+    );
+    const known = Boolean(countsValid && h.complete === true && !h.error);
+    const total = known ? h.success + h.failed : 0;
+    const rateText = total ? `${((h.success / total) * 100).toFixed(1)}%` : null;
+    const start = windowValid ? h.start : Math.floor(Date.now() / 1000) - 86400;
+    const end = start + 86400;
+
+    const head = el("div", undefined, "health-head");
+    head.append(el("span", "近 24 小时请求状态", "health-title"));
+    const summaryText = known
+      ? (rateText ? `记录成功率 ${rateText}（成功 ${h.success} · 错误 ${h.failed}）` : "暂无请求记录")
+      : (h ? "数据不完整 / 接口不支持" : "等待刷新");
+    head.append(el("span", summaryText, "health-summary"));
+    const metaParts = [];
+    if (h?.error) metaParts.push(healthErrorLabel(h.error));
+    if (h?.synced_at && !String(h.synced_at).startsWith("0001-")) {
+      metaParts.push(`更新于 ${fmtDateTime(h.synced_at)}`);
+    } else if (!h) {
+      metaParts.push("点击「刷新数据」采集请求健康条");
+    }
+    head.append(el("span", metaParts.join(" · "), "health-meta"));
+    wrap.append(head);
+
+    const track = el("div", undefined, "health-track");
+    track.setAttribute("role", "group");
+    track.setAttribute("aria-label", `${account.name} 近 24 小时请求健康条，支持鼠标悬浮、点击或左右方向键查看分段`);
+    const tip = el("div", undefined, "health-tooltip");
+    tip.id = `health-tip-${account.id}`;
+    tip.setAttribute("role", "tooltip");
+    tip.hidden = true;
+    wrap.append(track, tip);
+
+    const blocks = [];
+    let selected = -1;
+    function hideTip() {
+      tip.hidden = true;
+      selected = -1;
+    }
+    function showTip(idx) {
+      selected = idx;
+      const b = countsValid ? h.buckets[idx] : { success: 0, failed: 0 };
+      const n = b.success + b.failed;
+      const detail = known
+        ? (n ? `成功 ${b.success} · 错误 ${b.failed} · 成功率 ${((b.success / n) * 100).toFixed(1)}%` : "该时段暂无请求记录")
+        : (countsValid
+          ? `数据不完整 · 已读取成功 ${b.success} · 错误 ${b.failed}${h?.error ? `\n${healthErrorLabel(h.error)}` : ""}`
+          : "数据不完整或站点接口不支持");
+      tip.textContent = `${fmtSlot(start + idx * 1800)} – ${fmtSlot(start + (idx + 1) * 1800)}\n${detail}`;
+      tip.hidden = false;
+      const rect = blocks[idx].getBoundingClientRect();
+      const size = tip.getBoundingClientRect();
+      const vw = window.innerWidth || 1024;
+      const vh = window.innerHeight || 768;
+      tip.style.left = `${Math.max(8, Math.min(rect.left, vw - size.width - 8))}px`;
+      tip.style.top = `${Math.max(8, Math.min(rect.top > size.height + 12 ? rect.top - size.height - 8 : rect.bottom + 8, vh - size.height - 8))}px`;
+    }
+
+    for (let i = 0; i < 48; i += 1) {
+      const b = countsValid ? h.buckets[i] : { success: 0, failed: 0 };
+      const n = b.success + b.failed;
+      const state = !known ? "unknown" : !n ? "idle" : !b.failed ? "success" : !b.success ? "failure" : "mixed";
+      const block = el("button", undefined, "health-block");
+      block.type = "button";
+      block.tabIndex = i === 0 ? 0 : -1;
+      block.dataset.state = state;
+      block.dataset.index = String(i);
+      block.setAttribute("aria-describedby", tip.id);
+      block.setAttribute(
+        "aria-label",
+        `${fmtSlot(start + i * 1800)} 至 ${fmtSlot(start + (i + 1) * 1800)} · ${known ? (n ? `成功 ${b.success}，错误 ${b.failed}` : "暂无请求记录") : "数据不完整"}`
+      );
+      if (known && n > 0) block.style.backgroundColor = healthColor(b.success / n);
+      block.addEventListener("pointerenter", (e) => { if (e.pointerType === "mouse") showTip(i); });
+      block.addEventListener("pointerleave", (e) => { if (e.pointerType === "mouse") hideTip(); });
+      block.addEventListener("click", () => {
+        if (selected === i && !tip.hidden) hideTip();
+        else showTip(i);
+      });
+      block.addEventListener("focus", () => {
+        blocks.forEach((node, idx) => { node.tabIndex = idx === i ? 0 : -1; });
+        showTip(i);
+      });
+      block.addEventListener("blur", hideTip);
+      block.addEventListener("keydown", (e) => {
+        let target;
+        if (e.key === "ArrowRight") target = Math.min(47, i + 1);
+        else if (e.key === "ArrowLeft") target = Math.max(0, i - 1);
+        else if (e.key === "Home") target = 0;
+        else if (e.key === "End") target = 47;
+        else if (e.key === "Escape") { hideTip(); return; }
+        if (target !== undefined) {
+          e.preventDefault();
+          blocks[target].focus();
+        }
+      });
+      blocks.push(block);
+      track.append(block);
+    }
+
+    const foot = el("div", undefined, "health-foot");
+    foot.append(
+      el("span", fmtSlot(start), "health-time"),
+      el("span", "基于站点日志 · 每格 30 分钟", "health-source"),
+      el("span", fmtSlot(end), "health-time")
+    );
+    wrap.append(foot);
+
+    const modelsWrap = el("div", undefined, "health-models");
+    const modelsHead = el("div", undefined, "health-models-head");
+    const models = Array.isArray(account.models) ? account.models : [];
+    modelsHead.append(
+      el("span", "可用模型", "health-title"),
+      el("span", models.length ? `${models.length} 个` : "尚未采集", "health-summary")
+    );
+    modelsWrap.append(modelsHead);
+    if (models.length) {
+      const chips = el("div", undefined, "model-chips");
+      for (const name of models) {
+        const chip = el("span", name, "model-chip");
+        chip.title = name;
+        chips.append(chip);
+      }
+      modelsWrap.append(chips);
+    }
+    wrap.append(modelsWrap);
+    return wrap;
+  }
+
+  function setStatsHl(host, key) {
+    if (!host) return;
+    for (const node of host.querySelectorAll("[data-hl-key]")) {
+      const on = key !== null && node.getAttribute("data-hl-key") === key;
+      node.classList.toggle("is-hl", on);
+      node.classList.toggle("is-dim", key !== null && !on);
+    }
+  }
+
+  function hideStatsTip() {
+    const tip = document.querySelector("#stats-tooltip");
+    if (tip) tip.hidden = true;
+  }
+
+  function showStatsTip(ev, title, rows, sub) {
+    const tip = document.querySelector("#stats-tooltip");
+    if (!tip) return;
+    tip.replaceChildren();
+    tip.append(el("strong", title));
+    for (const r of rows) {
+      const line = el("div", undefined, "tip-row");
+      const dot = el("span", undefined, "stats-dot");
+      dot.style.background = r.color;
+      line.append(dot, el("span", r.text));
+      tip.append(line);
+    }
+    if (sub) tip.append(el("div", sub, "stats-sub"));
+    tip.hidden = false;
+    const maxX = (window.innerWidth || 1200) - 320;
+    const maxY = (window.innerHeight || 800) - 190;
+    tip.style.left = `${Math.max(8, Math.min((ev?.clientX ?? 0) + 14, maxX))}px`;
+    tip.style.top = `${Math.max(8, Math.min((ev?.clientY ?? 0) + 16, maxY))}px`;
+  }
+
+  function modelColorMap(summary) {
+    const map = new Map();
+    const models = summary?.models || [];
+    models.forEach((m, i) => {
+      map.set(m.model, i < STATS_COLORS.length ? STATS_COLORS[i] : STATS_OTHER_COLOR);
+    });
+    return map;
+  }
+
+  function buildStatsRows(summary, dim) {
+    if (!summary) return [];
+    const total = summary.totals?.total_tokens || 0;
+    const pal = modelColorMap(summary);
+    const src = dim === "account" ? (summary.accounts || []) : (summary.models || []);
+    return [...src]
+      .filter((x) => (x.total_tokens || 0) > 0 || (x.calls || 0) > 0)
+      .sort((a, b) => (b.total_tokens || 0) - (a.total_tokens || 0))
+      .map((x, idx) => {
+        const full = dim === "account" ? (x.name || `#${x.account_id}`) : x.model;
+        return {
+          key: dim === "account" ? `acc-${x.account_id}` : x.model,
+          name: middleEllipsis(full),
+          full,
+          siteType: dim === "account" ? (x.site_type || "") : "",
+          site: dim === "account" ? (x.base_url || "") : "",
+          tokens: x.total_tokens || 0,
+          calls: x.calls || 0,
+          prompt: x.prompt_tokens || 0,
+          cache: x.cache_tokens || 0,
+          cost: x.cost_usd || 0,
+          costKnown: dim === "account" ? x.cost_known !== false : !summary.partial_cost || (x.cost_usd || 0) > 0,
+          rpm: x.avg_rpm || 0,
+          tpm: x.avg_tpm || 0,
+          share: total > 0 ? ((x.total_tokens || 0) / total) * 100 : 0,
+          color: dim === "model"
+            ? (pal.get(x.model) || STATS_OTHER_COLOR)
+            : (idx < STATS_COLORS.length ? STATS_COLORS[idx] : STATS_OTHER_COLOR),
+        };
+      });
+  }
+
+  function bucketLabel(start) {
+    const d = new Date(start * 1000);
+    if (statsWindow === "24h") return `${String(d.getHours()).padStart(2, "0")}:00`;
+    return `${d.getMonth() + 1}/${d.getDate()}`;
+  }
+
+  function renderDonut(rows, total) {
+    const host = document.querySelector("#stats-donut");
+    if (!host) return;
+    host.replaceChildren();
+    const W = 440;
+    const H = 252;
+    const cx = 220;
+    const cy = 126;
+    const r = 76;
+    const sw = 28;
+    const circ = 2 * Math.PI * r;
+    const svg = svgNode("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "用量占比环形图" });
+    const defs = svgNode("defs");
+    svg.append(defs);
+
+    const sorted = [...rows].filter((x) => x.tokens > 0).sort((a, b) => b.tokens - a.tokens);
+    let slices = sorted;
+    if (sorted.length > 6) {
+      const rest = sorted.slice(6);
+      slices = [
+        ...sorted.slice(0, 6),
+        {
+          key: "__other__",
+          name: "其他",
+          full: `其他（${rest.length} 项）`,
+          tokens: rest.reduce((q, v) => q + v.tokens, 0),
+          calls: rest.reduce((q, v) => q + v.calls, 0),
+          prompt: rest.reduce((q, v) => q + v.prompt, 0),
+          cache: rest.reduce((q, v) => q + v.cache, 0),
+          cost: rest.reduce((q, v) => q + v.cost, 0),
+          costKnown: true,
+          share: rest.reduce((q, v) => q + v.share, 0),
+          color: STATS_OTHER_COLOR,
+        },
+      ];
+    }
+
+    if (!slices.length || total <= 0) {
+      svg.append(svgNode("circle", { cx, cy, r, fill: "none", stroke: "#e6ede9", "stroke-width": sw }));
+      svg.append(svgText(cx, cy + 4, "暂无用量数据", "donut-caption"));
+      host.append(svg);
+      return;
+    }
+
+    let acc = 0;
+    const labelSeeds = [];
+    slices.forEach((seg, i) => {
+      const gid = `achDonutGrad${i}`;
+      const grad = svgNode("linearGradient", { id: gid, x1: "0%", y1: "0%", x2: "100%", y2: "100%" });
+      grad.append(
+        svgNode("stop", { offset: "0%", "stop-color": lighten(seg.color, 0.35) }),
+        svgNode("stop", { offset: "100%", "stop-color": seg.color })
+      );
+      defs.append(grad);
+
+      const len = (seg.share / 100) * circ;
+      const mid = -90 + ((acc + len / 2) / circ) * 360;
+      const g = svgNode("g", { transform: `rotate(-90 ${cx} ${cy})` });
+      const circle = svgNode("circle", {
+        cx,
+        cy,
+        r,
+        fill: "none",
+        stroke: `url(#${gid})`,
+        "stroke-width": sw,
+        "stroke-dasharray": `${Math.max(len - 2, 0.8)} ${Math.max(circ - len + 2, 0)}`,
+        "stroke-dashoffset": -acc,
+        "stroke-linecap": "butt",
+        "data-hl-key": seg.key,
+        class: "donut-seg",
+      });
+      circle.addEventListener("mouseenter", () => {
+        circle.style.transform = `translate(${Math.cos((mid * Math.PI) / 180) * 9}px, ${Math.sin((mid * Math.PI) / 180) * 9}px)`;
+        setStatsHl(host, seg.key);
+      });
+      circle.addEventListener("mousemove", (ev) => {
+        showStatsTip(
+          ev,
+          seg.full || seg.name,
+          [{ color: seg.color, text: `${fmtCompact(seg.tokens)} tokens · ${seg.share.toFixed(2)}%` }],
+          `缓存率 ${ratioPct(seg.cache, seg.prompt)} · 请求 ${fmtCompact(seg.calls)} · 折算 ${seg.costKnown ? `$${seg.cost.toFixed(2)}` : "—"}`
+        );
+      });
+      circle.addEventListener("mouseleave", () => {
+        circle.style.transform = "";
+        setStatsHl(host, null);
+        hideStatsTip();
+      });
+      g.append(circle);
+      svg.append(g);
+
+      if (seg.share >= 0.8) {
+        const rad = (mid * Math.PI) / 180;
+        const side = Math.cos(rad) >= 0 ? 1 : -1;
+        labelSeeds.push({
+          seg,
+          side,
+          anchorX: cx + Math.cos(rad) * (r + sw / 2),
+          anchorY: cy + Math.sin(rad) * (r + sw / 2),
+          elbowX: cx + side * (r + sw / 2 + 8),
+          textX: cx + side * (r + sw / 2 + 16),
+          y: cy + Math.sin(rad) * (r + sw / 2 + 10),
+        });
+      }
+      acc += len;
+    });
+
+    for (const side of [-1, 1]) {
+      const top = 16;
+      const bottom = H - 16;
+      const gap = 18;
+      const cap = Math.max(1, Math.floor((bottom - top) / gap));
+      const col = labelSeeds
+        .filter((l) => l.side === side)
+        .sort((a, b) => b.seg.share - a.seg.share)
+        .slice(0, cap)
+        .sort((a, b) => a.y - b.y);
+      let prev = top - gap;
+      col.forEach((l) => { l.y = Math.max(l.y, prev + gap); prev = l.y; });
+      let next = bottom + gap;
+      for (let i = col.length - 1; i >= 0; i -= 1) {
+        col[i].y = Math.min(col[i].y, next - gap);
+        next = col[i].y;
+      }
+      for (const l of col) {
+        const line = svgNode("polyline", {
+          points: `${l.anchorX.toFixed(1)},${l.anchorY.toFixed(1)} ${l.elbowX.toFixed(1)},${l.y.toFixed(1)} ${l.textX.toFixed(1)},${l.y.toFixed(1)}`,
+          fill: "none",
+          stroke: l.seg.color,
+          "stroke-width": 1,
+          "data-hl-key": l.seg.key,
+          class: "donut-label-line",
+        });
+        const pctText = ` ${l.seg.share.toFixed(1)}%`;
+        const avail = Math.max(24, (l.side === 1 ? W - 10 - l.textX : l.textX - 10) - pctText.length * 6.5);
+        const text = svgText(l.textX, l.y + 3.5, `${truncateLabel(l.seg.name, avail)}${pctText}`, "donut-label");
+        text.setAttribute("text-anchor", l.side === 1 ? "start" : "end");
+        text.setAttribute("data-hl-key", l.seg.key);
+        svg.append(line, text);
+      }
+    }
+
+    svg.append(
+      svgText(cx, cy - 4, fmtCompact(total), "donut-total"),
+      svgText(cx, cy + 17, "tokens", "donut-caption")
+    );
+    host.append(svg);
+  }
+
+  function renderLegend(summary) {
+    const legend = document.querySelector("#stats-legend");
+    const barsHost = document.querySelector("#stats-bars");
+    if (!legend) return;
+    legend.replaceChildren();
+    const models = (summary?.models || []).filter((m) => (m.total_tokens || 0) > 0);
+    if (!models.length) return;
+    const pal = modelColorMap(summary);
+    const top = models.slice(0, STATS_COLORS.length);
+    for (const m of top) {
+      const item = el("span", undefined, "legend-item");
+      item.setAttribute("data-hl-key", m.model);
+      const swatch = el("span", undefined, "legend-swatch");
+      swatch.style.background = pal.get(m.model) || STATS_OTHER_COLOR;
+      const label = el("span", middleEllipsis(m.model, 24));
+      label.title = m.model;
+      item.append(swatch, label);
+      item.addEventListener("mouseenter", () => {
+        setStatsHl(barsHost, m.model);
+        setStatsHl(legend, m.model);
+      });
+      item.addEventListener("mouseleave", () => {
+        setStatsHl(barsHost, null);
+        setStatsHl(legend, null);
+      });
+      legend.append(item);
+    }
+    if (models.length > STATS_COLORS.length) {
+      const other = el("span", undefined, "legend-item");
+      const swatch = el("span", undefined, "legend-swatch");
+      swatch.style.background = STATS_OTHER_COLOR;
+      other.append(swatch, el("span", `其他 ${models.length - STATS_COLORS.length} 个模型`));
+      legend.append(other);
+    }
+  }
+
+  function renderBars(summary) {
+    const host = document.querySelector("#stats-bars");
+    if (!host) return;
+    host.replaceChildren();
+    const series = summary?.series || [];
+    if (!series.length) {
+      host.append(el("p", "暂无时间分桶用量数据", "stats-empty"));
+      return;
+    }
+    const W = 640;
+    const H = 248;
+    const padL = 56;
+    const padR = 12;
+    const padT = 14;
+    const padB = 28;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const totals = series.map((b) => (b.tokens || []).reduce((q, v) => q + (v.tokens || 0), 0));
+    const max = Math.max(...totals, 1);
+    const pal = modelColorMap(summary);
+    const svg = svgNode("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "模型按时间分桶堆叠用量图" });
+
+    for (const frac of [0, 0.5, 1]) {
+      const y = padT + plotH * (1 - frac);
+      svg.append(svgNode("line", { x1: padL, y1: y, x2: W - padR, y2: y, stroke: "#e5ece8", "stroke-width": 1 }));
+      const tick = svgText(padL - 8, y + 4, fmtCompact(max * frac), "axis");
+      tick.setAttribute("text-anchor", "end");
+      svg.append(tick);
+    }
+
+    const step = plotW / series.length;
+    const bw = Math.max(4, Math.min(step * 0.62, 56));
+    const every = Math.max(1, Math.ceil(series.length / 10));
+
+    series.forEach((b, idx) => {
+      const x = padL + step * idx + (step - bw) / 2;
+      let acc = 0;
+      const sorted = [...(b.tokens || [])].sort((a, c) => (c.tokens || 0) - (a.tokens || 0));
+      for (const v of sorted) {
+        const hgt = ((v.tokens || 0) / max) * plotH;
+        if (hgt <= 0) continue;
+        const segGap = acc > 0 && hgt > 3 ? 1.5 : 0;
+        svg.append(svgNode("rect", {
+          x,
+          y: padT + plotH - acc - hgt,
+          width: bw,
+          height: Math.max(1, hgt - segGap),
+          rx: acc + hgt >= (totals[idx] / max) * plotH - 0.5 ? 2.5 : 0,
+          fill: pal.get(v.model) || STATS_OTHER_COLOR,
+          "data-hl-key": v.model,
+          class: "bar-seg",
+        }));
+        acc += hgt;
+      }
+      if (idx % every === 0 || idx === series.length - 1) {
+        const label = svgText(padL + step * idx + step / 2, H - 8, bucketLabel(b.start), "axis");
+        label.setAttribute("text-anchor", "middle");
+        svg.append(label);
+      }
+      const zone = svgNode("rect", {
+        x: padL + step * idx,
+        y: padT,
+        width: step,
+        height: plotH,
+        fill: "transparent",
+      });
+      zone.addEventListener("mousemove", (ev) => {
+        const tipRows = sorted.length
+          ? sorted.slice(0, 8).map((v) => ({
+            color: pal.get(v.model) || STATS_OTHER_COLOR,
+            text: `${v.model} · ${fmtCompact(v.tokens)} (${totals[idx] > 0 ? ((v.tokens / totals[idx]) * 100).toFixed(1) : "0.0"}%)`,
+          }))
+          : [{ color: "#cbd5e1", text: "该时段暂无消费记录" }];
+        showStatsTip(ev, `${bucketLabel(b.start)} · 合计 ${fmtCompact(totals[idx])} tokens`, tipRows, null);
+      });
+      zone.addEventListener("mouseleave", hideStatsTip);
+      svg.append(zone);
+    });
+
+    host.append(svg);
+  }
+
+  function renderStatsRows(host, rows, hlHost, showSiteTag) {
+    if (!host) return;
+    host.replaceChildren();
+    if (!rows.length) {
+      host.append(el("p", "暂无排行数据", "stats-empty"));
+      return;
+    }
+    rows.forEach((r, i) => {
+      const item = el("div", undefined, "rank-item");
+      item.style.setProperty("--rank-color", r.color);
+      item.addEventListener("mouseenter", () => {
+        item.classList.add("is-hl");
+        setStatsHl(hlHost, r.key);
+      });
+      item.addEventListener("mouseleave", () => {
+        item.classList.remove("is-hl");
+        setStatsHl(hlHost, null);
+      });
+
+      const top = el("div", undefined, "rank-top");
+      const nameWrap = el("div", undefined, "rank-name-wrap");
+      const name = el("strong", r.name, "rank-name");
+      name.title = r.site ? `${r.full} · ${r.site}` : r.full;
+      nameWrap.append(name);
+      if (showSiteTag && r.siteType) {
+        const tag = el("span", r.siteType, `rank-site-tag ${r.siteType === "sub2api" ? "is-sub2api" : ""}`);
+        nameWrap.append(tag);
+      }
+      top.append(
+        el("span", String(i + 1), "rank-no"),
+        el("span", undefined, "rank-color"),
+        nameWrap,
+        el("strong", fmtCompact(r.tokens), "rank-tokens"),
+        el("span", `${r.share.toFixed(2)}%`, "rank-share")
+      );
+
+      const track = el("div", undefined, "rank-track");
+      const fill = el("span");
+      fill.style.width = `${Math.max(0, Math.min(100, r.share))}%`;
+      track.append(fill);
+
+      const metrics = el("div", undefined, "rank-metrics");
+      const met = (label, value, strongCls) => {
+        const span = el("span");
+        span.append(`${label} `, el("strong", value, strongCls));
+        return span;
+      };
+      const costText = r.costKnown ? `$${r.cost.toFixed(2)}` : "—";
+      metrics.append(
+        met("缓存率", ratioPct(r.cache, r.prompt), "rank-strong-cache"),
+        met("请求数", fmtCompact(r.calls)),
+        met("折算消耗", costText),
+        met("RPM", r.rpm.toFixed(2)),
+        met("TPM", fmtCompact(r.tpm))
+      );
+
+      item.append(top, track, metrics);
+      host.append(item);
+    });
+  }
+
+  function renderUsageSummary() {
+    const metaEl = document.querySelector("#stats-meta");
+    if (!statsData) {
+      if (metaEl) metaEl.textContent = "暂无用量统计数据";
+      return;
+    }
+    const s = statsData;
+    const totals = s.totals || {};
+    const parts = [
+      `数据截至 ${fmtDateTime(s.synced_at)}`,
+      s.from_cache ? "已缓存" : "实时刷新",
+    ];
+    if (s.truncated) parts.push("已达分页上限，统计不完整");
+    if (s.failed_count > 0) {
+      const names = (s.failed || []).map((f) => f.name || `#${f.account_id}`).slice(0, 3).join("、");
+      parts.push(`${s.failed_count} 个账号拉取失败${names ? `（${names}${s.failed_count > 3 ? " 等" : ""}）` : ""}，当前为部分数据`);
+    }
+    if (s.partial_cost) parts.push("部分站点未公布汇率，折算消耗不含该站点");
+    if (metaEl) {
+      metaEl.textContent = parts.join(" · ");
+      metaEl.classList.toggle("is-warn", Boolean(s.partial || s.failed_count > 0));
+    }
+
+    const totalTokens = totals.total_tokens || 0;
+    document.querySelector("#kpi-tokens").textContent = fmtCompact(totalTokens);
+    document.querySelector("#kpi-tokens-sub").textContent = `输入 ${fmtCompact(totals.prompt_tokens)} · 输出 ${fmtCompact(totals.completion_tokens)}`;
+    document.querySelector("#kpi-calls").textContent = fmtCompact(totals.calls);
+    document.querySelector("#kpi-calls-sub").textContent = `${s.succeeded_count ?? 0}/${s.account_count ?? 0} 个账号成功汇总`;
+    document.querySelector("#kpi-cache").textContent = ratioPct(totals.cache_tokens || 0, totals.prompt_tokens || 0);
+    document.querySelector("#kpi-cache-sub").textContent = `缓存 ${fmtCompact(totals.cache_tokens)} tokens`;
+    const costKnownAny = (s.accounts || []).some((a) => a.cost_known);
+    document.querySelector("#kpi-cost").textContent = costKnownAny || totalTokens === 0 ? `$${Number(totals.cost_usd || 0).toFixed(2)}` : "—";
+    document.querySelector("#kpi-cost-sub").textContent = s.partial_cost ? "部分站点未公布汇率" : "按各站汇率折算";
+    document.querySelector("#kpi-rate").textContent = `${Number(s.avg_rpm || 0).toFixed(2)} / ${fmtCompact(s.avg_tpm || 0)}`;
+    document.querySelector("#kpi-rate-sub").textContent = "平均 RPM / TPM";
+
+    document.querySelector("#stats-model-count").textContent = `${(s.models || []).length} 个模型 · 总计 ${fmtCompact(totalTokens)}`;
+
+    const distRows = buildStatsRows(s, statsDim);
+    renderDonut(distRows, totalTokens);
+    renderStatsRows(document.querySelector("#stats-dist-list"), distRows, document.querySelector("#stats-donut"), statsDim === "account");
+
+    renderLegend(s);
+    renderBars(s);
+    renderStatsRows(document.querySelector("#stats-model-list"), buildStatsRows(s, "model"), document.querySelector("#stats-bars"), false);
+  }
+
+  async function loadUsageSummary(forceRefresh = false) {
+    const seq = ++statsSeq;
+    const metaEl = document.querySelector("#stats-meta");
+    const refreshBtn = document.querySelector("#stats-refresh");
+    if (metaEl) {
+      metaEl.classList.remove("is-warn");
+      metaEl.textContent = forceRefresh ? "正在实时刷新跨站用量统计…" : "正在读取用量统计…";
+    }
+    if (refreshBtn) {
+      refreshBtn.disabled = true;
+      refreshBtn.textContent = forceRefresh ? "刷新中…" : "加载中…";
+    }
+    try {
+      const path = forceRefresh
+        ? `/api/v1/usage/summary/refresh?window=${encodeURIComponent(statsWindow)}`
+        : `/api/v1/usage/summary?window=${encodeURIComponent(statsWindow)}`;
+      const data = await api(path, { method: forceRefresh ? "POST" : "GET" });
+      if (seq !== statsSeq) return;
+      statsData = data;
+      renderUsageSummary();
+    } catch (error) {
+      if (seq !== statsSeq) return;
+      if (!setAuthError(error) && metaEl) {
+        metaEl.classList.add("is-warn");
+        metaEl.textContent = `用量统计加载失败：${error.message}`;
+      }
+    } finally {
+      if (seq === statsSeq && refreshBtn) {
+        refreshBtn.disabled = false;
+        refreshBtn.textContent = "刷新统计";
+      }
+    }
+  }
 
   function sessionToken() { return sessionStorage.getItem(tokenKey) || ""; }
 
@@ -73,10 +845,11 @@
     const title = document.createElement("div");
     const name = document.createElement("h3");
     name.textContent = account.name;
+    const siteLink = renderSiteLink(account.base_url);
     const subtitle = document.createElement("p");
     subtitle.className = "account-subtitle";
     subtitle.textContent = `${account.site_type.toUpperCase()} · ${account.auth_mode} · ${account.checkin_mode} · 代理 ${account.proxy_name || "直连"}`;
-    title.append(name, subtitle);
+    title.append(name, siteLink, subtitle);
     const status = document.createElement("span");
     status.className = `account-status ${account.status === "succeeded" ? "is-good" : account.status === "failed" || account.status === "challenge_required" ? "is-error" : ""}`;
     status.textContent = account.status || "pending";
@@ -86,31 +859,24 @@
     const facts = document.createElement("div");
     facts.className = "account-facts";
     const user = account.profile ? (account.profile.username || account.profile.email || "用户信息未知") : "尚未刷新";
-    const balance = account.profile?.balance ? `${account.profile.balance} ${account.site_type === "sub2api" ? "USD" : "配额"}` : "—";
-    const checkin = account.last_checkin_at ? new Date(account.last_checkin_at).toLocaleString() : "尚无记录";
+    let balance = "—";
+    if (account.profile) {
+      const perUnit = Number(account.profile.metadata?.quota_per_unit || 0);
+      if (account.site_type === "sub2api" && account.profile.balance) {
+        balance = `$${account.profile.balance} USD`;
+      } else if (perUnit > 0 && Number.isFinite(account.profile.quota)) {
+        balance = `$${(account.profile.quota / perUnit).toFixed(2)}`;
+      } else if (account.profile.balance) {
+        balance = `${account.profile.balance} 配额`;
+      }
+    }
+    const checkin = account.last_checkin_at ? fmtDateTime(account.last_checkin_at) : "尚无记录";
     const subscription = account.profile?.metadata || {};
     const allowance = subscription.subscription_quota !== undefined ? `　·　订阅每日额度 ${subscription.subscription_quota} USD（已用 ${subscription.subscription_used_quota || "0"}）${subscription.subscription_expires_at ? `，到期 ${subscription.subscription_expires_at}` : ""}` : "";
     facts.textContent = `${user}　·　余额 ${balance}${allowance}　·　最近签到 ${checkin}`;
     card.append(facts);
 
-    const health = document.createElement("div");
-    health.className = "health-strip";
-    health.setAttribute("aria-label", "过去 24 小时请求健康度，每格 30 分钟");
-    const buckets = account.usage_stats?.health_24_hours || [];
-    for (let i = 0; i < 48; i += 1) {
-      const cell = document.createElement("span");
-      const value = buckets[i] ?? 0;
-      cell.className = `health-cell ${value >= 80 ? "is-healthy" : value > 0 ? "is-warning" : "is-idle"}`;
-      cell.title = `${i + 1} 格：${value}%`;
-      health.append(cell);
-    }
-    card.append(health);
-
-    const modelList = document.createElement("p");
-    modelList.className = "model-list";
-    const models = account.models || [];
-    modelList.textContent = models.length ? `可用模型：${models.slice(0, 8).join("、")}${models.length > 8 ? ` 等 ${models.length} 个` : ""}` : "可用模型：尚未采集";
-    card.append(modelList);
+    card.append(renderAccountHealth(account));
 
     const actions = document.createElement("div");
     actions.className = "account-actions";
@@ -162,6 +928,7 @@
       if (dialog.open) dialog.close();
       logoutButton.hidden = false;
       await loadAccounts();
+      void loadUsageSummary(false);
     } catch (error) {
       if (setAuthError(error)) return;
       settingsMessage.textContent = error.message;
@@ -383,6 +1150,31 @@
       if (!setAuthError(error)) accountsMessage.textContent = error.message;
     }
   });
+  document.querySelectorAll("[data-stats-window]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      statsWindow = btn.dataset.statsWindow;
+      document.querySelectorAll("[data-stats-window]").forEach((node) => {
+        node.setAttribute("aria-selected", String(node === btn));
+      });
+      void loadUsageSummary(false);
+    });
+  });
+
+  document.querySelectorAll("[data-stats-dim]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      statsDim = btn.dataset.statsDim;
+      document.querySelectorAll("[data-stats-dim]").forEach((node) => {
+        node.setAttribute("aria-selected", String(node === btn));
+      });
+      if (statsData) renderUsageSummary();
+      else void loadUsageSummary(false);
+    });
+  });
+
+  document.querySelector("#stats-refresh")?.addEventListener("click", () => {
+    void loadUsageSummary(true);
+  });
+
   logoutButton.addEventListener("click", () => { sessionStorage.removeItem(tokenKey); window.dispatchEvent(new Event('ach:expired')); displayLogin(); });
   window.addEventListener('ach:expired', () => { setAuthError({ status: 401 }); });
 

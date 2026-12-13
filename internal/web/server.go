@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -75,6 +76,8 @@ func NewWithAccounts(cfg config.Config, store *storage.Store, authenticator *aut
 	mux.Handle("GET /api/v1/accounts/{id}/logs", s.requireAuth(http.HandlerFunc(s.accountLogs)))
 	mux.Handle("POST /api/v1/checkin/run-all", s.requireAuth(http.HandlerFunc(s.runAll)))
 	mux.Handle("POST /api/v1/providers/probe", s.requireAuth(http.HandlerFunc(s.probeProvider)))
+	mux.Handle("GET /api/v1/usage/summary", s.requireAuth(http.HandlerFunc(s.getUsageSummary)))
+	mux.Handle("POST /api/v1/usage/summary/refresh", s.requireAuth(http.HandlerFunc(s.refreshUsageSummary)))
 	mux.Handle("GET /api/v1/jobs", s.requireAuth(http.HandlerFunc(s.listJobs)))
 	mux.Handle("GET /api/v1/jobs/{id}", s.requireAuth(http.HandlerFunc(s.getJob)))
 	mux.Handle("GET /api/v1/llm-providers", s.requireAuth(http.HandlerFunc(s.listLLMProviders)))
@@ -99,9 +102,9 @@ func NewWithAccounts(cfg config.Config, store *storage.Store, authenticator *aut
 func (s *Server) apiFallback(w http.ResponseWriter, r *http.Request) {
 	allowed := ""
 	switch r.URL.Path {
-	case "/api/v1/health", "/api/v1/settings", "/api/v1/system/info", "/api/v1/accounts", "/api/v1/jobs":
+	case "/api/v1/health", "/api/v1/settings", "/api/v1/system/info", "/api/v1/accounts", "/api/v1/jobs", "/api/v1/usage/summary":
 		allowed = http.MethodGet
-	case "/api/v1/auth/login", "/api/v1/checkin/run-all", "/api/v1/providers/probe":
+	case "/api/v1/auth/login", "/api/v1/checkin/run-all", "/api/v1/providers/probe", "/api/v1/usage/summary/refresh":
 		allowed = http.MethodPost
 	default:
 		writeError(w, http.StatusNotFound, "not found")
@@ -390,6 +393,34 @@ func (s *Server) listJobs(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"jobs": s.accounts.Jobs()})
+}
+func (s *Server) getUsageSummary(w http.ResponseWriter, r *http.Request) {
+	s.handleUsageSummary(w, r, false)
+}
+func (s *Server) refreshUsageSummary(w http.ResponseWriter, r *http.Request) {
+	s.handleUsageSummary(w, r, true)
+}
+func (s *Server) handleUsageSummary(w http.ResponseWriter, r *http.Request, forceRefresh bool) {
+	if s.accounts == nil {
+		writeError(w, http.StatusServiceUnavailable, "account service is unavailable")
+		return
+	}
+	window := strings.TrimSpace(r.URL.Query().Get("window"))
+	if window == "" {
+		window = "7d"
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+	defer cancel()
+	summary, err := s.accounts.UsageSummary(ctx, window, forceRefresh)
+	if err != nil {
+		if errors.Is(err, account.ErrInvalidWindow) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeAccountError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
 }
 func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
 	if s.accounts == nil {

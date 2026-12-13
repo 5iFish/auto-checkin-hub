@@ -71,6 +71,54 @@
     </section>
 
     <section id="accounts-panel" class="accounts-section tab-panel" aria-labelledby="accounts-title">
+      <section id="usage-stats-panel" class="stats-panel" aria-labelledby="usage-stats-title">
+        <div class="stats-header">
+          <div class="stats-heading">
+            <p class="eyebrow">USAGE ANALYTICS</p>
+            <h2 id="usage-stats-title">用量统计</h2>
+          </div>
+          <div class="stats-controls">
+            <div class="stats-tabs" role="tablist" aria-label="统计区间">
+              <button type="button" data-stats-window="24h" role="tab" aria-selected="false">24 小时</button>
+              <button type="button" data-stats-window="7d" role="tab" aria-selected="true">7 天</button>
+              <button type="button" data-stats-window="30d" role="tab" aria-selected="false">30 天</button>
+            </div>
+            <button id="stats-refresh" class="button button-quiet stats-refresh-btn" type="button">刷新统计</button>
+          </div>
+        </div>
+        <p id="stats-meta" class="stats-meta" role="status" aria-live="polite">正在加载用量统计…</p>
+        <div id="stats-kpis" class="stats-kpis" aria-label="用量关键指标">
+          <div class="kpi-tile"><span class="kpi-label">总 Tokens</span><strong id="kpi-tokens" class="kpi-value">—</strong><span id="kpi-tokens-sub" class="kpi-sub">输入 — · 输出 —</span></div>
+          <div class="kpi-tile"><span class="kpi-label">总请求数</span><strong id="kpi-calls" class="kpi-value">—</strong><span id="kpi-calls-sub" class="kpi-sub">跨站点汇总</span></div>
+          <div class="kpi-tile"><span class="kpi-label">缓存命中率</span><strong id="kpi-cache" class="kpi-value">—</strong><span id="kpi-cache-sub" class="kpi-sub">缓存 —</span></div>
+          <div class="kpi-tile"><span class="kpi-label">折算消耗</span><strong id="kpi-cost" class="kpi-value">—</strong><span id="kpi-cost-sub" class="kpi-sub">按各站汇率折算</span></div>
+          <div class="kpi-tile"><span class="kpi-label">平均 RPM / TPM</span><strong id="kpi-rate" class="kpi-value">—</strong><span id="kpi-rate-sub" class="kpi-sub">区间均值</span></div>
+        </div>
+        <div id="stats-tooltip" class="stats-tooltip" hidden></div>
+        <div class="stats-grid">
+          <article class="stats-card">
+            <div class="stats-card-head">
+              <h3>用量分布</h3>
+              <div class="stats-tabs" role="tablist" aria-label="统计维度">
+                <button type="button" data-stats-dim="account" role="tab" aria-selected="true">按账户</button>
+                <button type="button" data-stats-dim="model" role="tab" aria-selected="false">按模型</button>
+              </div>
+            </div>
+            <div id="stats-donut" class="stats-donut"></div>
+            <div id="stats-dist-list" class="stats-list"></div>
+          </article>
+          <article class="stats-card">
+            <div class="stats-card-head">
+              <h3>模型按时间用量趋势</h3>
+              <span id="stats-model-count" class="stats-card-meta"></span>
+            </div>
+            <div id="stats-legend" class="stats-legend" aria-label="模型图例"></div>
+            <div id="stats-bars" class="stats-bars"></div>
+            <div id="stats-model-list" class="stats-list"></div>
+          </article>
+        </div>
+      </section>
+
       <div class="section-heading">
         <div><p class="eyebrow">ACCOUNTS</p><h2 id="accounts-title">签到账号</h2></div>
         <div class="section-actions"><button class="button button-quiet" id="run-all" type="button">立即全部签到</button><button class="button button-primary" id="add-account" type="button">添加账号 <span aria-hidden="true">＋</span></button></div>
