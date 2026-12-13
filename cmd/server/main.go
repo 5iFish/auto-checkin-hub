@@ -6,30 +6,67 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/account"
 	"github.com/5iFish/auto-checkin-hub/internal/auth"
+	"github.com/5iFish/auto-checkin-hub/internal/browser"
 	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/engine"
+	"github.com/5iFish/auto-checkin-hub/internal/notify"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 	"github.com/5iFish/auto-checkin-hub/internal/provider/newapi"
 	"github.com/5iFish/auto-checkin-hub/internal/provider/sub2api"
+	"github.com/5iFish/auto-checkin-hub/internal/solver"
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
 	"github.com/5iFish/auto-checkin-hub/internal/web"
 )
 
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to YAML configuration file")
+	healthcheck := flag.Bool("healthcheck", false, "检查本地 HTTP 服务健康状态并退出")
 	flag.Parse()
+	if *healthcheck {
+		if err := checkHealth(*configPath); err != nil {
+			log.Print(err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(*configPath); err != nil {
 		log.Printf("server stopped: %v", err)
 		os.Exit(1)
 	}
+}
+
+func checkHealth(configPath string) error {
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return err
+	}
+	host, port, err := net.SplitHostPort(cfg.Server.Addr)
+	if err != nil {
+		return err
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	client := &http.Client{Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	response, err := client.Get("http://" + net.JoinHostPort(host, port) + "/api/v1/health")
+	if err != nil {
+		return errors.New("HTTP healthcheck failed")
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return errors.New("HTTP healthcheck failed")
+	}
+	return nil
 }
 
 func run(configPath string) error {
@@ -61,18 +98,67 @@ func run(configPath string) error {
 
 	newAPIProvider := newapi.New(nil)
 	registry := provider.NewRegistry(newAPIProvider, sub2api.New(nil))
-	runner := engine.NewRunner(store, registry, engine.RunnerOptions{})
+	vision := storeVision{store: store}
+	challengeSolver, err := solver.New(solver.Options{
+		Browser: browser.NewManager(browser.Config{DataDir: cfg.DataDir, Binary: os.Getenv("ACH_BROWSER_BIN"), CDPURL: os.Getenv("ACH_BROWSER_CDP_URL")}),
+		Vision:  vision, Store: store, Resolve: solver.StoreResolver(store), Persist: solver.StorePersister(store), SaveScreenshots: os.Getenv("ACH_BROWSER_SAVE_SCREENSHOTS") == "true",
+	})
+	if err != nil {
+		return fmt.Errorf("initialize challenge solver: %w", err)
+	}
+	notifications := notify.New(store, nil)
+	runner := engine.NewRunner(store, registry, engine.RunnerOptions{
+		ChallengeSolver: challengeSolver,
+		OnBatchComplete: func(ctx context.Context, summary engine.BatchSummary) {
+			lines := []string{fmt.Sprintf("每日签到汇总：成功 %d，已签到 %d，失败 %d", summary.Succeeded, summary.Already, summary.Failed)}
+			for _, job := range summary.Jobs {
+				if job.Reward != "" {
+					lines = append(lines, fmt.Sprintf("账号 #%d 奖励增量：%s", job.AccountID, job.Reward))
+				}
+			}
+			if err := notifications.Send(ctx, strings.Join(lines, "\n")); err != nil {
+				log.Printf("send daily notification: %v", err)
+			}
+		},
+		OnAlert: func(ctx context.Context, account storage.Account, message string) {
+			if err := notifications.Send(ctx, fmt.Sprintf("异常告警：账号 %s (#%d) 连续自愈/过检失败：%s", account.Name, account.ID, message)); err != nil {
+				log.Printf("send check-in alert: %v", err)
+			}
+		},
+	})
+	defer runner.Close()
 	scheduler := engine.NewScheduler(store, runner, cfg.Schedule, engine.SchedulerOptions{})
 	accounts := account.NewService(store, registry, runner, scheduler, cfg.Schedule)
+	accounts.SetChallengeSolver(challengeSolver)
 	server := &http.Server{
 		Addr:              cfg.Server.Addr,
-		Handler:           web.NewWithAccounts(cfg, store, authenticator, registry.All(), accounts),
+		Handler:           web.NewWithAccounts(cfg, store, authenticator, registry.All(), accounts, notifications),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	go func() {
+		cleanup := func() {
+			if count, err := store.CleanupChallengeTraces(ctx, time.Now().UTC()); err != nil {
+				log.Printf("cleanup challenge audit traces: %v", err)
+			} else if count > 0 {
+				log.Printf("removed %d expired challenge audit traces", count)
+			}
+		}
+		cleanup()
+		ticker := time.NewTicker(24 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				cleanup()
+			}
+		}
+	}()
 	go func() {
 		if err := scheduler.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("scheduler stopped: %v", err)

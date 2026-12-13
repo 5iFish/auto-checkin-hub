@@ -1,0 +1,8 @@
+.git
+.claude
+data
+config.yaml
+.env
+*.exe
+*.log
+node_modules

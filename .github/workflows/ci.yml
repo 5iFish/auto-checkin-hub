@@ -1,0 +1,44 @@
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 零 CGO 测试
+        run: CGO_ENABLED=0 go test ./...
+      - name: Race 检测（Go race runtime 需要 CGO）
+        run: CGO_ENABLED=1 go test -race ./...
+      - name: 静态检查与静态构建
+        run: |
+          CGO_ENABLED=0 go vet ./...
+          CGO_ENABLED=0 go build -trimpath -o /tmp/auto-checkin-hub ./cmd/server
+          node --check internal/web/static/app.js
+          node --check internal/web/static/admin.js
+  docker:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [lite, full]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          push: false
+          tags: auto-checkin-hub:${{ matrix.target }}
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}

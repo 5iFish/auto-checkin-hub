@@ -156,6 +156,7 @@
       settingsForm.elements.timezone.value = settings.timezone;
       document.querySelector("#version").textContent = system.version || "dev";
       document.querySelector("#providers").textContent = system.providers?.length ? system.providers.join(" · ") : "暂无注册";
+      document.querySelector("#browser-status").textContent = system.browser?.status || "未知";
       if (dialog.open) dialog.close();
       logoutButton.hidden = false;
       await loadAccounts();
@@ -177,14 +178,15 @@
     if (accountForm.elements.site_type.value === "sub2api") {
       for (const key of ["refresh_token", "totp_secret", "totp_code", "checkin_path", "checkin_page_path"]) add(key);
     }
+    add('browser_token_storage_key');
+    add('challenge_success_selector');
     return credentials;
   }
 
   function updateSiteFields() {
     const sub2api = accountForm.elements.site_type.value === "sub2api";
     accountForm.querySelectorAll(".sub2api-field").forEach((field) => { field.hidden = !sub2api; });
-    accountForm.elements.checkin_mode.querySelector('[value="browser_action"]').disabled = !sub2api;
-    if (!sub2api && accountForm.elements.checkin_mode.value === "browser_action") accountForm.elements.checkin_mode.value = "api";
+    accountForm.elements.checkin_mode.querySelector('[value="browser_action"]').disabled = false;
   }
 
   function showAccountEditor(account = null) {
@@ -359,7 +361,8 @@
       if (!setAuthError(error)) accountsMessage.textContent = error.message;
     }
   });
-  logoutButton.addEventListener("click", () => { sessionStorage.removeItem(tokenKey); displayLogin(); });
+  logoutButton.addEventListener("click", () => { sessionStorage.removeItem(tokenKey); window.dispatchEvent(new Event('ach:expired')); displayLogin(); });
+  window.addEventListener('ach:expired', () => { setAuthError({ status: 401 }); });
 
   refreshHealth();
   if (sessionToken()) loadDashboard();

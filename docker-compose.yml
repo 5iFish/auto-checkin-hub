@@ -1,0 +1,31 @@
+services:
+  hub:
+    build:
+      context: .
+      target: ${ACH_IMAGE_TARGET:-full}
+    restart: unless-stopped
+    init: true
+    user: "10001:10001"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./data:/app/data
+    shm_size: 512mb
+    environment:
+      ACH_SERVER_ADDR: 0.0.0.0:8080
+      ACH_DATA_DIR: /app/data
+      ACH_AUTH_ADMIN_TOKEN: ${ACH_AUTH_ADMIN_TOKEN:?请设置强随机管理员令牌}
+      # 留空时在数据卷创建 master.key；已有部署不可随意更换主密钥。
+      ACH_MASTER_KEY: ${ACH_MASTER_KEY:-}
+      ACH_SCHEDULE_CHECKIN_AT: ${ACH_SCHEDULE_CHECKIN_AT:-09:00}
+      ACH_SCHEDULE_JITTER_MINUTES: ${ACH_SCHEDULE_JITTER_MINUTES:-10}
+      ACH_SCHEDULE_TIMEZONE: ${ACH_SCHEDULE_TIMEZONE:-Asia/Shanghai}
+      # lite 可连接隔离的远端 Chromium；CDP 具有完整浏览器控制权，不要暴露公网。
+      ACH_BROWSER_CDP_URL: ${ACH_BROWSER_CDP_URL:-}
+      ACH_BROWSER_SAVE_SCREENSHOTS: ${ACH_BROWSER_SAVE_SCREENSHOTS:-false}
+    healthcheck:
+      test: [CMD, /app/auto-checkin-hub, -healthcheck]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3

@@ -197,7 +197,8 @@ func (p *Provider) checkInByBrowserAction(ctx context.Context, session provider.
 	if err := p.ensureSession(ctx, session); err != nil {
 		return provider.CheckInResult{}, err
 	}
-	_, solved := provider.ChallengeFromContext(ctx)
+	solution, solved := provider.ChallengeFromContext(ctx)
+	solved = solved && solution.ActionCompleted
 	baseline, parseErr := strconv.ParseInt(credentialsValue(session, "browser_action_baseline"), 10, 64)
 	at, _ := time.Parse(time.RFC3339, credentialsValue(session, "browser_action_baseline_at"))
 	if !solved || parseErr != nil || at.IsZero() || time.Since(at) > 10*time.Minute {

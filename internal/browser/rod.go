@@ -270,6 +270,21 @@ func (s *rodSession) startRequestGuard(ctx context.Context, proxy *Proxy) error 
 			_ = (proto.FetchFailRequest{RequestID: e.RequestID, ErrorReason: proto.NetworkErrorReasonBlockedByClient}).Call(p)
 			return
 		}
+		// OAuth code 由 HTTP Provider 使用原 state/PKCE 兑换，浏览器只捕获回调，不能先请求一次。
+		goal := s.options.Goal
+		if goal.Kind == "oauth" && e.ResourceType == proto.NetworkResourceTypeDocument && e.FrameID == s.page.FrameID {
+			current, err := url.Parse(e.Request.URL)
+			expected, expectedErr := url.Parse(goal.CallbackURL)
+			if err == nil && expectedErr == nil && current.Scheme == expected.Scheme && current.Host == expected.Host && current.Path == expected.Path && current.Query().Get("state") == goal.OAuthState && current.Query().Get("code") != "" && current.Query().Get("error") == "" {
+				_ = (proto.FetchFulfillRequest{
+					RequestID:       e.RequestID,
+					ResponseCode:    200,
+					ResponseHeaders: []*proto.FetchHeaderEntry{{Name: "Content-Type", Value: "text/html; charset=utf-8"}},
+					Body:            []byte("<!doctype html><html><body>ok</body></html>"),
+				}).Call(p)
+				return
+			}
+		}
 		_ = (proto.FetchContinueRequest{RequestID: e.RequestID}).Call(p)
 	}, func(e *proto.FetchAuthRequired) {
 		auth := &proto.FetchAuthChallengeResponse{Response: proto.FetchAuthChallengeResponseResponseCancelAuth}
@@ -379,6 +394,13 @@ func (s *rodSession) Observe(ctx context.Context, goal Goal) (State, error) {
 	}
 	if goal.Kind == "turnstile" && state.Token != "" {
 		state.Completed = true
+	}
+	if state.Completed && goal.SessionTokenKey != "" && AllowedURL(state.URL, []string{goal.SessionOrigin}) {
+		// 只读取本地明确配置的单个存储键，绝不把 localStorage 或 Token 发送给模型。
+		value, err := s.page.Context(ctx).Eval(`(key) => localStorage.getItem(key) || ''`, goal.SessionTokenKey)
+		if err == nil {
+			state.SiteToken = value.Value.Str()
+		}
 	}
 	return state, nil
 }

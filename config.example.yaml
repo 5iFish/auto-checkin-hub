@@ -1,14 +1,15 @@
+# 环境变量 ACH_* 优先；不提交真实凭据。
 server:
   addr: 127.0.0.1:8080
 
 data_dir: ./data
 
-# Leave unset to create ./data/master.key on first launch.
-# Prefer ACH_MASTER_KEY when supplying a key externally.
+# 留空自动生成 data_dir/master.key；主密钥必须与数据库共同安全备份。
+# 外置密钥推荐 ACH_MASTER_KEY，已有数据库不要更换密钥。
 # master_key: ""
 
 auth:
-  # Set ACH_AUTH_ADMIN_TOKEN or ACH_AUTH_ADMIN_PASSWORD before starting.
+  # 启动前设置 ACH_AUTH_ADMIN_TOKEN 或 ACH_AUTH_ADMIN_PASSWORD。
   admin_token: ""
   admin_password: ""
 
@@ -16,3 +17,11 @@ schedule:
   checkin_at: "09:00"
   jitter_minutes: 10
   timezone: Asia/Shanghai
+
+# 浏览器使用环境变量，不在此 YAML 添加未知字段：
+# ACH_BROWSER_BIN=/usr/bin/chromium
+# ACH_BROWSER_CDP_URL=http://browser-host:9222
+# ACH_BROWSER_SAVE_SCREENSHOTS=false（显式 true 才加密保存脱敏截图，保留 7 天）
+# Profile 位于 data_dir/profiles，必须限制访问权限。
+# VLM / 代理 / 通知渠道通过中文控制台配置，敏感字段由 Vault 加密。
+# Docker Compose 默认 full，lite 可设置 ACH_IMAGE_TARGET=lite。

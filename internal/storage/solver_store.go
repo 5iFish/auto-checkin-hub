@@ -213,6 +213,12 @@ func scanLLMProvider(rows *sql.Rows) (LLMProvider, []byte, error) {
 func marshalLLMConfig(provider LLMProvider) (string, error) {
 	config := make(map[string]any, len(provider.Config)+2)
 	for key, value := range provider.Config {
+		if key != "base_url" && key != "model" {
+			return "", errors.New("LLM config only supports base_url and model; API keys must use the encrypted field")
+		}
+		if _, ok := value.(string); !ok {
+			return "", errors.New("LLM config values must be strings")
+		}
 		if key == "base_url" {
 			raw, ok := value.(string)
 			if !ok {

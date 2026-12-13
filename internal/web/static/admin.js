@@ -1,0 +1,159 @@
+(() => {
+  'use strict';
+  const resources = {
+    llm: { path: 'llm-providers', key: 'llm_providers', title: '视觉模型' },
+    proxies: { path: 'proxies', key: 'proxies', title: '代理' },
+    notify: { path: 'notify-channels', key: 'notify_channels', title: '通知渠道' },
+  };
+  const dialog = document.querySelector('#resource-dialog');
+  const form = document.querySelector('#resource-form');
+  const fields = document.querySelector('#resource-fields');
+  let editing = null;
+  async function api(path, options = {}) {
+    const headers = new Headers({ Authorization: `Bearer ${sessionStorage.getItem('ach-session') || ''}` });
+    if (options.body) headers.set('Content-Type', 'application/json');
+    const response = await fetch(`/api/v1/${path}`, { ...options, headers, cache: 'no-store' });
+    const data = response.status === 204 ? {} : await response.json();
+    if (response.status === 401) { window.dispatchEvent(new Event('ach:expired')); }
+    if (!response.ok) throw new Error(data.error || `请求失败 (${response.status})`);
+    return data;
+  }
+  function el(tag, text, className = '') {
+    const node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    node.className = className;
+    return node;
+  }
+  function action(label, callback) {
+    const node = el('button', label, 'button button-quiet'); node.type = 'button';
+    node.addEventListener('click', async () => { node.disabled = true; try { await callback(); } finally { node.disabled = false; } });
+    return node;
+  }
+  async function load(kind) {
+    const spec = resources[kind]; const list = document.querySelector(`#${kind}-list`);
+    const message = document.querySelector(`#${kind}-message`);
+    try {
+      const data = await api(spec.path); list.replaceChildren(); message.textContent = '';
+      for (const item of data[spec.key] || []) {
+        const card = el('article', undefined, 'account-card');
+        card.append(el('h3', `${item.name} · ${item.enabled ? '已启用' : '已停用'}`));
+        const detail = kind === 'llm' ? `模型 ${item.config?.model || '未配置'} · ${item.config?.base_url || '未配置'} · 优先级 ${item.priority}`
+          : kind === 'proxies' ? `${item.url} · ${item.account_id ? `账号 #${item.account_id}` : '全局'} · 优先级 ${item.priority} · ${item.healthy ? '可用' : '连接失败，请检查'}（失败 ${item.failure_count} 次）`
+            : `${item.type} · 敏感配置仅显示已配置状态`;
+        card.append(el('p', detail, 'account-facts'));
+        const actions = el('div', undefined, 'account-actions');
+        actions.append(action('编辑', () => edit(kind, item)), action('删除', async () => {
+          if (!window.confirm(`删除${spec.title}“${item.name}”？`)) return;
+          try { await api(`${spec.path}/${item.id}`, { method: 'DELETE' }); await load(kind); }
+          catch (error) { message.textContent = error.message; }
+        }));
+        if (kind !== 'proxies') actions.append(action(kind === 'llm' ? '视觉自检' : '测试推送', async () => {
+          message.textContent = '测试中…';
+          try { await api(`${spec.path}/${item.id}/test`, { method: 'POST' }); message.textContent = kind === 'llm' ? '连通性及双图视觉自检通过。' : '测试通知已发送。'; }
+          catch (error) { message.textContent = error.message; }
+        }));
+        card.append(actions); list.append(card);
+      }
+      if (!list.children.length) list.append(el('p', `暂无${spec.title}，点击上方按钮添加。`, 'empty-state'));
+    } catch (error) { message.textContent = error.message; }
+  }
+  function field(name, label, value = '', type = 'text', options = null) {
+    const wrap = el('label', undefined, 'field'); wrap.append(el('span', label));
+    const input = document.createElement(options ? 'select' : type === 'textarea' ? 'textarea' : 'input');
+    input.name = name;
+    if (options) for (const [key, title] of options) { const option = el('option', title); option.value = key; input.append(option); }
+    else if (type !== 'textarea') input.type = type;
+    if (type === 'checkbox') input.checked = Boolean(value); else input.value = value ?? '';
+    if (type === 'password') input.autocomplete = 'new-password';
+    if (type === 'number') { input.step = '1'; input.min = '0'; }
+    wrap.append(input); fields.append(wrap); return input;
+  }
+  function edit(kind, item = {}) {
+    editing = { kind, item }; fields.replaceChildren();
+    document.querySelector('#resource-title').textContent = `${item.id ? '编辑' : '添加'}${resources[kind].title}`;
+    document.querySelector('#resource-message').textContent = '';
+    field('name', '名称', item.name).required = true;
+    field('enabled', '启用', item.enabled ?? true, 'checkbox');
+    if (kind === 'llm') {
+      field('base_url', 'OpenAI 兼容 API Base URL', item.config?.base_url, 'url').required = true;
+      field('model', '模型 ID', item.config?.model).required = true;
+      field('api_key', 'API Key（留空保留）', '', 'password');
+      field('priority', '优先级（越小越优先）', item.priority ?? 0, 'number');
+    } else if (kind === 'proxies') {
+      field('url', 'HTTP(S) / SOCKS5 代理地址', item.url, 'url').required = true;
+      field('username', '用户名（留空保留）', '', 'password');
+      field('password', '密码（留空保留）', '', 'password');
+      field('account_id', '账号 ID（0 为全局）', item.account_id || 0, 'number');
+      field('priority', '优先级', item.priority || 0, 'number');
+    } else {
+      const type = field('type', '渠道类型', item.type || 'telegram', 'text', [['telegram', 'Telegram Bot'], ['feishu', '飞书机器人'], ['wecom', '企业微信机器人'], ['webhook', '通用 Webhook']]);
+      if (item.id) type.disabled = true;
+      const mark = fields.children.length;
+      const channelFields = () => {
+        while (fields.children.length > mark) fields.lastChild.remove();
+        const config = item.config || {};
+        if (type.value === 'telegram') {
+          field('bot_token', 'Bot Token（留空保留）', '', 'password');
+          field('chat_id', 'Chat ID', config.chat_id).required = true;
+          field('api_base_url', '自定义 API Base URL（可选）', config.api_base_url, 'url');
+        } else {
+          field('webhook_url', 'Webhook URL（加密，留空保留）', '', 'password');
+          if (type.value === 'feishu') field('signing_secret', '签名密钥（可选）', '', 'password');
+          if (type.value === 'webhook') {
+            field('headers_json', '自定义 Header JSON（加密，可选）', '', 'textarea');
+            field('hmac_secret', 'HMAC-SHA256 密钥（可选）', '', 'password');
+            field('hmac_header', '签名 Header 名称', config.hmac_header || 'X-Ach-Signature');
+          }
+        }
+      };
+      type.addEventListener('change', channelFields); channelFields();
+    }
+    dialog.showModal();
+  }
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault(); const { kind, item } = editing; const spec = resources[kind];
+    const val = (name) => form.elements.namedItem(name)?.value || '';
+    const data = { name: val('name'), enabled: form.elements.enabled.checked };
+    if (kind === 'llm') Object.assign(data, { provider_type: 'openai', config: { base_url: val('base_url'), model: val('model') }, api_key: val('api_key'), priority: Number(val('priority')) });
+    else if (kind === 'proxies') Object.assign(data, { url: val('url'), username: val('username'), password: val('password'), account_id: Number(val('account_id')), priority: Number(val('priority')) });
+    else {
+      data.type = val('type'); data.config = {}; data.secrets = {};
+      for (const name of ['chat_id', 'api_base_url', 'hmac_header']) if (val(name)) data.config[name] = val(name);
+      for (const name of ['bot_token', 'webhook_url', 'signing_secret', 'hmac_secret', 'headers_json']) if (val(name)) data.secrets[name] = val(name);
+    }
+    const submit = form.querySelector('[type=submit]'); submit.disabled = true;
+    try { await api(`${spec.path}${item.id ? `/${item.id}` : ''}`, { method: item.id ? 'PUT' : 'POST', body: JSON.stringify(data) }); form.reset(); dialog.close(); await load(kind); }
+    catch (error) { document.querySelector('#resource-message').textContent = error.message; }
+    finally { submit.disabled = false; }
+  });
+  async function traces() {
+    const id = document.querySelector('#traces-filter').elements.account_id.value;
+    const list = document.querySelector('#traces-list'); const message = document.querySelector('#traces-message');
+    try {
+      const data = await api(`challenge-traces?limit=100${id ? `&account_id=${encodeURIComponent(id)}` : ''}`);
+      list.replaceChildren(); message.textContent = '';
+      for (const trace of data.challenge_traces || []) {
+        const meta = trace.metadata || {}; const card = el('details', undefined, 'account-card');
+        card.append(el('summary', `${new Date(trace.created_at).toLocaleString()} · 账号 #${trace.account_id || '已删除'} · ${trace.challenge_type} · 步骤 ${meta.step ?? '—'} / ${meta.action || '—'} · ${trace.status} · ${meta.duration_ms ?? 0} ms`));
+        card.append(el('pre', JSON.stringify(meta, null, 2), 'history-content'));
+        if (trace.screenshot_data_url?.startsWith('data:image/png;base64,')) {
+          const image = document.createElement('img'); image.src = trace.screenshot_data_url; image.alt = '当前步骤的脱敏截图'; image.className = 'audit-image'; image.loading = 'lazy'; card.append(image);
+        }
+        list.append(card);
+      }
+      if (!list.children.length) list.append(el('p', '暂无审计记录。只有触发浏览器交互时才产生记录。', 'empty-state'));
+    } catch (error) { message.textContent = error.message; }
+  }
+  document.querySelector('#traces-filter').addEventListener('submit', (event) => { event.preventDefault(); traces(); });
+  document.querySelector('#resource-close').addEventListener('click', () => { form.reset(); dialog.close(); });
+  document.querySelectorAll('[data-add]').forEach((node) => node.addEventListener('click', () => edit(node.dataset.add)));
+  document.querySelectorAll('[data-tab]').forEach((node) => node.addEventListener('click', () => {
+    document.querySelectorAll('.tab-panel').forEach((panel) => { panel.hidden = panel.id !== node.dataset.tab; });
+    document.querySelectorAll('[data-tab]').forEach((tab) => { tab.classList.toggle('active', tab === node); if (tab === node) tab.setAttribute('aria-current', 'page'); else tab.removeAttribute('aria-current'); });
+    if (node.dataset.tab === 'llm-panel') load('llm');
+    if (node.dataset.tab === 'proxies-panel') load('proxies');
+    if (node.dataset.tab === 'notify-panel') load('notify');
+    if (node.dataset.tab === 'traces-panel') traces();
+  }));
+  window.addEventListener('ach:expired', () => { if (dialog.open) dialog.close(); form.reset(); });
+})();

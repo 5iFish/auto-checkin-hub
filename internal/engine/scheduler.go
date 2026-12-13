@@ -115,6 +115,7 @@ func (s *Scheduler) Tick(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	ready := make([]storage.Account, 0, len(due))
 	for _, account := range due {
 		if !account.Enabled {
 			continue
@@ -140,12 +141,12 @@ func (s *Scheduler) Tick(ctx context.Context) error {
 			continue
 		}
 		s.mu.Unlock()
-		job, enqueueErr := s.runner.Enqueue(ctx, account.ID)
-		if enqueueErr == nil {
-			s.mu.Lock()
-			s.pending[account.ID] = job.ID
-			s.mu.Unlock()
-		}
+		ready = append(ready, account)
+	}
+	for _, job := range s.runner.EnqueueBatch(ctx, ready) {
+		s.mu.Lock()
+		s.pending[job.AccountID] = job.ID
+		s.mu.Unlock()
 	}
 	return nil
 }
