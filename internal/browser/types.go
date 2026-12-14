@@ -55,15 +55,16 @@ type Goal struct {
 }
 
 type State struct {
-	URL           string
-	Ready         bool
-	Challenge     bool
-	LoginRequired bool
-	TOTPRequired  bool
-	Completed     bool
-	Token         string
-	Code          string
-	SiteToken     string
+	URL            string
+	Ready          bool
+	Challenge      bool
+	LoginRequired  bool
+	TOTPRequired   bool
+	Completed      bool
+	Token          string
+	Code           string
+	SiteToken      string
+	DocumentStatus int
 }
 
 type Snapshot struct {

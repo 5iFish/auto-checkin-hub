@@ -14,18 +14,99 @@ import (
 	"image/png"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	defaultTimeout  = 30 * time.Second
-	maxImageBytes   = 8 << 20
-	maxResponseSize = 1 << 20
+	defaultTimeout   = 90 * time.Second
+	defaultMaxTokens = 2048
+	minMaxTokens     = 64
+	maxMaxTokens     = 16384
+	maxImageBytes    = 8 << 20
+	maxResponseSize  = 1 << 20
 )
+
+type ErrorCategory string
+
+const (
+	ErrCategoryTimeout            ErrorCategory = "vlm_timeout"
+	ErrCategoryMaxTokensExhausted ErrorCategory = "vlm_max_tokens_exhausted"
+	ErrCategoryHTTP4xx            ErrorCategory = "vlm_http_4xx"
+	ErrCategoryHTTP5xx            ErrorCategory = "vlm_http_5xx"
+	ErrCategoryParseError         ErrorCategory = "vlm_parse_error"
+	ErrCategoryInvalidAction      ErrorCategory = "vlm_invalid_action"
+	ErrCategoryNetworkError       ErrorCategory = "vlm_network_error"
+	ErrCategoryUnknown            ErrorCategory = "vlm_error"
+)
+
+var ErrMaxTokensExhausted = errors.New("vlm_max_tokens_exhausted: VLM output truncated by max_tokens with empty content")
+
+// CallError carries structured, sanitized metadata about a failed VLM provider attempt.
+type CallError struct {
+	Provider   string
+	Model      string
+	Category   ErrorCategory
+	StatusCode int
+	Err        error
+}
+
+func (e *CallError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Err != nil {
+		return fmt.Sprintf("provider %q (%s): %v", e.Provider, e.Category, e.Err)
+	}
+	return fmt.Sprintf("provider %q (%s)", e.Provider, e.Category)
+}
+
+func (e *CallError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// ClassifyError maps a VLM error to a sanitized fixed category string.
+func ClassifyError(err error) ErrorCategory {
+	if err == nil {
+		return ""
+	}
+	var callErr *CallError
+	if errors.As(err, &callErr) && callErr.Category != "" {
+		return callErr.Category
+	}
+	if errors.Is(err, ErrMaxTokensExhausted) {
+		return ErrCategoryMaxTokensExhausted
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ErrCategoryTimeout
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		if netErr.Timeout() {
+			return ErrCategoryTimeout
+		}
+		return ErrCategoryNetworkError
+	}
+	return ErrCategoryUnknown
+}
+
+// ErrorDetails extracts the sanitized provider name, model ID, and HTTP status from a VLM error.
+func ErrorDetails(err error) (providerName, modelID string, statusCode int) {
+	var callErr *CallError
+	if errors.As(err, &callErr) {
+		return callErr.Provider, callErr.Model, callErr.StatusCode
+	}
+	return "", "", 0
+}
 
 type Action string
 
@@ -88,12 +169,48 @@ type Provider struct {
 
 type Options struct {
 	Timeout    time.Duration
+	MaxTokens  int
 	HTTPClient *http.Client
+}
+
+// OptionsFromEnv reads ACH_VLM_TIMEOUT and ACH_VLM_MAX_TOKENS with safe bounds.
+func OptionsFromEnv() Options {
+	return Options{
+		Timeout:   envVLMTimeout(),
+		MaxTokens: envVLMMaxTokens(),
+	}
+}
+
+func envVLMTimeout() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("ACH_VLM_TIMEOUT"))
+	if raw == "" {
+		return 0
+	}
+	if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+		return d
+	}
+	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	return 0
+}
+
+func envVLMMaxTokens() int {
+	raw := strings.TrimSpace(os.Getenv("ACH_VLM_MAX_TOKENS"))
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < minMaxTokens || n > maxMaxTokens {
+		return 0
+	}
+	return n
 }
 
 type Client struct {
 	providers []Provider
 	timeout   time.Duration
+	maxTokens int
 	http      *http.Client
 }
 
@@ -102,7 +219,22 @@ func NewClient(providers []Provider, options Options) (*Client, error) {
 		return nil, errors.New("at least one VLM provider is required")
 	}
 	if options.Timeout <= 0 {
+		options.Timeout = envVLMTimeout()
+	}
+	if options.Timeout <= 0 {
 		options.Timeout = defaultTimeout
+	}
+	if options.MaxTokens <= 0 {
+		options.MaxTokens = envVLMMaxTokens()
+	}
+	if options.MaxTokens <= 0 {
+		options.MaxTokens = defaultMaxTokens
+	}
+	if options.MaxTokens < minMaxTokens {
+		options.MaxTokens = minMaxTokens
+	}
+	if options.MaxTokens > maxMaxTokens {
+		options.MaxTokens = maxMaxTokens
 	}
 	if options.HTTPClient == nil {
 		options.HTTPClient = &http.Client{Timeout: options.Timeout}
@@ -124,7 +256,7 @@ func NewClient(providers []Provider, options Options) (*Client, error) {
 		return nil, errors.New("no enabled VLM providers")
 	}
 	sort.SliceStable(active, func(i, j int) bool { return active[i].Priority < active[j].Priority })
-	return &Client{providers: active, timeout: options.Timeout, http: options.HTTPClient}, nil
+	return &Client{providers: active, timeout: options.Timeout, maxTokens: options.MaxTokens, http: options.HTTPClient}, nil
 }
 
 func (c *Client) Decide(ctx context.Context, request DecisionRequest) (Decision, string, error) {
@@ -135,22 +267,24 @@ func (c *Client) Decide(ctx context.Context, request DecisionRequest) (Decision,
 		return Decision{}, "", err
 	}
 	var failures []error
+	attempted := make([]string, 0, len(c.providers))
 	start := request.StartProvider
 	if start < 0 {
 		start = 0
 	}
 	for i := 0; i < len(c.providers); i++ {
 		p := c.providers[(start+i)%len(c.providers)]
+		attempted = append(attempted, p.Name)
 		decision, err := c.decideWithProvider(ctx, p, request)
 		if err == nil {
 			return decision, p.Name, nil
 		}
 		if ctx.Err() != nil {
-			return Decision{}, "", ctx.Err()
+			return Decision{}, p.Name, ctx.Err()
 		}
-		failures = append(failures, fmt.Errorf("provider %q: %w", p.Name, err))
+		failures = append(failures, err)
 	}
-	return Decision{}, "", errors.Join(failures...)
+	return Decision{}, strings.Join(attempted, ","), errors.Join(failures...)
 }
 
 func (c *Client) TestProvider(ctx context.Context, name string) error {
@@ -197,7 +331,7 @@ func (c *Client) TestProvider(ctx context.Context, name string) error {
 }
 
 func (c *Client) decideWithProvider(ctx context.Context, p Provider, request DecisionRequest) (Decision, error) {
-	body, err := makePayload(p.Model, request)
+	body, err := makePayloadWithMaxTokens(p.Model, c.maxTokens, request)
 	if err != nil {
 		return Decision{}, err
 	}
@@ -224,30 +358,67 @@ func (c *Client) decideWithProvider(ctx context.Context, p Provider, request Dec
 	isolated.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	response, err := isolated.Do(req)
 	if err != nil {
-		return Decision{}, fmt.Errorf("request failed: %w", err)
+		if ctx.Err() != nil {
+			return Decision{}, ctx.Err()
+		}
+		category := ErrCategoryNetworkError
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+			category = ErrCategoryTimeout
+		} else {
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				category = ErrCategoryTimeout
+			}
+		}
+		return Decision{}, &CallError{Provider: p.Name, Model: p.Model, Category: category, Err: fmt.Errorf("request failed: %w", err)}
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxResponseSize))
-		return Decision{}, fmt.Errorf("endpoint returned HTTP %d", response.StatusCode)
+		category := ErrCategoryHTTP5xx
+		if response.StatusCode >= 400 && response.StatusCode < 500 {
+			category = ErrCategoryHTTP4xx
+		}
+		return Decision{}, &CallError{
+			Provider:   p.Name,
+			Model:      p.Model,
+			Category:   category,
+			StatusCode: response.StatusCode,
+			Err:        fmt.Errorf("endpoint returned HTTP %d", response.StatusCode),
+		}
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxResponseSize+1))
 	if err != nil {
-		return Decision{}, fmt.Errorf("read response: %w", err)
+		if ctx.Err() != nil {
+			return Decision{}, ctx.Err()
+		}
+		category := ErrCategoryNetworkError
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+			category = ErrCategoryTimeout
+		}
+		return Decision{}, &CallError{Provider: p.Name, Model: p.Model, Category: category, Err: fmt.Errorf("read response: %w", err)}
 	}
 	if len(data) > maxResponseSize {
-		return Decision{}, errors.New("response exceeds size limit")
+		return Decision{}, &CallError{Provider: p.Name, Model: p.Model, Category: ErrCategoryParseError, Err: errors.New("response exceeds size limit")}
 	}
-	content, err := responseContent(data)
+	content, finishReason, err := responseContentWithFinish(data)
 	if err != nil {
-		return Decision{}, err
+		category := ErrCategoryParseError
+		if errors.Is(err, ErrMaxTokensExhausted) {
+			category = ErrCategoryMaxTokensExhausted
+		}
+		return Decision{}, &CallError{Provider: p.Name, Model: p.Model, Category: category, Err: err}
 	}
 	decision, err := ParseDecision(content)
 	if err != nil {
-		return Decision{}, err
+		category := ErrCategoryParseError
+		if strings.EqualFold(strings.TrimSpace(finishReason), "length") {
+			category = ErrCategoryMaxTokensExhausted
+		}
+		return Decision{}, &CallError{Provider: p.Name, Model: p.Model, Category: category, Err: err}
 	}
 	if err := decision.Validate(); err != nil {
-		return Decision{}, err
+		return Decision{}, &CallError{Provider: p.Name, Model: p.Model, Category: ErrCategoryInvalidAction, Err: err}
 	}
 	if decision.Action == ActionClickMark || decision.Action == ActionType && decision.MarkID > 0 {
 		found := false
@@ -258,21 +429,28 @@ func (c *Client) decideWithProvider(ctx context.Context, p Provider, request Dec
 			}
 		}
 		if !found {
-			return Decision{}, errors.New("model selected a nonexistent mark")
+			return Decision{}, &CallError{Provider: p.Name, Model: p.Model, Category: ErrCategoryInvalidAction, Err: errors.New("model selected a nonexistent mark")}
 		}
 	}
 	if request.Width > 0 && request.Height > 0 {
 		if (decision.Action == ActionClick || decision.Action == ActionDrag) && (decision.X >= request.Width || decision.Y >= request.Height) {
-			return Decision{}, errors.New("model coordinates exceed viewport")
+			return Decision{}, &CallError{Provider: p.Name, Model: p.Model, Category: ErrCategoryInvalidAction, Err: errors.New("model coordinates exceed viewport")}
 		}
 		if decision.Action == ActionDrag && (decision.X2 >= request.Width || decision.Y2 >= request.Height) {
-			return Decision{}, errors.New("model drag exceeds viewport")
+			return Decision{}, &CallError{Provider: p.Name, Model: p.Model, Category: ErrCategoryInvalidAction, Err: errors.New("model drag exceeds viewport")}
 		}
 	}
 	return decision, nil
 }
 
 func makePayload(model string, request DecisionRequest) ([]byte, error) {
+	return makePayloadWithMaxTokens(model, defaultMaxTokens, request)
+}
+
+func makePayloadWithMaxTokens(model string, maxTokens int, request DecisionRequest) ([]byte, error) {
+	if maxTokens <= 0 {
+		maxTokens = defaultMaxTokens
+	}
 	mime := request.MIMEType
 	if mime == "" {
 		mime = "image/png"
@@ -297,7 +475,7 @@ func makePayload(model string, request DecisionRequest) ([]byte, error) {
 	payload := map[string]any{
 		"model":       model,
 		"temperature": 0,
-		"max_tokens":  400,
+		"max_tokens":  maxTokens,
 		"messages": []any{
 			map[string]any{"role": "system", "content": systemPrompt},
 			map[string]any{"role": "user", "content": []any{
@@ -341,37 +519,54 @@ func endpointURL(base string) (string, error) {
 }
 
 func responseContent(data []byte) (string, error) {
+	content, _, err := responseContentWithFinish(data)
+	return content, err
+}
+
+func responseContentWithFinish(data []byte) (string, string, error) {
 	var response struct {
 		Choices []struct {
-			Message struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
 				Content json.RawMessage `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(data, &response); err != nil {
-		return "", errors.New("invalid OpenAI-compatible response JSON")
+		return "", "", errors.New("invalid OpenAI-compatible response JSON")
 	}
-	if len(response.Choices) == 0 || len(response.Choices[0].Message.Content) == 0 {
-		return "", errors.New("VLM response has no message content")
+	if len(response.Choices) == 0 {
+		return "", "", errors.New("VLM response has no message content")
 	}
+	choice := response.Choices[0]
+	finishReason := strings.TrimSpace(choice.FinishReason)
+	rawContent := bytes.TrimSpace(choice.Message.Content)
 	var content string
-	if err := json.Unmarshal(response.Choices[0].Message.Content, &content); err == nil {
-		return content, nil
-	}
-	var blocks []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	if err := json.Unmarshal(response.Choices[0].Message.Content, &blocks); err != nil {
-		return "", errors.New("VLM response content is not text")
-	}
-	var builder strings.Builder
-	for _, block := range blocks {
-		if block.Type == "text" {
-			builder.WriteString(block.Text)
+	if len(rawContent) == 0 || bytes.Equal(rawContent, []byte("null")) {
+		content = ""
+	} else if err := json.Unmarshal(rawContent, &content); err != nil {
+		var blocks []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
 		}
+		if err := json.Unmarshal(rawContent, &blocks); err != nil {
+			return "", finishReason, errors.New("VLM response content is not text")
+		}
+		var builder strings.Builder
+		for _, block := range blocks {
+			if block.Type == "text" {
+				builder.WriteString(block.Text)
+			}
+		}
+		content = builder.String()
 	}
-	return builder.String(), nil
+	if strings.TrimSpace(content) == "" {
+		if strings.EqualFold(finishReason, "length") {
+			return "", finishReason, ErrMaxTokensExhausted
+		}
+		return "", finishReason, errors.New("VLM response has no message content")
+	}
+	return content, finishReason, nil
 }
 
 func ParseDecision(content string) (Decision, error) {

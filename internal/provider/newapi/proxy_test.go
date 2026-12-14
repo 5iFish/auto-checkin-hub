@@ -86,6 +86,18 @@ func TestProxyTransportHTTPAndSOCKS5Authentication(t *testing.T) {
 		_ = response.Body.Close()
 	})
 
+	t.Run("socks5h with auth", func(t *testing.T) {
+		listener := proxytest.SOCKS5Proxy(t, "user", "pass")
+		transport := mustProxyTransport(t, provider.ProxyConfig{URL: "socks5h://" + listener.Addr().String(), Username: "user", Password: "pass"})
+		ctx := provider.ContextWithProxyTransport(context.Background(), transport)
+		client := provider.ApplyProxyTransport(ctx, &http.Client{Timeout: 10 * time.Second})
+		response, err := client.Get(target.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
+	})
+
 	t.Run("socks5 wrong password", func(t *testing.T) {
 		listener := proxytest.SOCKS5Proxy(t, "user", "pass")
 		transport := mustProxyTransport(t, provider.ProxyConfig{URL: "socks5://" + listener.Addr().String(), Username: "user", Password: "wrong"})

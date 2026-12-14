@@ -519,12 +519,49 @@ func runWithChallenge[T any](ctx context.Context, session provider.Session, snap
 	}
 	solution, solveErr := solver.Solve(ctx, request)
 	if solveErr != nil {
-		return value, fmt.Errorf("%w: challenge solver failed", provider.ErrChallengeRequired)
+		return value, fmt.Errorf("%w: %s", provider.ErrChallengeRequired, summarizeSolveError(solveErr))
 	}
 	if err := snapshot.Reload(ctx); err != nil {
 		return value, err
 	}
 	return call(provider.ContextWithChallenge(ctx, solution))
+}
+
+func summarizeSolveError(err error) string {
+	if err == nil {
+		return "challenge solver failed"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "challenge solver failed (solver_timeout)"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "challenge solver failed (solver_canceled)"
+	}
+	var categorized interface{ ErrorCategory() string }
+	if errors.As(err, &categorized) && categorized.ErrorCategory() != "" {
+		msg := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(err.Error(), "\r", " "), "\n", " "))
+		if idx := strings.IndexByte(msg, '?'); idx >= 0 {
+			msg = msg[:idx]
+		}
+		if len(msg) > 160 {
+			msg = msg[:160]
+		}
+		if msg != "" {
+			return "challenge solver failed (" + msg + ")"
+		}
+		return "challenge solver failed (" + categorized.ErrorCategory() + ")"
+	}
+	msg := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(err.Error(), "\r", " "), "\n", " "))
+	if idx := strings.IndexByte(msg, '?'); idx >= 0 {
+		msg = msg[:idx]
+	}
+	if len(msg) > 160 {
+		msg = msg[:160]
+	}
+	if msg == "" {
+		return "challenge solver failed"
+	}
+	return "challenge solver failed: " + msg
 }
 
 func ParseID(raw string) (int64, error) {

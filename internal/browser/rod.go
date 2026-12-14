@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -28,7 +29,8 @@ type Config struct {
 	Binary  string
 	CDPURL  string
 	Headful bool
-	// Stealth 默认为关闭，只有授权测试需要兼容脚本时才显式开启。
+	// Stealth 控制是否注入反自动化伪装（关闭 enable-automation/AutomationControlled、
+	// 移除 HeadlessChrome UA 并加载 stealth 脚本）。服务端默认开启，测试可按需开关。
 	Stealth bool
 }
 
@@ -99,13 +101,18 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 	}
 	proxyURL := ""
 	if options.Proxy != nil {
-		parsed, e := url.Parse(options.Proxy.URL)
-		if e != nil || parsed.Host == "" || parsed.User != nil || (parsed.Scheme != "http" && parsed.Scheme != "https" && parsed.Scheme != "socks5") {
+		parsed, e := url.Parse(strings.TrimSpace(options.Proxy.URL))
+		scheme := ""
+		if e == nil {
+			scheme = strings.ToLower(parsed.Scheme)
+		}
+		if e != nil || parsed.Host == "" || parsed.User != nil || (scheme != "http" && scheme != "https" && scheme != "socks5" && scheme != "socks5h") {
 			fail()
 			return nil, errors.New("无效或包含明文凭据的代理 URL")
 		}
+		parsed.Scheme = scheme
 		proxyURL = parsed.String()
-		if parsed.Scheme == "socks5" && (options.Proxy.Username != "" || options.Proxy.Password != "") {
+		if (scheme == "socks5" || scheme == "socks5h") && (options.Proxy.Username != "" || options.Proxy.Password != "") {
 			if remote {
 				fail()
 				return nil, errors.New("远程 CDP 的认证 SOCKS5 代理需要在浏览器主机上配置桥接，禁止指向本机回环地址")
@@ -116,6 +123,10 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 				return nil, err
 			}
 			proxyURL = bridge.URL()
+		} else if scheme == "socks5h" {
+			// Chromium --proxy-server recognizes socks5:// (and resolves hostnames remotely by default).
+			parsed.Scheme = "socks5"
+			proxyURL = parsed.String()
 		}
 	}
 	if !remote {
@@ -132,6 +143,10 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 			return nil, ErrUnavailable
 		}
 		launch = launcher.New().Context(life).Bin(bin).UserDataDir(path).Headless(!m.config.Headful).Leakless(false)
+		if m.config.Stealth {
+			launch.Delete("enable-automation")
+			launch.Set("disable-blink-features", "AutomationControlled")
+		}
 		if proxyURL != "" {
 			launch.Proxy(proxyURL)
 		}
@@ -173,6 +188,15 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 		return nil, err
 	}
 	if m.config.Stealth {
+		rawUA := ""
+		if ver, verErr := (proto.BrowserGetVersion{}).Call(b); verErr == nil && ver != nil {
+			rawUA = ver.UserAgent
+		}
+		if err = page.SetUserAgent(stealthUserAgentOverride(rawUA)); err != nil {
+			_ = b.Close()
+			fail()
+			return nil, err
+		}
 		if _, err = page.EvalOnNewDocument(stealth.JS); err != nil {
 			_ = b.Close()
 			fail()
@@ -190,6 +214,10 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 		return nil, err
 	}
 	if err := (proto.NetworkEnable{}).Call(page); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	if err := s.cleanStaleCookies(life); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
@@ -255,7 +283,7 @@ type rodSession struct {
 
 func (s *rodSession) startRequestGuard(ctx context.Context, proxy *Proxy) error {
 	p := s.page.Context(ctx)
-	withAuth := proxy != nil && !strings.HasPrefix(proxy.URL, "socks5:") && (proxy.Username != "" || proxy.Password != "")
+	withAuth := proxy != nil && !isSOCKSProxyURL(proxy.URL) && (proxy.Username != "" || proxy.Password != "")
 	patterns := []*proto.FetchRequestPattern{{ResourceType: proto.NetworkResourceTypeDocument}}
 	if withAuth {
 		patterns = nil
@@ -304,6 +332,9 @@ func (s *rodSession) Navigate(ctx context.Context, raw string) error {
 	if !AllowedURL(raw, s.options.AllowedOrigins) {
 		return errors.New("浏览器导航超出授权来源")
 	}
+	s.mu.Lock()
+	s.documentStatus = 0
+	s.mu.Unlock()
 	p := s.page.Context(ctx)
 	if err := p.Navigate(raw); err != nil {
 		return err
@@ -325,34 +356,71 @@ func (s *rodSession) authorized(ctx context.Context) error {
 	return nil
 }
 
+func (s *rodSession) cleanStaleCookies(ctx context.Context) error {
+	p := s.page.Context(ctx)
+	existing, err := p.Cookies(s.options.AllowedOrigins)
+	if err != nil {
+		return err
+	}
+	for _, c := range existing {
+		candidate := Cookie{Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path, Secure: c.Secure, HTTPOnly: c.HTTPOnly}
+		if !ShouldCleanProfileCookie(candidate) {
+			continue
+		}
+		if err := (proto.NetworkDeleteCookies{Name: c.Name, Domain: c.Domain, Path: c.Path}).Call(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *rodSession) SetCookies(ctx context.Context, cookies []Cookie) error {
+	if err := s.cleanStaleCookies(ctx); err != nil {
+		return err
+	}
 	if len(cookies) == 0 {
 		return nil
 	}
+	p := s.page.Context(ctx)
 	params := make([]*proto.NetworkCookieParam, 0, len(cookies))
 	for _, c := range cookies {
-		host := strings.TrimPrefix(c.Domain, ".")
+		host := strings.ToLower(strings.TrimPrefix(c.Domain, "."))
 		allowed := false
 		for _, origin := range s.options.AllowedOrigins {
 			u, _ := url.Parse(origin)
-			if u != nil && (u.Hostname() == host || strings.HasSuffix(u.Hostname(), "."+host)) {
-				allowed = true
-				break
+			if u != nil {
+				originHost := strings.ToLower(u.Hostname())
+				if originHost == host || strings.HasSuffix(originHost, "."+host) {
+					allowed = true
+					break
+				}
 			}
 		}
 		if !allowed {
 			return errors.New("Cookie 域超出授权来源")
 		}
-		p := &proto.NetworkCookieParam{Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path, Secure: c.Secure, HTTPOnly: c.HTTPOnly}
-		if p.Path == "" {
-			p.Path = "/"
+		// Prevent duplicate host-only vs .domain cf_clearance shadowing when replaying domain cookies.
+		if strings.EqualFold(c.Name, "cf_clearance") && strings.HasPrefix(c.Domain, ".") && c.HTTPOnly {
+			for _, origin := range s.options.AllowedOrigins {
+				u, _ := url.Parse(origin)
+				if u != nil {
+					originHost := strings.ToLower(u.Hostname())
+					if originHost == host || strings.HasSuffix(originHost, "."+host) {
+						_ = (proto.NetworkDeleteCookies{Name: c.Name, Domain: originHost, Path: "/"}).Call(p)
+					}
+				}
+			}
+		}
+		param := &proto.NetworkCookieParam{Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path, Secure: c.Secure, HTTPOnly: c.HTTPOnly}
+		if param.Path == "" {
+			param.Path = "/"
 		}
 		if !c.Expires.IsZero() {
-			p.Expires = proto.TimeSinceEpoch(float64(c.Expires.Unix()))
+			param.Expires = proto.TimeSinceEpoch(float64(c.Expires.Unix()))
 		}
-		params = append(params, p)
+		params = append(params, param)
 	}
-	return s.page.Context(ctx).SetCookies(params)
+	return p.SetCookies(params)
 }
 
 func (s *rodSession) Observe(ctx context.Context, goal Goal) (State, error) {
@@ -372,6 +440,7 @@ func (s *rodSession) Observe(ctx context.Context, goal Goal) (State, error) {
 	if err = json.Unmarshal([]byte(result.Value.JSON("", "")), &state); err != nil {
 		return State{}, err
 	}
+	state.DocumentStatus = documentStatus
 	if goal.Kind == "oauth" {
 		state.Completed = false
 	}
@@ -432,7 +501,9 @@ func (s *rodSession) Snapshot(ctx context.Context) (Snapshot, error) {
 	}
 	secrets := append([]string(nil), s.options.SensitiveValues...)
 	for _, cookie := range cookies {
-		secrets = append(secrets, cookie.Value)
+		if ShouldRedactCookieValue(cookie.Value) {
+			secrets = append(secrets, cookie.Value)
+		}
 	}
 	s.mu.Lock()
 	tokenSelector := s.goal.TokenSelector
@@ -601,4 +672,75 @@ func (s *rodSession) Close() error {
 		s.release()
 	})
 	return err
+}
+
+const defaultChromeUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+
+var chromeVersionPattern = regexp.MustCompile(`Chrome/(\d+)(\.\d+\.\d+\.\d+)?`)
+
+func isSOCKSProxyURL(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(lower, "socks5:") || strings.HasPrefix(lower, "socks5h:")
+}
+
+// SanitizeUserAgent removes HeadlessChrome/HeadlessEdg markers while preserving the
+// real browser engine version and OS platform so TLS and UA fingerprints stay consistent.
+func SanitizeUserAgent(raw string) string {
+	ua := strings.TrimSpace(raw)
+	if ua == "" {
+		return defaultChromeUserAgent
+	}
+	ua = strings.ReplaceAll(ua, "HeadlessChrome/", "Chrome/")
+	ua = strings.ReplaceAll(ua, "HeadlessEdg/", "Edg/")
+	return ua
+}
+
+func stealthUserAgentOverride(raw string) *proto.NetworkSetUserAgentOverride {
+	ua := SanitizeUserAgent(raw)
+	major := "134"
+	full := "134.0.0.0"
+	if m := chromeVersionPattern.FindStringSubmatch(ua); len(m) >= 2 && m[1] != "" {
+		major = m[1]
+		if len(m) >= 3 && m[2] != "" {
+			full = m[1] + m[2]
+		} else {
+			full = major + ".0.0.0"
+		}
+	}
+	platform := "Linux"
+	platformVersion := "6.6.0"
+	navPlatform := "Linux x86_64"
+	switch {
+	case strings.Contains(ua, "Windows"):
+		platform = "Windows"
+		platformVersion = "10.0.0"
+		navPlatform = "Win32"
+	case strings.Contains(ua, "Macintosh"):
+		platform = "macOS"
+		platformVersion = "14.0.0"
+		navPlatform = "MacIntel"
+	}
+	return &proto.NetworkSetUserAgentOverride{
+		UserAgent:      ua,
+		AcceptLanguage: "zh-CN,zh;q=0.9,en;q=0.8",
+		Platform:       navPlatform,
+		UserAgentMetadata: &proto.EmulationUserAgentMetadata{
+			Brands: []*proto.EmulationUserAgentBrandVersion{
+				{Brand: "Chromium", Version: major},
+				{Brand: "Google Chrome", Version: major},
+				{Brand: "Not_A Brand", Version: "24"},
+			},
+			FullVersionList: []*proto.EmulationUserAgentBrandVersion{
+				{Brand: "Chromium", Version: full},
+				{Brand: "Google Chrome", Version: full},
+				{Brand: "Not_A Brand", Version: "24.0.0.0"},
+			},
+			Platform:        platform,
+			PlatformVersion: platformVersion,
+			Architecture:    "x86",
+			Model:           "",
+			Mobile:          false,
+			Bitness:         "64",
+		},
+	}
 }

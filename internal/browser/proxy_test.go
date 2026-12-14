@@ -88,9 +88,21 @@ func startMockSOCKS(t *testing.T, reject bool) string {
 				defer upstream.Close()
 				_, _ = conn.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0})
 				done := make(chan struct{})
-				go func() { _, _ = io.Copy(upstream, conn); upstream.Close(); close(done) }()
+				go func() {
+					_, _ = io.Copy(upstream, conn)
+					if tc, ok := upstream.(*net.TCPConn); ok {
+						_ = tc.CloseWrite()
+					} else {
+						upstream.Close()
+					}
+					close(done)
+				}()
 				_, _ = io.Copy(conn, upstream)
-				conn.Close()
+				if tc, ok := conn.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+				} else {
+					conn.Close()
+				}
 				<-done
 			}()
 		}
@@ -224,9 +236,21 @@ func startMockSOCKSNoAuth(t *testing.T, target string) string {
 				}
 				_ = conn.SetDeadline(time.Time{})
 				done := make(chan struct{})
-				go func() { _, _ = io.Copy(upstream, conn); upstream.Close(); close(done) }()
+				go func() {
+					_, _ = io.Copy(upstream, conn)
+					if tc, ok := upstream.(*net.TCPConn); ok {
+						_ = tc.CloseWrite()
+					} else {
+						upstream.Close()
+					}
+					close(done)
+				}()
 				_, _ = io.Copy(conn, upstream)
-				conn.Close()
+				if tc, ok := conn.(*net.TCPConn); ok {
+					_ = tc.CloseWrite()
+				} else {
+					conn.Close()
+				}
 				<-done
 			}()
 		}
@@ -250,6 +274,91 @@ func TestRodSOCKS5ProxyWithoutAuthentication(t *testing.T) {
 	defer cancel()
 	manager := NewManager(Config{DataDir: t.TempDir(), Binary: bin})
 	session, err := manager.Open(ctx, OpenOptions{ProfileKey: "socks-no-auth", AllowedOrigins: []string{"http://local-mock.test"}, Proxy: &Proxy{URL: "socks5://" + address}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if err := session.Navigate(ctx, "http://local-mock.test/"); err != nil {
+		t.Fatal(err)
+	}
+	state, err := session.Observe(ctx, Goal{SuccessSelector: "#success"})
+	if err != nil || !state.Completed {
+		t.Fatalf("%+v %v", state, err)
+	}
+}
+
+func TestSOCKS5hBridgeHalfCloseAndRodNoAuth(t *testing.T) {
+	// 1. Verify TCP half-close on CONNECT tunnel: client closes write side after sending request,
+	// server delays slightly before replying, and full response still arrives without truncation.
+	echoServer, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoServer.Close()
+	go func() {
+		conn, err := echoServer.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		req, _ := io.ReadAll(conn)
+		time.Sleep(40 * time.Millisecond)
+		_, _ = conn.Write([]byte("HALFCLOSE-OK:" + string(req)))
+	}()
+
+	address := startMockSOCKS(t, false)
+	bridge, err := newSOCKSBridge(context.Background(), Proxy{URL: "socks5h://" + address, Username: "test-user", Password: "test-pass"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Close()
+
+	proxyURL, _ := url.Parse(bridge.URL())
+	rawConn, err := net.Dial("tcp", proxyURL.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawConn.Close()
+	_ = rawConn.SetDeadline(time.Now().Add(5 * time.Second))
+	targetHost := echoServer.Addr().String()
+	fmt.Fprintf(rawConn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", targetHost, targetHost)
+	reader := bufio.NewReader(rawConn)
+	resp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("CONNECT failed: resp=%v err=%v", resp, err)
+	}
+	if _, err := io.WriteString(rawConn, "hello-half-close"); err != nil {
+		t.Fatal(err)
+	}
+	if tc, ok := rawConn.(*net.TCPConn); ok {
+		if err := tc.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reply, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(reply) != "HALFCLOSE-OK:hello-half-close" {
+		t.Fatalf("half-close truncated response: got %q", string(reply))
+	}
+
+	// 2. Verify Rod accepts socks5h:// without auth.
+	bin, found := launcher.LookPath()
+	if !found {
+		return
+	}
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprint(w, `<body><button id="success">Continue</button></body>`)
+	}))
+	defer site.Close()
+	target, _ := url.Parse(site.URL)
+	noAuthAddr := startMockSOCKSNoAuth(t, target.Host)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	manager := NewManager(Config{DataDir: t.TempDir(), Binary: bin})
+	session, err := manager.Open(ctx, OpenOptions{ProfileKey: "socks5h-no-auth", AllowedOrigins: []string{"http://local-mock.test"}, Proxy: &Proxy{URL: "socks5h://" + noAuthAddr}})
 	if err != nil {
 		t.Fatal(err)
 	}

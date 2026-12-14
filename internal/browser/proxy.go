@@ -97,10 +97,22 @@ func newSOCKSBridge(ctx context.Context, proxy Proxy) (*proxyBridge, error) {
 		if err := buf.Flush(); err != nil {
 			return
 		}
+		closeWrite := func(conn net.Conn) {
+			type halfCloser interface{ CloseWrite() error }
+			if hc, ok := conn.(halfCloser); ok {
+				_ = hc.CloseWrite()
+				return
+			}
+			_ = conn.Close()
+		}
 		done := make(chan struct{})
-		go func() { _, _ = io.Copy(upstream, buf); upstream.Close(); close(done) }()
+		go func() {
+			_, _ = io.Copy(upstream, buf)
+			closeWrite(upstream)
+			close(done)
+		}()
 		_, _ = io.Copy(downstream, upstream)
-		downstream.Close()
+		closeWrite(downstream)
 		<-done
 	})}
 	go func() { _ = bridge.server.Serve(listener) }()

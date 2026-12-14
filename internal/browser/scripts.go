@@ -21,10 +21,10 @@ const snapshotScript = `(secrets,tokenSelector) => {
    if(!visible(e))continue;
    const r=e.getBoundingClientRect();
    if(sensitive(e)||e.tagName==='IFRAME'||(tokenSelector&&e.matches(tokenSelector)))cover(r);
-   // 遮罩已知机密的文本节点；包括混合内联标签、Cookie 值及本地生成的 OTP。
-   for(const node of e.childNodes){if(node.nodeType===3&&secrets.some(v=>v&&node.textContent.includes(v))){const range=document.createRange();range.selectNodeContents(node);for(const box of range.getClientRects())cover(box);}}
+   // 遮罩已知机密的文本节点；包括混合内联标签、Cookie 值及本地生成的 OTP（忽略过短值避免涂黑错误码）。
+   for(const node of e.childNodes){if(node.nodeType===3&&secrets.some(v=>v&&v.length>=4&&node.textContent.includes(v))){const range=document.createRange();range.selectNodeContents(node);for(const box of range.getClientRects())cover(box);}}
 
-   if(e.children.length===0&&e.textContent&&secrets.some(v=>v&&e.textContent.includes(v)))cover(r);
+   if(e.children.length===0&&e.textContent&&secrets.some(v=>v&&v.length>=4&&e.textContent.includes(v)))cover(r);
    if(marks.length>=300||!e.matches('button,a,[role="button"],[role="checkbox"],[role="slider"],input:not([type="hidden"]),select,textarea,iframe,[tabindex]'))continue;
    const id=marks.length+1;
    // 仅允许有限的操作性标签；不泄露可能包含凭据的页面文字。

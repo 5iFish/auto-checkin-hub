@@ -3,9 +3,11 @@ package solver
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/browser"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
@@ -188,5 +190,134 @@ func TestStoreResolverOAuthLoginsAndPersisterCookieIsolation(t *testing.T) {
 	}
 	if string(ldOAuthCookie.Value) != "_t=ld-token; connect_sess=c-token; shared_ld=shared-val" {
 		t.Fatalf("expected merged deduplicated connect.linux.do and linux.do cookies in oauth_cookie without site cookie: %q", string(ldOAuthCookie.Value))
+	}
+}
+
+func TestLinuxDOOAuthCookieStrippingDomainIsolationAndReplay(t *testing.T) {
+	ctx := context.Background()
+	v, _ := storage.NewVault(bytes.Repeat([]byte{5}, 32))
+	s, err := storage.Open(t.TempDir(), v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	id, err := s.CreateAccountWithOptions(ctx, storage.AccountInput{
+		Name: "acct4-linuxdo", SiteType: "newapi", BaseURL: "https://site.example", Enabled: true, AuthMode: "oauth", CheckInMode: "login", CheckInAt: "09:00", Timezone: "Asia/Shanghai",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawOAuthCookie := strings.Join([]string{
+		"_t=forum-t-token",
+		"_forum_session=forum-sess-token",
+		"authentication_data=auth-data-blob",
+		"cf_clearance=stale-user-cf-clearance",
+		"__cf_ob=stale-ob-payload",
+		"__cf_bm=stale-bm-payload",
+		"_cfuvid=stale-uvid",
+		"cf_chl_rc_ni=2",
+		"_ga=GA1.2.123456.789",
+		"_ga_XYZ123=GS1.1.123",
+	}, "; ")
+	savedBrowserCookies, _ := json.Marshal([]browser.Cookie{
+		{Name: "cf_clearance", Value: "valid-dot-cf", Domain: ".linux.do", Path: "/", Secure: true, HTTPOnly: true, Expires: time.Now().Add(24 * time.Hour)},
+		{Name: "cf_clearance", Value: "stale-host-cf", Domain: "connect.linux.do", Path: "/", Secure: true, HTTPOnly: false, Expires: time.Now().Add(24 * time.Hour)},
+		{Name: "__cf_ob", Value: "stale-saved-ob", Domain: "connect.linux.do", Path: "/", Secure: true, HTTPOnly: false, Expires: time.Now().Add(24 * time.Hour)},
+		{Name: "connect_sess", Value: "c-live-session", Domain: "connect.linux.do", Path: "/", Secure: true, HTTPOnly: true, Expires: time.Now().Add(24 * time.Hour)},
+	})
+	for k, val := range map[string][]byte{
+		"oauth_provider":  []byte("linuxdo"),
+		"oauth_cookie":    []byte(rawOAuthCookie),
+		"oauth_state":     []byte("ld-state-acct4"),
+		"browser_cookies": savedBrowserCookies,
+	} {
+		if _, err := s.PutCredential(ctx, id, k, val, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	req := provider.ChallengeRequest{
+		AccountID: id,
+		Site:      provider.SiteNewAPI,
+		Type:      provider.ChallengeOAuth,
+		URL:       "https://connect.linux.do/oauth2/authorize?client_id=cid&state=ld-state-acct4&response_type=code",
+		Metadata: map[string]string{
+			"action":       "oauth",
+			"provider":     "linuxdo",
+			"state":        "ld-state-acct4",
+			"callback_url": "https://site.example/oauth/linuxdo",
+		},
+	}
+	access, err := StoreResolver(s)(ctx, req)
+	if err != nil {
+		t.Fatalf("resolve failed: %v", err)
+	}
+
+	var sawForumT, sawValidDotCF, sawConnectSess bool
+	for _, c := range access.Cookies {
+		if c.Domain == "connect.linux.do" && (c.Name == "_t" || c.Name == "_forum_session" || c.Name == "authentication_data" || browser.IsTransientOAuthCookie(c.Name)) {
+			t.Fatalf("connect.linux.do must never receive forum or transient cookies: %+v", c)
+		}
+		if c.Name == "__cf_ob" || c.Name == "__cf_bm" || c.Name == "_cfuvid" || c.Name == "cf_chl_rc_ni" || c.Name == "_ga" || c.Name == "_ga_XYZ123" {
+			t.Fatalf("transient cookie was not stripped: %+v", c)
+		}
+		if c.Name == "cf_clearance" {
+			if c.Domain != ".linux.do" || !c.HTTPOnly || c.Value != "valid-dot-cf" {
+				t.Fatalf("unexpected cf_clearance cookie injected: %+v", c)
+			}
+			sawValidDotCF = true
+		}
+		if c.Name == "_t" && c.Domain == "linux.do" && c.Value == "forum-t-token" {
+			sawForumT = true
+		}
+		if c.Name == "connect_sess" && c.Domain == "connect.linux.do" && c.Value == "c-live-session" {
+			sawConnectSess = true
+		}
+	}
+	if !sawForumT || !sawValidDotCF || !sawConnectSess {
+		t.Fatalf("missing expected isolated cookies: forumT=%v dotCF=%v connectSess=%v all=%+v", sawForumT, sawValidDotCF, sawConnectSess, access.Cookies)
+	}
+
+	// Verify StorePersister strips Cloudflare/tracking cookies from oauth_cookie while keeping
+	// genuine .linux.do HttpOnly cf_clearance in browser_cookies.
+	if err := StorePersister(s)(ctx, access, Result{
+		Cookies: []browser.Cookie{
+			{Name: "_t", Value: "new-t", Domain: "linux.do", Path: "/", Secure: true, HTTPOnly: true},
+			{Name: "cf_clearance", Value: "fresh-dot-cf", Domain: ".linux.do", Path: "/", Secure: true, HTTPOnly: true, Expires: time.Now().Add(24 * time.Hour)},
+			{Name: "cf_clearance", Value: "bad-host-cf", Domain: "connect.linux.do", Path: "/", Secure: true, HTTPOnly: false},
+			{Name: "__cf_ob", Value: "drop-me", Domain: ".linux.do", Path: "/"},
+			{Name: "cf_chl_rc_ni", Value: "1", Domain: ".linux.do", Path: "/"},
+			{Name: "_ga", Value: "GA1.2.999", Domain: ".linux.do", Path: "/"},
+		},
+	}); err != nil {
+		t.Fatalf("persist failed: %v", err)
+	}
+	oauthCred, err := s.GetCredential(ctx, id, "oauth_cookie")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(oauthCred.Value) != "_t=new-t" {
+		t.Fatalf("persisted oauth_cookie leaked transient cookies: %q", string(oauthCred.Value))
+	}
+	jarCred, err := s.GetCredential(ctx, id, "browser_cookies")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persistedJar []browser.Cookie
+	if err := json.Unmarshal(jarCred.Value, &persistedJar); err != nil {
+		t.Fatal(err)
+	}
+	var foundFreshDotCF bool
+	for _, c := range persistedJar {
+		if c.Name == "bad-host-cf" || c.Value == "bad-host-cf" || c.Name == "__cf_ob" || c.Name == "cf_chl_rc_ni" || c.Name == "_ga" {
+			t.Fatalf("polluting cookie persisted into browser_cookies: %+v", c)
+		}
+		if c.Name == "cf_clearance" && c.Domain == ".linux.do" && c.HTTPOnly && c.Value == "fresh-dot-cf" {
+			foundFreshDotCF = true
+		}
+	}
+	if !foundFreshDotCF {
+		t.Fatalf("valid .linux.do HttpOnly cf_clearance missing from browser_cookies: %+v", persistedJar)
 	}
 }

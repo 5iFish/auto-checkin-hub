@@ -307,3 +307,21 @@ func TestAccountProxyBindingIsAuthoritative(t *testing.T) {
 		t.Fatalf("deleting the proxy must clear the account binding: %+v %v", account, err)
 	}
 }
+
+func TestStoreSupportsSOCKS5hProxyURL(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	id, err := store.CreateProxy(ctx, Proxy{
+		Name: "socks5h-proxy", URL: "SOCKS5H://s5user:s5pass@127.0.0.1:1080/", Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateProxy rejected socks5h URL: %v", err)
+	}
+	got, err := store.GetProxy(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.URL != "socks5h://127.0.0.1:1080" || got.Username != "s5user" || got.Password != "s5pass" {
+		t.Fatalf("unexpected normalized socks5h proxy: %+v", got)
+	}
+}

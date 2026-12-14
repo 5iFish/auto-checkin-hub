@@ -302,7 +302,7 @@ func (r *Runner) execute(jobID string, account storage.Account) {
 				challengeRequest.AccountID = account.ID
 				solution, solveErr := r.solver.Solve(ctx, challengeRequest)
 				if solveErr != nil {
-					lastErr = errors.New("challenge solver failed")
+					lastErr = errors.New(summarizeSolveError(solveErr))
 				} else {
 					if err := snapshot.Reload(ctx); err != nil {
 						r.fail(jobID, account.ID, errors.New("failed to reload browser credentials"))
@@ -507,6 +507,44 @@ func redactMessage(message string, credentials provider.Credentials) string {
 		}
 	}
 	return message
+}
+
+func summarizeSolveError(err error) string {
+	if err == nil {
+		return "challenge solver failed"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "challenge solver failed (solver_timeout)"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "challenge solver failed (solver_canceled)"
+	}
+	var categorized interface{ ErrorCategory() string }
+	if errors.As(err, &categorized) && categorized.ErrorCategory() != "" {
+		msg := sanitizeErrorSnippet(err.Error())
+		if msg != "" {
+			return "challenge solver failed (" + msg + ")"
+		}
+		return "challenge solver failed (" + categorized.ErrorCategory() + ")"
+	}
+	msg := sanitizeErrorSnippet(err.Error())
+	if msg == "" {
+		return "challenge solver failed"
+	}
+	return "challenge solver failed: " + msg
+}
+
+func sanitizeErrorSnippet(raw string) string {
+	msg := strings.TrimSpace(raw)
+	msg = strings.ReplaceAll(msg, "\r", " ")
+	msg = strings.ReplaceAll(msg, "\n", " ")
+	if idx := strings.IndexByte(msg, '?'); idx >= 0 {
+		msg = msg[:idx]
+	}
+	if len(msg) > 160 {
+		msg = msg[:160]
+	}
+	return strings.TrimSpace(msg)
 }
 
 func newJobID() string { return fmt.Sprintf("job-%d-%08x", time.Now().UnixNano(), rand.Uint32()) }
