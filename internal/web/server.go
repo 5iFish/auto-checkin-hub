@@ -47,6 +47,7 @@ type Server struct {
 	notifications  *notify.Engine
 	version        string
 	diagMu         sync.Mutex
+	diagProbeMu    sync.Mutex
 	diagCached     agentbrowser.Diagnostic
 	diagCachedBin  string
 	diagCachedAt   time.Time
@@ -150,12 +151,29 @@ func (s *Server) agentBrowserDiagnostic(ctx context.Context) agentbrowser.Diagno
 	}
 	s.diagMu.Unlock()
 
-	diag := agentbrowser.Probe(ctx, bin)
+	// Coalesce concurrent cache-miss probes so health/system-info bursts only
+	// spawn one `agent-browser --version` child process.
+	s.diagProbeMu.Lock()
+	defer s.diagProbeMu.Unlock()
+
 	s.diagMu.Lock()
-	s.diagCached = diag
-	s.diagCachedBin = bin
-	s.diagCachedAt = time.Now()
+	if !s.diagCachedAt.IsZero() && s.diagCachedBin == bin && time.Since(s.diagCachedAt) < 30*time.Second {
+		cached := s.diagCached
+		s.diagMu.Unlock()
+		return cached
+	}
 	s.diagMu.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	diag := agentbrowser.Probe(probeCtx, bin)
+	if ctx.Err() == nil {
+		s.diagMu.Lock()
+		s.diagCached = diag
+		s.diagCachedBin = bin
+		s.diagCachedAt = time.Now()
+		s.diagMu.Unlock()
+	}
 	return diag
 }
 

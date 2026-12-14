@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -167,4 +168,18 @@ func TestPageCheckInAccountAPIAndDiagnostics(t *testing.T) {
 	if traces.Code != http.StatusOK || !strings.Contains(traces.Body.String(), `"dom_state"`) || !strings.Contains(traces.Body.String(), agentbrowser.EngineName) {
 		t.Fatalf("challenge traces missing engine/evidence metadata: %d %s", traces.Code, traces.Body.String())
 	}
+
+	// 6. Concurrent /api/v1/health probes coalesce cleanly without racing.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res := doRequest(handler, http.MethodGet, "/api/v1/health", "", nil)
+			if res.Code != http.StatusOK {
+				t.Errorf("concurrent health returned %d", res.Code)
+			}
+		}()
+	}
+	wg.Wait()
 }

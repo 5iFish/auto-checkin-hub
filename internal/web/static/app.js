@@ -1083,8 +1083,10 @@
     try {
       const job = await api(`/api/v1/accounts/${id}/checkin`, { method: "POST" });
       accountsMessage.textContent = `任务 ${job.id} 已提交。`;
-      for (let i = 0; i < 80; i += 1) {
-        await new Promise((resolve) => window.setTimeout(resolve, 1000));
+      const deadline = Date.now() + 330000;
+      for (let i = 0; Date.now() < deadline; i += 1) {
+        const delayMs = i < 15 ? 1000 : (i < 45 ? 2000 : 3000);
+        await new Promise((resolve) => window.setTimeout(resolve, delayMs));
         const current = await api(`/api/v1/jobs/${encodeURIComponent(job.id)}`);
         if (["succeeded", "unknown", "failed", "challenge_required"].includes(current.status)) {
           const ev = current.evidence_level && current.evidence_level !== "none" ? `（证据：${current.evidence_level}）` : "";

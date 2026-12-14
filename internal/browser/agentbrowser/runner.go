@@ -131,40 +131,22 @@ func (e *exitWithOutputError) Error() string {
 
 func (e *exitWithOutputError) Unwrap() error { return e.err }
 
-// strippedEnvPrefixes/Keys prevent agent-browser from inheriting host proxies,
-// profiles, persisted state files, auto-connect, or AI gateway secrets.
-var strippedEnvKeys = map[string]bool{
-	"AGENT_BROWSER_CONFIG":              true,
-	"AGENT_BROWSER_SESSION":             true,
-	"AGENT_BROWSER_SESSION_NAME":        true,
-	"AGENT_BROWSER_PROFILE":             true,
-	"AGENT_BROWSER_STATE":               true,
-	"AGENT_BROWSER_AUTO_CONNECT":        true,
-	"AGENT_BROWSER_EXECUTABLE_PATH":     true,
-	"AGENT_BROWSER_EXTENSIONS":          true,
-	"AGENT_BROWSER_INIT_SCRIPTS":        true,
-	"AGENT_BROWSER_ENABLE":              true,
-	"AGENT_BROWSER_ARGS":                true,
-	"AGENT_BROWSER_USER_AGENT":          true,
-	"AGENT_BROWSER_HEADED":              true,
-	"AGENT_BROWSER_PROXY":               true,
-	"AGENT_BROWSER_PROXY_BYPASS":        true,
-	"AGENT_BROWSER_PROVIDER":            true,
-	"AGENT_BROWSER_ENCRYPTION_KEY":      true,
-	"AGENT_BROWSER_CONTENT_BOUNDARIES":  true,
-	"AGENT_BROWSER_OBSERVE":             true,
-	"AGENT_BROWSER_SOCKET_DIR":          true,
-	"AGENT_BROWSER_NAMESPACE":           true,
-	"AGENT_BROWSER_IDLE_TIMEOUT_MS":     true,
-	"AGENT_BROWSER_DEFAULT_TIMEOUT":     true,
-	"AGENT_BROWSER_SCREENSHOT_DIR":      true,
-	"AI_GATEWAY_API_KEY":                true,
-	"AI_GATEWAY_URL":                    true,
-	"AI_GATEWAY_MODEL":                  true,
-	"HTTP_PROXY":                        true,
-	"HTTPS_PROXY":                       true,
-	"ALL_PROXY":                         true,
-	"NO_PROXY":                          true,
+// strippedEnvExact prevents agent-browser from inheriting host proxies.
+// All AGENT_BROWSER_* and AI_GATEWAY_* host environment variables are also
+// stripped by prefix before injecting our session-scoped whitelist.
+var strippedEnvExact = map[string]bool{
+	"HTTP_PROXY":  true,
+	"HTTPS_PROXY": true,
+	"ALL_PROXY":   true,
+	"NO_PROXY":    true,
+}
+
+func isStrippedEnvKey(key string) bool {
+	upper := strings.ToUpper(key)
+	if strippedEnvExact[upper] {
+		return true
+	}
+	return strings.HasPrefix(upper, "AGENT_BROWSER_") || strings.HasPrefix(upper, "AI_GATEWAY_")
 }
 
 func buildIsolatedEnv(extra []string) []string {
@@ -175,7 +157,7 @@ func buildIsolatedEnv(extra []string) []string {
 		if !ok {
 			continue
 		}
-		if strippedEnvKeys[strings.ToUpper(key)] {
+		if isStrippedEnvKey(key) {
 			continue
 		}
 		out = append(out, entry)

@@ -308,3 +308,39 @@ func TestDefaultMaxTokensTimeoutEnvAndReasoningTruncation(t *testing.T) {
 		})
 	}
 }
+
+func TestRegularPromptExcludesClickMarkAndCapabilityTestIncludesIt(t *testing.T) {
+	for _, challenge := range []string{"", "browser_action", "oauth", "turnstile", "waf"} {
+		raw, err := makePayloadWithMaxTokens("deepseek-v4-1-flash", 1024, DecisionRequest{
+			Challenge: challenge,
+			Image:     []byte("png"),
+		})
+		if err != nil {
+			t.Fatalf("challenge=%q: %v", challenge, err)
+		}
+		var payload struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content any    `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatal(err)
+		}
+		sysPrompt, _ := payload.Messages[0].Content.(string)
+		if strings.Contains(sysPrompt, "click_mark") || strings.Contains(sysPrompt, "mark_id") {
+			t.Fatalf("regular challenge %q system prompt must not expose deprecated click_mark/mark_id: %s", challenge, sysPrompt)
+		}
+	}
+
+	rawCap, err := makePayloadWithMaxTokens("deepseek-v4-1-flash", 1024, DecisionRequest{
+		Challenge: "capability_test",
+		Image:     []byte("png"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawCap), "click_mark") || !strings.Contains(string(rawCap), "mark_id") {
+		t.Fatalf("capability_test prompt must include click_mark and mark_id: %s", string(rawCap))
+	}
+}

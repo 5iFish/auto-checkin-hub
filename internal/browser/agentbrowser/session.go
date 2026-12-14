@@ -55,6 +55,7 @@ type Client struct {
 	currentRefs     map[string]Ref
 	closed          bool
 	closeOnce       sync.Once
+	killPID         func(int)
 }
 
 type cliResponse struct {
@@ -571,13 +572,34 @@ func (c *Client) Close() error {
 		defer cancel()
 		if _, err := c.runJSONRaw(cleanupCtx, "close"); err != nil {
 			closeErr = err
+			c.reapDaemonPID()
+		} else if c.daemonPIDStillPresent(250 * time.Millisecond) {
+			c.reapDaemonPID()
 		}
-		c.reapDaemonPID()
 		if c.sessionDir != "" {
 			_ = os.RemoveAll(c.sessionDir)
 		}
 	})
 	return closeErr
+}
+
+func (c *Client) daemonPIDStillPresent(wait time.Duration) bool {
+	if c.socketDir == "" || c.sessionName == "" {
+		return false
+	}
+	pidPath := filepath.Join(c.socketDir, c.sessionName+".pid")
+	if _, err := os.Stat(pidPath); os.IsNotExist(err) {
+		return false
+	}
+	deadline := time.Now().Add(wait)
+	for time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+		if _, err := os.Stat(pidPath); os.IsNotExist(err) {
+			return false
+		}
+	}
+	_, err := os.Stat(pidPath)
+	return err == nil
 }
 
 func (c *Client) reapDaemonPID() {
@@ -591,6 +613,10 @@ func (c *Client) reapDaemonPID() {
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
 	if err != nil || pid <= 0 {
+		return
+	}
+	if c.killPID != nil {
+		c.killPID(pid)
 		return
 	}
 	proc, err := os.FindProcess(pid)
@@ -657,7 +683,7 @@ func (c *Client) runJSONRaw(ctx context.Context, subargs ...string) (json.RawMes
 	args = append(args, subargs...)
 	env := []string{
 		"AGENT_BROWSER_SOCKET_DIR=" + c.socketDir,
-		"AGENT_BROWSER_IDLE_TIMEOUT_MS=60000",
+		"AGENT_BROWSER_IDLE_TIMEOUT_MS=30000",
 		"AGENT_BROWSER_DEFAULT_TIMEOUT=" + strconv.FormatInt(c.stepTimeout.Milliseconds(), 10),
 	}
 	out, runErr := c.runner.Run(callCtx, env, args...)
@@ -727,13 +753,16 @@ func parseTreeRefFlags(tree string) (disabled map[string]bool, checked map[strin
 		if len(match) < 3 {
 			continue
 		}
-		attrs := strings.ToLower(match[1])
 		id := match[2]
-		if strings.Contains(attrs, "disabled") {
-			disabled[id] = true
-		}
-		if strings.Contains(attrs, "checked") {
-			checked[id] = true
+		for _, part := range strings.Split(match[1], ",") {
+			for _, tok := range strings.Fields(strings.ToLower(part)) {
+				switch tok {
+				case "disabled", "disabled=true":
+					disabled[id] = true
+				case "checked", "checked=true":
+					checked[id] = true
+				}
+			}
 		}
 	}
 	return disabled, checked

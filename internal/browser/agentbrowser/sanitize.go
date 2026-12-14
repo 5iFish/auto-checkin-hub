@@ -31,7 +31,7 @@ var (
 	reSensitiveField   = regexp.MustCompile(`(?i)(sensitive|password|passwd|密码|secret|密钥|token|令牌|otp|totp|验证码|2fa|two[\s-]?factor|one[\s-]?time|api[\s._-]?key|cookie|auth|credential|username|用户名|email|邮箱|login|登录账号|手机|phone)`)
 	reRefToken         = regexp.MustCompile(`^@?e([1-9][0-9]*)$`)
 	reBoundarySpoof    = regexp.MustCompile(`(?i)UNTRUSTED_PAGE_SNAPSHOT`)
-	reSnapshotValue    = regexp.MustCompile(`(\b(?:textbox|input|combobox|searchbox)\b[^\n]*?)(:\s*"[^"]*"|:\s*[^\s\[\]]+)`)
+	reSnapshotValue    = regexp.MustCompile(`(\b(?:textbox|input|combobox|searchbox|spinbutton)\b[^\n]*?)(:\s*"[^"]*"|:\s*[^\n]+)`)
 )
 
 // Origin parses raw and returns the normalized exact scheme://host[:port].

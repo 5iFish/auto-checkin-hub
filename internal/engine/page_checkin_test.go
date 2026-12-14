@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 )
 
@@ -104,5 +105,71 @@ func TestRunnerHandlesStratifiedOutcomesAndEvidenceMetadata(t *testing.T) {
 				t.Fatalf("unexpected checkin logs: %+v err=%v", logs, err)
 			}
 		})
+	}
+}
+
+func TestSchedulerClearsPendingAndReschedulesAfterJobUnknown(t *testing.T) {
+	store := testEngineStore(t)
+	id := addTestAccount(t, store)
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	calls := make(chan struct{}, 1)
+	fake := fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
+		calls <- struct{}{}
+		return provider.CheckInResult{
+			Succeeded:       false,
+			Outcome:         provider.CheckInOutcomeUnknown,
+			EvidenceLevel:   provider.EvidenceNone,
+			EvidenceSummary: "no verified evidence",
+			Message:         "browser action completed without verified evidence",
+		}, nil
+	}}
+	runner := NewRunner(store, provider.NewRegistry(fake), RunnerOptions{Sleeper: noSleep, Random: noRandom})
+	defer runner.Close()
+	scheduler := NewScheduler(store, runner, config.ScheduleConfig{
+		CheckInAt:     "09:00",
+		JitterMinutes: 0,
+		Timezone:      "UTC",
+	}, SchedulerOptions{Now: func() time.Time { return now }, Random: noRandom})
+
+	if err := store.SetAccountPlannedAt(context.Background(), id, now.Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := scheduler.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-calls:
+	case <-time.After(time.Second):
+		t.Fatal("due account was not dispatched")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		jobs := runner.Jobs()
+		if len(jobs) > 0 && jobs[0].Status == JobUnknown {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	jobs := runner.Jobs()
+	if len(jobs) == 0 || jobs[0].Status != JobUnknown {
+		t.Fatalf("expected job status JobUnknown, got %+v", jobs)
+	}
+
+	// Next tick must treat JobUnknown as terminal, clear s.pending, and schedule next day.
+	if err := scheduler.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	scheduler.mu.Lock()
+	_, stillPending := scheduler.pending[id]
+	scheduler.mu.Unlock()
+	if stillPending {
+		t.Fatalf("scheduler kept account %d stuck in pending after JobUnknown", id)
+	}
+	account, err := store.GetAccount(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if account.PlannedAt == nil || !account.PlannedAt.After(now) {
+		t.Fatalf("expected next day planned_at after JobUnknown, got %+v", account.PlannedAt)
 	}
 }

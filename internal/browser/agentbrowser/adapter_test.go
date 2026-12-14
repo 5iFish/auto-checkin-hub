@@ -319,11 +319,32 @@ func TestBuildIsolatedEnvStripsHostProxyAndProfiles(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", "http://host-proxy:8080")
 	t.Setenv("AGENT_BROWSER_PROFILE", "/tmp/default-profile")
 	t.Setenv("AGENT_BROWSER_STATE", "/tmp/leaked-state.json")
+	t.Setenv("AGENT_BROWSER_ALLOWED_DOMAINS", "evil.test")
+	t.Setenv("AGENT_BROWSER_ACTION_POLICY", "/tmp/policy.json")
+	t.Setenv("AGENT_BROWSER_CONFIRM_ACTIONS", "true")
+	t.Setenv("AGENT_BROWSER_CONFIRM_INTERACTIVE", "true")
+	t.Setenv("AGENT_BROWSER_ENGINE", "playwright")
+	t.Setenv("AGENT_BROWSER_MAX_OUTPUT", "999999")
+	t.Setenv("AGENT_BROWSER_IGNORE_HTTPS_ERRORS", "1")
 	t.Setenv("AI_GATEWAY_API_KEY", "secret-gateway-key")
+	t.Setenv("AI_GATEWAY_CUSTOM_TOKEN", "secret-custom-gw")
 
 	env := buildIsolatedEnv([]string{"AGENT_BROWSER_SOCKET_DIR=/tmp/isolated-sock"})
 	joined := strings.Join(env, "\n")
-	for _, forbidden := range []string{"host-proxy", "default-profile", "leaked-state.json", "secret-gateway-key"} {
+	for _, forbidden := range []string{
+		"host-proxy",
+		"default-profile",
+		"leaked-state.json",
+		"evil.test",
+		"policy.json",
+		"AGENT_BROWSER_CONFIRM_ACTIONS",
+		"AGENT_BROWSER_CONFIRM_INTERACTIVE",
+		"AGENT_BROWSER_ENGINE",
+		"AGENT_BROWSER_MAX_OUTPUT",
+		"AGENT_BROWSER_IGNORE_HTTPS_ERRORS",
+		"secret-gateway-key",
+		"secret-custom-gw",
+	} {
 		if strings.Contains(joined, forbidden) {
 			t.Fatalf("isolated env leaked host setting %q", forbidden)
 		}
@@ -331,6 +352,163 @@ func TestBuildIsolatedEnvStripsHostProxyAndProfiles(t *testing.T) {
 	if !strings.Contains(joined, "AGENT_BROWSER_SOCKET_DIR=/tmp/isolated-sock") || !strings.Contains(joined, "NO_PROXY=127.0.0.1,localhost,::1") {
 		t.Fatalf("isolated env missing required overrides: %s", joined)
 	}
+}
+
+func TestSanitizeSnapshotRedactsUnquotedMultiWordAndSpinbutton(t *testing.T) {
+	raw := strings.Join([]string{
+		`- textbox "Memo" [ref=e2]: secret phrase with multiple words`,
+		`- spinbutton "OTP Code" [ref=e3]: 839201 backup digits`,
+		`- combobox "Search" [ref=e4]: sensitive multi word query`,
+		`- button "每日签到" [ref=e5]`,
+	}, "\n")
+	sanitized := SanitizeSnapshotText(raw, nil, 0)
+	for _, leaked := range []string{"secret", "phrase", "multiple", "words", "839201", "backup", "digits", "sensitive", "multi", "query"} {
+		if strings.Contains(sanitized, leaked) {
+			t.Fatalf("snapshot leaked unquoted input token %q in:\n%s", leaked, sanitized)
+		}
+	}
+	if !strings.Contains(sanitized, `button "每日签到" [ref=e5]`) {
+		t.Fatalf("non-input button line was unexpectedly altered:\n%s", sanitized)
+	}
+	if strings.Count(sanitized, `[REDACTED_INPUT]`) != 3 {
+		t.Fatalf("expected 3 redacted input values, got:\n%s", sanitized)
+	}
+}
+
+func TestParseTreeRefFlagsHandlesExplicitFalseValues(t *testing.T) {
+	tree := strings.Join([]string{
+		`- checkbox "Agree" [checked=false, ref=e1]`,
+		`- button "Daily Check-in" [disabled=false, ref=e2]`,
+		`- checkbox "Remember" [checked=true, ref=e3]`,
+		`- checkbox "Subscribed" [checked, ref=e4]`,
+		`- button "Already Checked In" [disabled, ref=e5]`,
+		`- button "Claimed" [disabled=true, ref=e6]`,
+	}, "\n")
+	disabled, checked := parseTreeRefFlags(tree)
+	if checked["e1"] {
+		t.Fatalf("checked=false must not be treated as checked=true")
+	}
+	if disabled["e2"] {
+		t.Fatalf("disabled=false must not be treated as disabled=true")
+	}
+	if !checked["e3"] || !checked["e4"] {
+		t.Fatalf("expected e3 and e4 to be checked=true, got %+v", checked)
+	}
+	if !disabled["e5"] || !disabled["e6"] {
+		t.Fatalf("expected e5 and e6 to be disabled=true, got %+v", disabled)
+	}
+}
+
+func TestCloseSkipsPIDKillOnCleanExitAndReapsOnFailureOrLingeringPID(t *testing.T) {
+	t.Run("clean close without lingering pid does not kill", func(t *testing.T) {
+		var killed []int
+		var seenEnv []string
+		runner := &fakeRunner{handler: func(args []string) ([]byte, error) {
+			sub := subcmdFromArgs(args)
+			switch {
+			case len(sub) == 1 && sub[0] == "tab":
+				return []byte(`{"success":true,"data":{"tabs":[{"active":true,"tabId":"t1","type":"page","url":"https://site.test/console"}]}}`), nil
+			case len(sub) == 2 && sub[0] == "get" && sub[1] == "url":
+				return []byte(`{"success":true,"data":{"url":"https://site.test/console"}}`), nil
+			default:
+				return []byte(`{"success":true,"data":{"closed":true}}`), nil
+			}
+		}}
+		client, err := Attach(context.Background(), AttachConfig{
+			CDPEndpoint:    "ws://127.0.0.1:9222/devtools/browser/id",
+			ExpectedURL:    "https://site.test/console",
+			AllowedOrigins: []string{"https://site.test"},
+			Runner:         runner,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client.killPID = func(pid int) { killed = append(killed, pid) }
+		if err := client.Close(); err != nil {
+			t.Fatalf("close failed: %v", err)
+		}
+		if len(killed) != 0 {
+			t.Fatalf("expected no PID kill on clean close, got %v", killed)
+		}
+		for _, env := range runner.envs {
+			seenEnv = append(seenEnv, env...)
+		}
+		if !strings.Contains(strings.Join(seenEnv, "\n"), "AGENT_BROWSER_IDLE_TIMEOUT_MS=30000") {
+			t.Fatalf("expected tightened idle timeout 30000ms, got %v", seenEnv)
+		}
+	})
+
+	t.Run("lingering pid after close is reaped", func(t *testing.T) {
+		var killed []int
+		runner := &fakeRunner{handler: func(args []string) ([]byte, error) {
+			sub := subcmdFromArgs(args)
+			switch {
+			case len(sub) == 1 && sub[0] == "tab":
+				return []byte(`{"success":true,"data":{"tabs":[{"active":true,"tabId":"t1","type":"page","url":"https://site.test/console"}]}}`), nil
+			case len(sub) == 2 && sub[0] == "get" && sub[1] == "url":
+				return []byte(`{"success":true,"data":{"url":"https://site.test/console"}}`), nil
+			default:
+				return []byte(`{"success":true,"data":{"closed":true}}`), nil
+			}
+		}}
+		client, err := Attach(context.Background(), AttachConfig{
+			CDPEndpoint:    "ws://127.0.0.1:9222/devtools/browser/id",
+			ExpectedURL:    "https://site.test/console",
+			AllowedOrigins: []string{"https://site.test"},
+			Runner:         runner,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pidPath := filepath.Join(client.socketDir, client.sessionName+".pid")
+		if err := os.WriteFile(pidPath, []byte("424242\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		client.killPID = func(pid int) { killed = append(killed, pid) }
+		if err := client.Close(); err != nil {
+			t.Fatalf("close failed: %v", err)
+		}
+		if len(killed) != 1 || killed[0] != 424242 {
+			t.Fatalf("expected lingering pid 424242 to be reaped, got %v", killed)
+		}
+	})
+
+	t.Run("failed close reaps pid", func(t *testing.T) {
+		var killed []int
+		runner := &fakeRunner{handler: func(args []string) ([]byte, error) {
+			sub := subcmdFromArgs(args)
+			switch {
+			case len(sub) == 1 && sub[0] == "tab":
+				return []byte(`{"success":true,"data":{"tabs":[{"active":true,"tabId":"t1","type":"page","url":"https://site.test/console"}]}}`), nil
+			case len(sub) == 2 && sub[0] == "get" && sub[1] == "url":
+				return []byte(`{"success":true,"data":{"url":"https://site.test/console"}}`), nil
+			case len(sub) == 1 && sub[0] == "close":
+				return nil, errors.New("daemon unresponsive")
+			default:
+				return []byte(`{"success":true,"data":{}}`), nil
+			}
+		}}
+		client, err := Attach(context.Background(), AttachConfig{
+			CDPEndpoint:    "ws://127.0.0.1:9222/devtools/browser/id",
+			ExpectedURL:    "https://site.test/console",
+			AllowedOrigins: []string{"https://site.test"},
+			Runner:         runner,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pidPath := filepath.Join(client.socketDir, client.sessionName+".pid")
+		if err := os.WriteFile(pidPath, []byte("515151\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		client.killPID = func(pid int) { killed = append(killed, pid) }
+		if err := client.Close(); err == nil {
+			t.Fatal("expected close error")
+		}
+		if len(killed) != 1 || killed[0] != 515151 {
+			t.Fatalf("expected pid 515151 to be reaped after failed close, got %v", killed)
+		}
+	})
 }
 
 func TestProbeMissingAndRealLocalBinary(t *testing.T) {
