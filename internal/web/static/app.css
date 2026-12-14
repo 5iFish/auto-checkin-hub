@@ -80,6 +80,7 @@ footer { display: flex; justify-content: space-between; gap: 12px; margin: 31px 
 .account-subtitle, .model-list { margin: 5px 0 0; color: var(--muted); font-size: 11px; }
 .account-status { flex: 0 0 auto; padding: 5px 9px; border-radius: 999px; color: #776b45; background: #f6f1dd; font-size: 10px; font-weight: 700; }
 .account-status.is-good { color: var(--green); background: var(--green-soft); }
+.account-status.is-warn { color: #8c5319; background: #fef3dc; }
 .account-status.is-error { color: #a83d2d; background: #fff0eb; }
 .account-facts { margin-top: 14px; color: #44524d; font-size: 12px; }
 .health-strip { display: grid; grid-template-columns: repeat(48, minmax(2px, 1fr)); gap: 3px; margin-top: 13px; }
@@ -97,6 +98,11 @@ footer { display: flex; justify-content: space-between; gap: 12px; margin: 31px 
 .editor-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 20px; }
 .field-wide { grid-column: 1 / -1; }
 .field[hidden] { display: none; }
+.field-hint { display: block; margin-top: 6px; color: var(--muted); font-size: 11px; line-height: 1.5; }
+.advanced-panel { padding: 12px 14px; border: 1px dashed #cbd7d0; border-radius: 10px; background: #f8fbf9; }
+.advanced-panel > summary { font-size: 12px; font-weight: 650; color: var(--green); }
+.advanced-grid { margin-top: 12px; }
+.trace-evidence { margin: 8px 0 6px; color: var(--green); font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
 .probe-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 35px; }
 .probe-row p { margin: 0; }
 .checkbox-field { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 12px; }

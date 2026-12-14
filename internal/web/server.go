@@ -11,13 +11,15 @@ import (
 	"os"
 	"os/exec"
 	"sort"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/go-rod/rod/lib/launcher"
-	"strings"
-	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/account"
 	"github.com/5iFish/auto-checkin-hub/internal/auth"
+	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/notify"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
@@ -37,13 +39,17 @@ type scheduleSettings struct {
 	Timezone      string `json:"timezone"`
 }
 type Server struct {
-	config        config.Config
-	store         *storage.Store
-	auth          *auth.Authenticator
-	providers     map[provider.SiteType]provider.SiteProvider
-	accounts      *account.Service
-	notifications *notify.Engine
-	version       string
+	config         config.Config
+	store          *storage.Store
+	auth           *auth.Authenticator
+	providers      map[provider.SiteType]provider.SiteProvider
+	accounts       *account.Service
+	notifications  *notify.Engine
+	version        string
+	diagMu         sync.Mutex
+	diagCached     agentbrowser.Diagnostic
+	diagCachedBin  string
+	diagCachedAt   time.Time
 }
 
 func New(cfg config.Config, store *storage.Store, authenticator *auth.Authenticator, providers []provider.SiteProvider) http.Handler {
@@ -134,8 +140,35 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 	}
 	return s.auth.Middleware(next)
 }
-func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+func (s *Server) agentBrowserDiagnostic(ctx context.Context) agentbrowser.Diagnostic {
+	bin := strings.TrimSpace(os.Getenv(agentbrowser.EnvBinary))
+	s.diagMu.Lock()
+	if !s.diagCachedAt.IsZero() && s.diagCachedBin == bin && time.Since(s.diagCachedAt) < 30*time.Second {
+		cached := s.diagCached
+		s.diagMu.Unlock()
+		return cached
+	}
+	s.diagMu.Unlock()
+
+	diag := agentbrowser.Probe(ctx, bin)
+	s.diagMu.Lock()
+	s.diagCached = diag
+	s.diagCachedBin = bin
+	s.diagCachedAt = time.Now()
+	s.diagMu.Unlock()
+	return diag
+}
+
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	diag := s.agentBrowserDiagnostic(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "ok",
+		"agent_browser": map[string]any{
+			"available": diag.Available,
+			"engine":    diag.Engine,
+			"version":   diag.Version,
+		},
+	})
 }
 
 type loginRequest struct {
@@ -195,7 +228,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, settings)
 }
-func (s *Server) systemInfo(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) systemInfo(w http.ResponseWriter, r *http.Request) {
 	types := make([]string, 0, len(s.providers))
 	caps := make(map[string]provider.SiteCapabilities, len(s.providers))
 	for site, p := range s.providers {
@@ -203,19 +236,32 @@ func (s *Server) systemInfo(w http.ResponseWriter, _ *http.Request) {
 		caps[string(site)] = p.Capabilities()
 	}
 	sort.Strings(types)
-	status := "未找到本地浏览器；可配置外部 CDP"
-	if os.Getenv("ACH_BROWSER_CDP_URL") != "" {
-		status = "外部 CDP 已配置（连接将在任务执行时验证）"
+	sharedCDP := os.Getenv("ACH_BROWSER_CDP_URL") != ""
+	status := "未找到本地浏览器；请安装 Chromium 或配置 ACH_BROWSER_BIN"
+	if sharedCDP {
+		status = "外部共享 CDP 已配置（仅限非 agent-browser 确定性操作；页面签到需每任务专用本地 Chromium）"
 	} else if bin := os.Getenv("ACH_BROWSER_BIN"); bin != "" {
 		if _, err := exec.LookPath(bin); err == nil {
-			status = "本地浏览器已配置"
+			status = "本地专用 Chromium 已配置"
 		} else {
 			status = "配置的浏览器不可执行"
 		}
 	} else if _, ok := launcher.LookPath(); ok {
-		status = "已检测到本地浏览器"
+		status = "已检测到本地 Chromium（每任务专用隔离进程）"
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"version": s.version, "providers": types, "capabilities": caps, "browser": map[string]any{"status": status, "screenshots_enabled": os.Getenv("ACH_BROWSER_SAVE_SCREENSHOTS") == "true"}})
+	diag := s.agentBrowserDiagnostic(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":       s.version,
+		"providers":     types,
+		"capabilities":  caps,
+		"agent_browser": diag,
+		"browser": map[string]any{
+			"status":              status,
+			"engine":              diag.Engine,
+			"shared_cdp":          sharedCDP,
+			"screenshots_enabled": os.Getenv("ACH_BROWSER_SAVE_SCREENSHOTS") == "true",
+		},
+	})
 }
 func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
 	if s.accounts == nil {

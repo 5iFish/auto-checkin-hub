@@ -3,6 +3,7 @@ package browser
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image/png"
 	"math"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/llm"
 	"github.com/go-rod/rod/lib/launcher"
 )
@@ -70,15 +72,15 @@ func TestParseMarksAndBezier(t *testing.T) {
 }
 
 func TestMaskScriptDefensiveSelectors(t *testing.T) {
-	for _, required := range []string{"input,textarea", "one-time-code", "shadowRoot", "IFRAME", "secrets.some", "background:#111", "pointer-events:none"} {
-		if !strings.Contains(snapshotScript, required) {
+	for _, required := range []string{"input,textarea", "contenteditable", "one-time-code", "shadowRoot", "IFRAME", "secrets.some", "background:#111", "pointer-events:none"} {
+		if !strings.Contains(maskOverlayScript, required) {
 			t.Errorf("遮罩缺少 %s", required)
 		}
 	}
-	if strings.Contains(snapshotScript, "e.value") {
-		t.Fatal("截图标注读取了表单值")
+	if strings.Contains(maskOverlayScript, "e.value") {
+		t.Fatal("遮罩脚本读取了表单值")
 	}
-	if !strings.Contains(typeScript, "password|secret|token|otp|totp") || !strings.Contains(fillScript, "location.origin") {
+	if !strings.Contains(fillScript, "location.origin") {
 		t.Fatal("本地凭据防线缺失")
 	}
 }
@@ -91,25 +93,25 @@ func TestMissingBrowserReturnsError(t *testing.T) {
 	}
 }
 
-// 可选的真实浏览器测试仅访问本地 httptest 页面，不需要外部服务或密钥。
-func TestRodLocalSmoke(t *testing.T) {
+func TestMissingAgentBrowserFailsClosedWithoutRodFallback(t *testing.T) {
 	bin, found := launcher.LookPath()
 	if !found {
 		t.Skip("没有系统 Chrome/Chromium/Edge")
 	}
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/check" {
-			fmt.Fprint(w, `{"success":true}`)
-			return
-		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprint(w, `<html><body><input type="password" value="local-secret" style="position:absolute;left:50px;top:50px;width:200px;height:40px"><button style="position:absolute;left:100px;top:150px" onclick="fetch('/check').then(()=>this.id='done')">签到</button><div id="host"></div><script>document.querySelector('#host').attachShadow({mode:'open'}).innerHTML='<button style="position:absolute;left:100px;top:220px">Continue</button>'</script></body></html>`)
+		fmt.Fprint(w, `<html><body><button>立即签到</button></body></html>`)
 	}))
 	defer site.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	m := NewManager(Config{DataDir: t.TempDir(), Binary: bin})
-	session, err := m.Open(ctx, OpenOptions{ProfileKey: "smoke", AllowedOrigins: []string{site.URL}, SensitiveValues: []string{"local-secret"}})
+	m := NewManager(Config{
+		DataDir:         t.TempDir(),
+		Binary:          bin,
+		Stealth:         true,
+		AgentBrowserBin: filepath.Join(t.TempDir(), "missing-agent-browser"),
+	})
+	session, err := m.Open(ctx, OpenOptions{ProfileKey: "missing-ab", AllowedOrigins: []string{site.URL}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,13 +119,63 @@ func TestRodLocalSmoke(t *testing.T) {
 	if err := session.Navigate(ctx, site.URL); err != nil {
 		t.Fatal(err)
 	}
-	goal := Goal{Kind: "browser_action", ResponseURL: site.URL + "/check", ResponseSuccessKey: "success"}
+	if _, err := session.Snapshot(ctx); !errors.Is(err, agentbrowser.ErrUnavailable) {
+		t.Fatalf("expected fail-closed agentbrowser.ErrUnavailable on Snapshot, got %v", err)
+	}
+	if err := session.Execute(ctx, llm.Decision{Action: llm.ActionClick, X: 10, Y: 10}); !errors.Is(err, agentbrowser.ErrUnavailable) {
+		t.Fatalf("expected fail-closed agentbrowser.ErrUnavailable on Execute, got %v", err)
+	}
+}
+
+// 真实浏览器 + agent-browser 集成冒烟测试（验证隐私遮罩、click_ref 触发 Tier 1 网络证据及 Cloudflare Stealth 兼容性）。
+func TestRodAgentBrowserLocalSmokeAndStealthCompatibility(t *testing.T) {
+	bin, found := launcher.LookPath()
+	if !found {
+		t.Skip("没有系统 Chrome/Chromium/Edge")
+	}
+	if _, err := agentbrowser.ResolveBinary(""); err != nil {
+		t.Skip("没有本机 agent-browser CLI")
+	}
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/user/checkin" && r.Method == http.MethodPost {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"success":true,"data":{"quota_awarded":500}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprint(w, `<html><body>
+			<input type="password" value="local-secret" style="position:absolute;left:50px;top:50px;width:200px;height:40px">
+			<button id="btn" style="position:absolute;left:100px;top:150px" onclick="fetch('/api/user/checkin',{method:'POST'}).then(()=>{this.textContent='今日已签到';this.disabled=true;})">立即签到</button>
+		</body></html>`)
+	}))
+	defer site.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	m := NewManager(Config{DataDir: t.TempDir(), Binary: bin, Stealth: true})
+	session, err := m.Open(ctx, OpenOptions{
+		ProfileKey:      "smoke-ab",
+		AllowedOrigins:  []string{site.URL},
+		SensitiveValues: []string{"local-secret"},
+		Goal:            Goal{Kind: "browser_action"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if err := session.Navigate(ctx, site.URL); err != nil {
+		t.Fatal(err)
+	}
+	// 无 ResponseURL，仅凭 checkin_page_path 自动分层验证！
+	goal := Goal{Kind: "browser_action"}
 	if _, err := session.Observe(ctx, goal); err != nil {
 		t.Fatal(err)
 	}
 	shot, err := session.Snapshot(ctx)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if shot.Engine != agentbrowser.EngineName {
+		t.Fatalf("expected engine %q, got %q", agentbrowser.EngineName, shot.Engine)
 	}
 	img, err := png.Decode(bytes.NewReader(shot.Image))
 	if err != nil {
@@ -133,33 +185,55 @@ func TestRodLocalSmoke(t *testing.T) {
 	if r > 0x2000 || g > 0x2000 || b > 0x2000 {
 		t.Fatal("密码区域没有被遮罩")
 	}
-	id := 0
-	shadow := false
-	for _, mark := range shot.Marks {
-		if mark.Text == "签到" {
-			id = mark.ID
-		}
-		if mark.Text == "continue" {
-			shadow = true
+	refID := ""
+	for _, ref := range shot.Refs {
+		if strings.Contains(ref.Name, "立即签到") {
+			refID = ref.ID
+			break
 		}
 	}
-	if id == 0 || !shadow {
-		t.Fatalf("SoM/Shadow DOM 标注失败: %+v", shot.Marks)
+	if refID == "" {
+		t.Fatalf("agent-browser snapshot -i 未找到签到按钮 ref: %+v", shot.Refs)
 	}
-	if err := session.Execute(ctx, llm.Decision{Action: llm.ActionClickMark, MarkID: id}); err != nil {
+	if err := session.Execute(ctx, llm.Decision{Action: llm.ActionClickRef, Ref: "@" + refID}); err != nil {
 		t.Fatal(err)
 	}
+	// 复用旧 @eN 必须被拒绝（未重新 snapshot）。
+	if err := session.Execute(ctx, llm.Decision{Action: llm.ActionClickRef, Ref: "@" + refID}); !errors.Is(err, agentbrowser.ErrStaleRef) {
+		t.Fatalf("reusing stale ref must fail with ErrStaleRef, got %v", err)
+	}
+	// 验证 Tier 1 自动网络证据命中！
+	completed := false
 	for i := 0; i < 30; i++ {
 		state, err := session.Observe(ctx, goal)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if state.Completed {
-			return
+		if state.Completed && state.EvidenceLevel == "network" {
+			completed = true
+			break
 		}
 		if err := Sleep(ctx, 50*time.Millisecond); err != nil {
 			t.Fatal(err)
 		}
 	}
-	t.Fatal("未观测到本地签到成功网络响应")
+	if !completed {
+		t.Fatal("未观测到 Tier 1 自动签到成功网络响应")
+	}
+	// Cloudflare Stealth 兼容性核验：agent-browser 通过 --cdp 附着执行 snapshot/screenshot/click 后，
+	// 严禁破坏 navigator.webdriver、非 HeadlessChrome UA 与视口尺寸。
+	rs := session.(*rodSession)
+	res, err := rs.page.Context(ctx).Eval(`() => ({webdriver: navigator.webdriver, ua: navigator.userAgent, width: innerWidth, height: innerHeight})`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Value.Get("webdriver").Bool() {
+		t.Fatal("agent-browser CDP attach broke navigator.webdriver stealth (got true)")
+	}
+	if strings.Contains(res.Value.Get("ua").Str(), "HeadlessChrome") {
+		t.Fatalf("agent-browser CDP attach leaked HeadlessChrome UA: %q", res.Value.Get("ua").Str())
+	}
+	if res.Value.Get("width").Int() != 1280 || res.Value.Get("height").Int() != 900 {
+		t.Fatalf("agent-browser CDP attach altered viewport: %dx%d", res.Value.Get("width").Int(), res.Value.Get("height").Int())
+	}
 }

@@ -207,34 +207,152 @@ func sameLocalDay(value string, now time.Time, timezone string) bool {
 }
 
 func (p *Provider) checkInByBrowserAction(ctx context.Context, session provider.Session) (provider.CheckInResult, error) {
-	if err := p.ensureSession(ctx, session); err != nil {
-		return provider.CheckInResult{}, err
-	}
 	solution, solved := provider.ChallengeFromContext(ctx)
-	solved = solved && solution.ActionCompleted
 	baseline, parseErr := strconv.ParseInt(credentialsValue(session, "browser_action_baseline"), 10, 64)
 	at, _ := time.Parse(time.RFC3339, credentialsValue(session, "browser_action_baseline_at"))
-	if !solved || parseErr != nil || at.IsZero() || time.Since(at) > 10*time.Minute {
-		before, err := p.GetProfile(ctx, session)
-		if err != nil {
+	hasBaseline := parseErr == nil && !at.IsZero() && time.Since(at) <= 10*time.Minute
+
+	if solved && (solution.ActionCompleted || solution.ActionExecuted || solution.ActionOutcome != "") {
+		return p.reconcileBrowserAction(ctx, session, solution, baseline, hasBaseline)
+	}
+
+	// Capture optional Tier 3 allowance baseline before opening the check-in page.
+	// Propagate WAF/OAuth challenges first; if the session expired on an account
+	// with browser-capable credentials, still open the check-in page so the
+	// browser session can handle login redirect and verify via Tier 1 / Tier 2.
+	if err := p.ensureSession(ctx, session); err != nil {
+		if errors.Is(err, provider.ErrChallengeRequired) || !canReloginInBrowser(session) {
 			return provider.CheckInResult{}, err
 		}
-		session.Credentials["browser_action_baseline"] = []byte(strconv.FormatInt(profileTotal(before), 10))
-		session.Credentials["browser_action_baseline_at"] = []byte(time.Now().UTC().Format(time.RFC3339))
-		target := strings.TrimRight(session.Account.BaseURL, "/")
-		if path := credentialsValue(session, "checkin_page_path"); path != "" {
-			if !validCheckinPath(path) {
-				return provider.CheckInResult{}, errors.New("invalid check-in page path")
+		delete(session.Credentials, "browser_action_baseline")
+		delete(session.Credentials, "browser_action_baseline_at")
+	} else {
+		before, err := p.GetProfile(ctx, session)
+		if err != nil {
+			if errors.Is(err, provider.ErrChallengeRequired) || !canReloginInBrowser(session) {
+				return provider.CheckInResult{}, err
 			}
-			target += path
+			delete(session.Credentials, "browser_action_baseline")
+			delete(session.Credentials, "browser_action_baseline_at")
+		} else {
+			session.Credentials["browser_action_baseline"] = []byte(strconv.FormatInt(profileTotal(before), 10))
+			session.Credentials["browser_action_baseline_at"] = []byte(time.Now().UTC().Format(time.RFC3339))
 		}
-		challenge := newChallenge(target, provider.ChallengeUnknown, nil, "打开账号页面，完成验证并点击每日签到或领取福利按钮，然后核验额度增加。")
-		challenge.Challenge.Metadata = map[string]string{"action": "browser_action", "verification": "profile_allowance_increase", "baseline": strconv.FormatInt(profileTotal(before), 10), "checkin_path": credentialsValue(session, "checkin_path")}
-		return provider.CheckInResult{}, challenge
 	}
-	after, err := p.GetProfile(ctx, session)
-	if err != nil {
-		return provider.CheckInResult{}, err
+
+	path := strings.TrimSpace(credentialsValue(session, "checkin_page_path"))
+	if path == "" {
+		path = "/dashboard"
 	}
-	return verifiedAllowance(provider.AccountProfile{Quota: baseline}, after, "browser action"), nil
+	if !validCheckinPath(path) {
+		return provider.CheckInResult{}, errors.New("invalid check-in page path")
+	}
+	target := strings.TrimRight(session.Account.BaseURL, "/") + path
+	challenge := newChallenge(target, provider.ChallengeUnknown, nil, "打开账号页面，完成验证并点击每日签到或领取福利按钮，然后按分层证据核验结果。")
+	challenge.Challenge.Metadata = map[string]string{
+		"action":       "browser_action",
+		"verification": "stratified_evidence",
+		"baseline":     credentialsValue(session, "browser_action_baseline"),
+		"checkin_path": credentialsValue(session, "checkin_path"),
+	}
+	return provider.CheckInResult{}, challenge
+}
+
+func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.Session, solution provider.ChallengeSolution, baseline int64, hasBaseline bool) (provider.CheckInResult, error) {
+	now := time.Now().UTC()
+	var delta int64
+	var deltaKnown bool
+	if hasBaseline {
+		if after, err := p.GetProfile(ctx, session); err == nil {
+			delta = profileTotal(after) - baseline
+			deltaKnown = true
+		}
+	}
+
+	// Tier 1 / Tier 2 verified already checked in.
+	if solution.ActionOutcome == provider.CheckInOutcomeAlreadyCheckedIn {
+		level := solution.EvidenceLevel
+		if level == "" {
+			level = provider.EvidenceDOMState
+		}
+		return provider.CheckInResult{
+			Succeeded:       true,
+			Outcome:         provider.CheckInOutcomeAlreadyCheckedIn,
+			EvidenceLevel:   level,
+			EvidenceSummary: solution.EvidenceSummary,
+			Message:         "already checked in today",
+			CheckedAt:       now,
+		}, nil
+	}
+
+	// Tier 1 (network) or Tier 2 (dom_state) verified success — works even when
+	// balance/subscription allowance does not change immediately.
+	if solution.ActionOutcome == provider.CheckInOutcomeSucceeded &&
+		(solution.EvidenceLevel == provider.EvidenceNetwork || solution.EvidenceLevel == provider.EvidenceDOMState) {
+		reward := ""
+		if deltaKnown && delta > 0 {
+			reward = moneyString(delta)
+		}
+		return provider.CheckInResult{
+			Succeeded:       true,
+			Outcome:         provider.CheckInOutcomeSucceeded,
+			EvidenceLevel:   solution.EvidenceLevel,
+			EvidenceSummary: solution.EvidenceSummary,
+			Message:         "browser action check-in succeeded",
+			Reward:          reward,
+			CheckedAt:       now,
+		}, nil
+	}
+
+	if solution.ActionOutcome == provider.CheckInOutcomeFailed {
+		return provider.CheckInResult{
+			Succeeded:       false,
+			Outcome:         provider.CheckInOutcomeFailed,
+			EvidenceLevel:   provider.EvidenceNone,
+			EvidenceSummary: solution.EvidenceSummary,
+			Message:         "browser action check-in failed",
+			CheckedAt:       now,
+		}, nil
+	}
+
+	// Tier 3 (auxiliary quota/subscription allowance delta).
+	if deltaKnown && delta > 0 {
+		return provider.CheckInResult{
+			Succeeded:       true,
+			Outcome:         provider.CheckInOutcomeSucceeded,
+			EvidenceLevel:   provider.EvidenceQuotaDelta,
+			EvidenceSummary: "allowance increased after browser check-in action",
+			Message:         "browser action check-in succeeded",
+			Reward:          moneyString(delta),
+			CheckedAt:       now,
+		}, nil
+	}
+
+	summary := solution.EvidenceSummary
+	if summary == "" {
+		summary = "no verified network, DOM state, or allowance increase evidence observed"
+	}
+	return provider.CheckInResult{
+		Succeeded:       false,
+		Outcome:         provider.CheckInOutcomeUnknown,
+		EvidenceLevel:   provider.EvidenceNone,
+		EvidenceSummary: summary,
+		Message:         "browser action completed but no verified check-in evidence was observed",
+		CheckedAt:       now,
+	}, nil
+}
+
+func canReloginInBrowser(session provider.Session) bool {
+	mode := credentialsValue(session, "auth_mode")
+	switch mode {
+	case "password":
+		return (credentialsValue(session, "email") != "" || credentialsValue(session, "username") != "") && credentialsValue(session, "password") != ""
+	case "oauth":
+		return credentialsValue(session, "oauth_provider") != "" &&
+			(credentialsValue(session, "oauth_cookie") != "" || (credentialsValue(session, "oauth_username") != "" && credentialsValue(session, "oauth_password") != ""))
+	case "cookie":
+		return credentialsValue(session, "cookie") != ""
+	default:
+		return false
+	}
 }

@@ -1,0 +1,135 @@
+package sub2api
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/5iFish/auto-checkin-hub/internal/provider"
+)
+
+func TestSub2APIBrowserActionMinimalPathStratifiedEvidence(t *testing.T) {
+	tests := []struct {
+		name          string
+		balanceAfter  float64
+		solution      provider.ChallengeSolution
+		wantSucceeded bool
+		wantOutcome   provider.CheckInOutcome
+		wantEvidence  provider.EvidenceLevel
+	}{
+		{
+			name:         "Tier 1 network succeeds without balance delta",
+			balanceAfter: 1.0,
+			solution: provider.ChallengeSolution{
+				ActionCompleted: true,
+				ActionExecuted:  true,
+				ActionOutcome:   provider.CheckInOutcomeSucceeded,
+				EvidenceLevel:   provider.EvidenceNetwork,
+				EvidenceSummary: "network POST /api/v1/user/checkin (200)",
+			},
+			wantSucceeded: true,
+			wantOutcome:   provider.CheckInOutcomeSucceeded,
+			wantEvidence:  provider.EvidenceNetwork,
+		},
+		{
+			name:         "Tier 2 DOM state succeeds without balance delta",
+			balanceAfter: 1.0,
+			solution: provider.ChallengeSolution{
+				ActionCompleted: true,
+				ActionExecuted:  true,
+				ActionOutcome:   provider.CheckInOutcomeSucceeded,
+				EvidenceLevel:   provider.EvidenceDOMState,
+				EvidenceSummary: "check-in button disabled",
+			},
+			wantSucceeded: true,
+			wantOutcome:   provider.CheckInOutcomeSucceeded,
+			wantEvidence:  provider.EvidenceDOMState,
+		},
+		{
+			name:         "Tier 2 already checked in",
+			balanceAfter: 1.0,
+			solution: provider.ChallengeSolution{
+				ActionCompleted: true,
+				ActionOutcome:   provider.CheckInOutcomeAlreadyCheckedIn,
+				EvidenceLevel:   provider.EvidenceDOMState,
+				EvidenceSummary: "already checked in",
+			},
+			wantSucceeded: true,
+			wantOutcome:   provider.CheckInOutcomeAlreadyCheckedIn,
+			wantEvidence:  provider.EvidenceDOMState,
+		},
+		{
+			name:         "Tier 3 balance increase confirms unknown outcome",
+			balanceAfter: 2.5,
+			solution: provider.ChallengeSolution{
+				ActionCompleted: false,
+				ActionExecuted:  true,
+				ActionOutcome:   provider.CheckInOutcomeUnknown,
+				EvidenceLevel:   provider.EvidenceNone,
+			},
+			wantSucceeded: true,
+			wantOutcome:   provider.CheckInOutcomeSucceeded,
+			wantEvidence:  provider.EvidenceQuotaDelta,
+		},
+		{
+			name:         "no Tier 1/2/3 evidence yields unknown",
+			balanceAfter: 1.0,
+			solution: provider.ChallengeSolution{
+				ActionCompleted: false,
+				ActionExecuted:  true,
+				ActionOutcome:   provider.CheckInOutcomeUnknown,
+				EvidenceLevel:   provider.EvidenceNone,
+			},
+			wantSucceeded: false,
+			wantOutcome:   provider.CheckInOutcomeUnknown,
+			wantEvidence:  provider.EvidenceNone,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			afterPhase := false
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/auth/me":
+					bal := 1.0
+					if afterPhase {
+						bal = tc.balanceAfter
+					}
+					reply(w, map[string]any{"id": 1, "balance": bal})
+				case "/api/v1/subscriptions/summary":
+					reply(w, map[string]any{"subscriptions": []any{}})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			p := New(server.Client())
+			// Minimal config: ONLY checkin_page_path!
+			session := testSession(server.URL, provider.Credentials{
+				"access_token":      []byte("tok"),
+				"checkin_mode":      []byte("browser_action"),
+				"checkin_page_path": []byte("/dashboard"),
+			})
+
+			_, err := p.CheckIn(context.Background(), session)
+			var challenge *ChallengeError
+			if !errors.As(err, &challenge) || challenge.Challenge.URL != server.URL+"/dashboard" || challenge.Challenge.Metadata["action"] != "browser_action" {
+				t.Fatalf("expected browser_action challenge targeting /dashboard, got %v", err)
+			}
+
+			afterPhase = true
+			ctx := provider.ContextWithChallenge(context.Background(), tc.solution)
+			res, err := p.CheckIn(ctx, session)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if res.Succeeded != tc.wantSucceeded || res.Outcome != tc.wantOutcome || res.EvidenceLevel != tc.wantEvidence {
+				t.Fatalf("got %+v, want succeeded=%v outcome=%q evidence=%q", res, tc.wantSucceeded, tc.wantOutcome, tc.wantEvidence)
+			}
+		})
+	}
+}

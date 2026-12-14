@@ -2,6 +2,7 @@ package browser
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/llm"
 	"github.com/go-rod/rod/lib/launcher"
 )
@@ -103,27 +105,33 @@ func TestRodLocalLoginOAuthAndActionGuards(t *testing.T) {
 	if !foundSession {
 		t.Fatal("缺少轮换 Cookie")
 	}
-	shot, err := session.Snapshot(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	search := 0
-	for _, mark := range shot.Marks {
-		if mark.Tag == "input" {
-			search = mark.ID
+	if _, err := agentbrowser.ResolveBinary(""); err == nil {
+		shot, err := session.Snapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if err := session.Execute(ctx, llm.Decision{Action: llm.ActionType, MarkID: search, Text: "search word"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := session.Execute(ctx, llm.Decision{Action: llm.ActionClick, X: 500, Y: 500}); err != nil {
-		t.Fatal(err)
-	}
-	if err := session.Execute(ctx, llm.Decision{Action: llm.ActionDrag, X: 500, Y: 500, X2: 550, Y2: 550}); err != nil {
-		t.Fatal(err)
-	}
-	if err := session.Execute(ctx, llm.Decision{Action: llm.ActionWait, WaitMS: 1}); err != nil {
-		t.Fatal(err)
+		searchRef := ""
+		for _, ref := range shot.Refs {
+			if ref.Role == "textbox" || ref.Role == "input" || ref.Role == "searchbox" {
+				searchRef = ref.ID
+				break
+			}
+		}
+		if searchRef == "" {
+			t.Fatalf("expected textbox ref in agent-browser snapshot: %+v", shot.Refs)
+		}
+		if err := session.Execute(ctx, llm.Decision{Action: llm.ActionFill, Ref: "@" + searchRef, Text: "search word"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := session.Execute(ctx, llm.Decision{Action: llm.ActionClick, X: 500, Y: 500}); err != nil {
+			t.Fatal(err)
+		}
+		if err := session.Execute(ctx, llm.Decision{Action: llm.ActionDrag, X: 500, Y: 500, X2: 550, Y2: 550}); err != nil {
+			t.Fatal(err)
+		}
+		if err := session.Execute(ctx, llm.Decision{Action: llm.ActionWait, WaitMS: 1}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := session.Navigate(ctx, "https://not-allowed.test"); err == nil {
 		t.Fatal("允许未授权导航")
@@ -199,6 +207,13 @@ func TestRodRemoteContextIsolation(t *testing.T) {
 	defer b.Close()
 	if err := a.SetCookies(ctx, []Cookie{{Name: "only-a", Value: "secret", Domain: "127.0.0.1", Path: "/"}}); err != nil {
 		t.Fatal(err)
+	}
+	// 共享远程 CDP 模式下涉及 agent-browser 必须 fail-closed，严禁靠 tab 序号猜测页面防止跨账号串号。
+	if _, err := a.Snapshot(ctx); !errors.Is(err, agentbrowser.ErrSharedCDPUnsupported) {
+		t.Fatalf("shared remote CDP Snapshot must fail closed with ErrSharedCDPUnsupported, got %v", err)
+	}
+	if err := a.Execute(ctx, llm.Decision{Action: llm.ActionClick, X: 10, Y: 10}); !errors.Is(err, agentbrowser.ErrSharedCDPUnsupported) {
+		t.Fatalf("shared remote CDP Execute must fail closed with ErrSharedCDPUnsupported, got %v", err)
 	}
 	cs, err := b.Cookies(ctx, []string{"http://127.0.0.1"})
 	if err != nil {

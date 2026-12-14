@@ -128,21 +128,27 @@ func StoreResolver(store *storage.Store) func(context.Context, provider.Challeng
 		}
 		switch request.Metadata["action"] {
 		case "browser_action":
-			path := text["checkin_path"]
-			if path == "" {
-				path = "/api/v1/user/checkin"
-				if request.Site == provider.SiteNewAPI {
-					path = "/api/user/checkin"
-				}
-			}
-			if !safeRelativePath(path) {
-				return Access{}, errors.New("stored check-in path is invalid")
-			}
-			endpoint, err := url.Parse(strings.TrimRight(account.BaseURL, "/") + path)
+			responseURL, err := resolveOptionalResponseURL(account.BaseURL, siteOrigin, text["checkin_response_url"], text["checkin_path"])
 			if err != nil {
 				return Access{}, err
 			}
-			access.Goal = browser.Goal{Kind: "browser_action", ResponseURL: endpoint.String(), ResponseSuccessKey: "success", SuccessSelector: text["challenge_success_selector"], ChallengeSelector: text["challenge_selector"]}
+			responseKey := strings.TrimSpace(text["checkin_response_success_key"])
+			if responseURL != "" && responseKey == "" {
+				responseKey = "success"
+			}
+			successSelector := strings.TrimSpace(text["checkin_success_selector"])
+			if successSelector == "" {
+				successSelector = strings.TrimSpace(text["challenge_success_selector"])
+			}
+			alreadySelector := strings.TrimSpace(text["checkin_already_selector"])
+			access.Goal = browser.Goal{
+				Kind:               "browser_action",
+				ResponseURL:        responseURL,
+				ResponseSuccessKey: responseKey,
+				SuccessSelector:    successSelector,
+				AlreadySelector:    alreadySelector,
+				ChallengeSelector:  text["challenge_selector"],
+			}
 		case "oauth":
 			if access.OAuthOrigin == "" || request.Metadata["provider"] != access.OAuthProvider {
 				return Access{}, errors.New("OAuth provider does not match stored account configuration")
@@ -372,4 +378,28 @@ func safeRelativePath(path string) bool {
 	}
 	u, err := url.Parse(path)
 	return err == nil && u.Host == "" && u.Scheme == "" && u.Fragment == "" && !strings.Contains(u.Path, "..")
+}
+
+func resolveOptionalResponseURL(baseURL, siteOrigin, responseURL, legacyPath string) (string, error) {
+	raw := strings.TrimSpace(responseURL)
+	if raw == "" {
+		raw = strings.TrimSpace(legacyPath)
+	}
+	if raw == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(raw, "/") {
+		if !safeRelativePath(raw) {
+			return "", errors.New("stored check-in response path is invalid")
+		}
+		endpoint, err := url.Parse(strings.TrimRight(baseURL, "/") + raw)
+		if err != nil {
+			return "", err
+		}
+		return endpoint.String(), nil
+	}
+	if !browser.AllowedURL(raw, []string{siteOrigin}) {
+		return "", errors.New("stored check-in response URL is outside the account origin")
+	}
+	return raw, nil
 }

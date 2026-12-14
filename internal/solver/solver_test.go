@@ -298,20 +298,23 @@ func TestFalseDoneIsNotSuccessAndBudgetBound(t *testing.T) {
 	}
 }
 
-func TestBrowserActionRequiresResponseAndCancellation(t *testing.T) {
+func TestBrowserActionOptionalResponseOriginGuardAndCancellation(t *testing.T) {
 	session := &fakeSession{}
 	factory := &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}
 	a := baseAccess(0, "browser_action")
+	// 跨源 ResponseURL 仍必须被拒绝。
+	a.Goal.ResponseURL = "https://evil.test/check"
 	s := makeSolver(t, factory, nil, nil, a, nil)
-	if _, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test"}); err == nil {
-		t.Fatal("网页签到未要求响应确认")
+	if _, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test/console"}); err == nil {
+		t.Fatal("网页签到接受了跨源响应 URL")
 	}
-	a.Goal.ResponseURL = "https://site.test/check"
-	a.Goal.ResponseSuccessKey = "success"
+	// 未配置 ResponseURL 同样合法（最小配置仅需 checkin_page_path），并正确响应取消。
+	a.Goal.ResponseURL = ""
+	a.Goal.ResponseSuccessKey = ""
 	s = makeSolver(t, factory, nil, nil, a, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := s.Solve(ctx, provider.ChallengeRequest{URL: "https://site.test"}); !errors.Is(err, context.Canceled) {
+	if _, err := s.Solve(ctx, provider.ChallengeRequest{URL: "https://site.test/console"}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("%v", err)
 	}
 }

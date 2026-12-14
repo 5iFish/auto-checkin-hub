@@ -1,0 +1,172 @@
+package newapi
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/5iFish/auto-checkin-hub/internal/provider"
+)
+
+func TestNewAPIBrowserActionMinimalPathStratifiedEvidence(t *testing.T) {
+	tests := []struct {
+		name          string
+		quotaAfter    int64
+		solution      provider.ChallengeSolution
+		wantSucceeded bool
+		wantOutcome   provider.CheckInOutcome
+		wantEvidence  provider.EvidenceLevel
+		wantReward    string
+	}{
+		{
+			name:       "Tier 1 network succeeds even without quota increase",
+			quotaAfter: 1000,
+			solution: provider.ChallengeSolution{
+				ActionCompleted: true,
+				ActionExecuted:  true,
+				ActionOutcome:   provider.CheckInOutcomeSucceeded,
+				EvidenceLevel:   provider.EvidenceNetwork,
+				EvidenceSummary: "network POST /api/user/checkin (200)",
+			},
+			wantSucceeded: true,
+			wantOutcome:   provider.CheckInOutcomeSucceeded,
+			wantEvidence:  provider.EvidenceNetwork,
+		},
+		{
+			name:       "Tier 2 DOM state succeeds without quota increase",
+			quotaAfter: 1000,
+			solution: provider.ChallengeSolution{
+				ActionCompleted: true,
+				ActionExecuted:  true,
+				ActionOutcome:   provider.CheckInOutcomeSucceeded,
+				EvidenceLevel:   provider.EvidenceDOMState,
+				EvidenceSummary: "button transitioned to checked-in",
+			},
+			wantSucceeded: true,
+			wantOutcome:   provider.CheckInOutcomeSucceeded,
+			wantEvidence:  provider.EvidenceDOMState,
+		},
+		{
+			name:       "Tier 2 DOM state attaches Tier 3 reward bonus when quota increases",
+			quotaAfter: 501000,
+			solution: provider.ChallengeSolution{
+				ActionCompleted: true,
+				ActionExecuted:  true,
+				ActionOutcome:   provider.CheckInOutcomeSucceeded,
+				EvidenceLevel:   provider.EvidenceDOMState,
+				EvidenceSummary: "button transitioned to checked-in",
+			},
+			wantSucceeded: true,
+			wantOutcome:   provider.CheckInOutcomeSucceeded,
+			wantEvidence:  provider.EvidenceDOMState,
+			wantReward:    "0.50",
+		},
+		{
+			name:       "Tier 2 already checked in",
+			quotaAfter: 1000,
+			solution: provider.ChallengeSolution{
+				ActionCompleted: true,
+				ActionOutcome:   provider.CheckInOutcomeAlreadyCheckedIn,
+				EvidenceLevel:   provider.EvidenceDOMState,
+				EvidenceSummary: "initial page shows already checked in",
+			},
+			wantSucceeded: true,
+			wantOutcome:   provider.CheckInOutcomeAlreadyCheckedIn,
+			wantEvidence:  provider.EvidenceDOMState,
+		},
+		{
+			name:       "Tier 3 quota delta confirms unknown browser outcome",
+			quotaAfter: 251000,
+			solution: provider.ChallengeSolution{
+				ActionCompleted: false,
+				ActionExecuted:  true,
+				ActionOutcome:   provider.CheckInOutcomeUnknown,
+				EvidenceLevel:   provider.EvidenceNone,
+			},
+			wantSucceeded: true,
+			wantOutcome:   provider.CheckInOutcomeSucceeded,
+			wantEvidence:  provider.EvidenceQuotaDelta,
+			wantReward:    "0.25",
+		},
+		{
+			name:       "no Tier 1/2/3 evidence returns unknown and never succeeds",
+			quotaAfter: 1000,
+			solution: provider.ChallengeSolution{
+				ActionCompleted: false,
+				ActionExecuted:  true,
+				ActionOutcome:   provider.CheckInOutcomeUnknown,
+				EvidenceLevel:   provider.EvidenceNone,
+			},
+			wantSucceeded: false,
+			wantOutcome:   provider.CheckInOutcomeUnknown,
+			wantEvidence:  provider.EvidenceNone,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			afterPhase := false
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/user/self" {
+					http.NotFound(w, r)
+					return
+				}
+				quota := int64(1000)
+				if afterPhase {
+					quota = tc.quotaAfter
+				}
+				fmt.Fprint(w, envelopeJSON(map[string]any{"id": 7, "username": "u", "quota": quota, "used_quota": 0}))
+			}))
+			defer server.Close()
+
+			p := New(server.Client())
+			// Minimal config: ONLY checkin_page_path!
+			session := testSession(server.URL, provider.Credentials{
+				"access_token":      []byte("tok"),
+				"user_id":           []byte("7"),
+				"checkin_mode":      []byte("browser_action"),
+				"checkin_page_path": []byte("/checkin"),
+			})
+
+			_, err := p.CheckIn(context.Background(), session)
+			var challenge *ChallengeError
+			if !errors.As(err, &challenge) || challenge.Challenge.URL != server.URL+"/checkin" || challenge.Challenge.Metadata["action"] != "browser_action" {
+				t.Fatalf("expected browser_action challenge targeting /checkin, got %v", err)
+			}
+
+			afterPhase = true
+			ctx := provider.ContextWithChallenge(context.Background(), tc.solution)
+			res, err := p.CheckIn(ctx, session)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if res.Succeeded != tc.wantSucceeded || res.Outcome != tc.wantOutcome || res.EvidenceLevel != tc.wantEvidence || res.Reward != tc.wantReward {
+				t.Fatalf("got %+v, want succeeded=%v outcome=%q evidence=%q reward=%q", res, tc.wantSucceeded, tc.wantOutcome, tc.wantEvidence, tc.wantReward)
+			}
+		})
+	}
+}
+
+func TestNewAPIBrowserActionExpiredSessionProceedsToBrowserRelogin(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, `{"success":false,"message":"unauthorized"}`)
+	}))
+	defer server.Close()
+
+	p := New(server.Client())
+	session := testSession(server.URL, provider.Credentials{
+		"auth_mode":         []byte("cookie"),
+		"cookie":            []byte("session=expired"),
+		"checkin_mode":      []byte("browser_action"),
+		"checkin_page_path": []byte("/console"),
+	})
+	_, err := p.CheckIn(context.Background(), session)
+	var challenge *ChallengeError
+	if !errors.As(err, &challenge) || challenge.Challenge.Metadata["action"] != "browser_action" || challenge.Challenge.URL != server.URL+"/console" {
+		t.Fatalf("expired cookie session should proceed to browser_action relogin, got %v", err)
+	}
+}

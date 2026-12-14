@@ -1,0 +1,264 @@
+package browser
+
+import (
+	"testing"
+
+	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
+	"github.com/5iFish/auto-checkin-hub/internal/provider"
+)
+
+func TestEvaluateNetworkResponseMatrix(t *testing.T) {
+	origins := []string{"https://site.test"}
+
+	tests := []struct {
+		name        string
+		goal        Goal
+		method      string
+		url         string
+		status      int
+		body        string
+		wantMatched bool
+		wantOutcome provider.CheckInOutcome
+	}{
+		{
+			name:        "configured response url matches boolean success",
+			goal:        Goal{Kind: "browser_action", ResponseURL: "https://site.test/api/custom/sign", ResponseSuccessKey: "ok"},
+			method:      "POST",
+			url:         "https://site.test/api/custom/sign",
+			status:      200,
+			body:        `{"ok":true}`,
+			wantMatched: true,
+			wantOutcome: provider.CheckInOutcomeSucceeded,
+		},
+		{
+			name:        "configured response url detects already checked in",
+			goal:        Goal{Kind: "browser_action", ResponseURL: "https://site.test/api/user/checkin", ResponseSuccessKey: "success"},
+			method:      "POST",
+			url:         "https://site.test/api/user/checkin",
+			status:      200,
+			body:        `{"success":true,"message":"今日已签到"}`,
+			wantMatched: true,
+			wantOutcome: provider.CheckInOutcomeAlreadyCheckedIn,
+		},
+		{
+			name:        "unconfigured auto detects POST checkin success",
+			goal:        Goal{Kind: "browser_action"},
+			method:      "POST",
+			url:         "https://site.test/api/user/checkin",
+			status:      200,
+			body:        `{"success":true,"data":{"quota_awarded":500}}`,
+			wantMatched: true,
+			wantOutcome: provider.CheckInOutcomeSucceeded,
+		},
+		{
+			name:        "unconfigured auto detects PUT welfare reward",
+			goal:        Goal{Kind: "browser_action"},
+			method:      "PUT",
+			url:         "https://site.test/api/welfare/claim",
+			status:      200,
+			body:        `{"code":0,"msg":"领取成功","reward":20}`,
+			wantMatched: true,
+			wantOutcome: provider.CheckInOutcomeSucceeded,
+		},
+		{
+			name:        "unconfigured auto detects already checked in payload",
+			goal:        Goal{Kind: "browser_action"},
+			method:      "POST",
+			url:         "https://site.test/api/user/checkin",
+			status:      200,
+			body:        `{"success":false,"message":"already checked in today"}`,
+			wantMatched: true,
+			wantOutcome: provider.CheckInOutcomeAlreadyCheckedIn,
+		},
+		{
+			name:        "unconfigured ignores GET request",
+			goal:        Goal{Kind: "browser_action"},
+			method:      "GET",
+			url:         "https://site.test/api/user/checkin",
+			status:      200,
+			body:        `{"success":true,"data":{"enabled":true}}`,
+			wantMatched: false,
+		},
+		{
+			name:        "unconfigured ignores analytics telemetry noise",
+			goal:        Goal{Kind: "browser_action"},
+			method:      "POST",
+			url:         "https://site.test/api/analytics/track",
+			status:      200,
+			body:        `{"ok":true,"success":true}`,
+			wantMatched: false,
+		},
+		{
+			name:        "unconfigured ignores unrelated profile endpoint",
+			goal:        Goal{Kind: "browser_action"},
+			method:      "POST",
+			url:         "https://site.test/api/user/profile",
+			status:      200,
+			body:        `{"success":true}`,
+			wantMatched: false,
+		},
+		{
+			name:        "unconfigured rejects explicit failure payload",
+			goal:        Goal{Kind: "browser_action"},
+			method:      "POST",
+			url:         "https://site.test/api/user/checkin",
+			status:      200,
+			body:        `{"success":false,"message":"verification failed"}`,
+			wantMatched: false,
+		},
+		{
+			name:        "rejects cross-origin response",
+			goal:        Goal{Kind: "browser_action"},
+			method:      "POST",
+			url:         "https://evil.test/api/user/checkin",
+			status:      200,
+			body:        `{"success":true}`,
+			wantMatched: false,
+		},
+		{
+			name:        "rejects non-2xx response",
+			goal:        Goal{Kind: "browser_action"},
+			method:      "POST",
+			url:         "https://site.test/api/user/checkin",
+			status:      500,
+			body:        `{"success":true}`,
+			wantMatched: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := EvaluateNetworkResponse(tc.goal, origins, tc.method, tc.url, tc.status, []byte(tc.body))
+			if ev.Matched != tc.wantMatched {
+				t.Fatalf("matched=%v want=%v ev=%+v", ev.Matched, tc.wantMatched, ev)
+			}
+			if tc.wantMatched && ev.Outcome != tc.wantOutcome {
+				t.Fatalf("outcome=%q want=%q ev=%+v", ev.Outcome, tc.wantOutcome, ev)
+			}
+		})
+	}
+}
+
+func TestEvaluateDOMTransitionMatrix(t *testing.T) {
+	origins := []string{"https://site.test"}
+
+	t.Run("configured already_selector wins before click", func(t *testing.T) {
+		after := &DOMSnapshot{URL: "https://site.test/console", AlreadySelectorMatched: true}
+		outcome, _, ok := EvaluateDOMTransition(nil, after, false, origins)
+		if !ok || outcome != provider.CheckInOutcomeAlreadyCheckedIn {
+			t.Fatalf("got %q %v", outcome, ok)
+		}
+	})
+
+	t.Run("configured success_selector requires actionExecuted", func(t *testing.T) {
+		after := &DOMSnapshot{URL: "https://site.test/console", SuccessSelectorMatched: true}
+		if _, _, ok := EvaluateDOMTransition(nil, after, false, origins); ok {
+			t.Fatal("success_selector matched without action")
+		}
+		outcome, _, ok := EvaluateDOMTransition(nil, after, true, origins)
+		if !ok || outcome != provider.CheckInOutcomeSucceeded {
+			t.Fatalf("got %q %v", outcome, ok)
+		}
+	})
+
+	t.Run("initial page already checked in without active button", func(t *testing.T) {
+		initial := &DOMSnapshot{
+			URL:      "https://site.test/console",
+			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
+			BodyText: "控制台\n今日已签到\n明日再来",
+		}
+		outcome, _, ok := EvaluateDOMTransition(nil, initial, false, origins)
+		if !ok || outcome != provider.CheckInOutcomeAlreadyCheckedIn {
+			t.Fatalf("expected already_checked_in, got %q %v", outcome, ok)
+		}
+	})
+
+	t.Run("static nav text and rules must NOT false-positive as already checked in", func(t *testing.T) {
+		initial := &DOMSnapshot{
+			URL: "https://site.test/console",
+			Refs: []agentbrowser.Ref{
+				{ID: "e1", Role: "link", Name: "每日签到"},
+				{ID: "e2", Role: "button", Name: "立即签到"},
+			},
+			BodyText: "导航: 每日签到\n每日签到可获得免费额度\n已签到天数: 5\n您今日尚未签到",
+		}
+		if outcome, summary, ok := EvaluateDOMTransition(nil, initial, false, origins); ok {
+			t.Fatalf("static nav/rules falsely triggered %q (%s)", outcome, summary)
+		}
+	})
+
+	t.Run("active button transitioning to disabled checked-in confirms success", func(t *testing.T) {
+		before := &DOMSnapshot{
+			URL:      "https://site.test/console",
+			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到", Disabled: false}},
+			BodyText: "每日福利\n立即签到",
+		}
+		after := &DOMSnapshot{
+			URL:      "https://site.test/console",
+			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
+			BodyText: "每日福利\n今日已签到",
+		}
+		outcome, _, ok := EvaluateDOMTransition(before, after, true, origins)
+		if !ok || outcome != provider.CheckInOutcomeSucceeded {
+			t.Fatalf("expected succeeded on button transition, got %q %v", outcome, ok)
+		}
+	})
+
+	t.Run("post-action toast confirms success", func(t *testing.T) {
+		before := &DOMSnapshot{
+			URL:      "https://site.test/console",
+			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "Check in"}},
+			BodyText: "Dashboard",
+		}
+		after := &DOMSnapshot{
+			URL:      "https://site.test/console",
+			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "Check in"}},
+			BodyText: "Dashboard\n签到成功，获得 100 配额",
+		}
+		outcome, _, ok := EvaluateDOMTransition(before, after, true, origins)
+		if !ok || outcome != provider.CheckInOutcomeSucceeded {
+			t.Fatalf("expected succeeded on toast, got %q %v", outcome, ok)
+		}
+	})
+
+	t.Run("post-action duplicate toast confirms already checked in", func(t *testing.T) {
+		before := &DOMSnapshot{
+			URL:      "https://site.test/console",
+			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+			BodyText: "欢迎回来",
+		}
+		after := &DOMSnapshot{
+			URL:      "https://site.test/console",
+			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+			BodyText: "欢迎回来\n今日已签到，请勿重复签到",
+		}
+		outcome, _, ok := EvaluateDOMTransition(before, after, true, origins)
+		if !ok || outcome != provider.CheckInOutcomeAlreadyCheckedIn {
+			t.Fatalf("expected already_checked_in, got %q %v", outcome, ok)
+		}
+	})
+
+	t.Run("no DOM change after click is NOT treated as success", func(t *testing.T) {
+		before := &DOMSnapshot{
+			URL:      "https://site.test/console",
+			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+			BodyText: "欢迎回来",
+		}
+		after := &DOMSnapshot{
+			URL:      "https://site.test/console",
+			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+			BodyText: "欢迎回来",
+		}
+		if outcome, summary, ok := EvaluateDOMTransition(before, after, true, origins); ok {
+			t.Fatalf("unchanged DOM falsely matched %q (%s)", outcome, summary)
+		}
+	})
+
+	t.Run("cross-origin drift rejected", func(t *testing.T) {
+		before := &DOMSnapshot{URL: "https://site.test/console"}
+		after := &DOMSnapshot{URL: "https://evil.test/console", BodyText: "签到成功"}
+		if _, _, ok := EvaluateDOMTransition(before, after, true, origins); ok {
+			t.Fatal("cross-origin DOM must be rejected")
+		}
+	})
+}
