@@ -100,8 +100,13 @@ func run(configPath string) error {
 	registry := provider.NewRegistry(newAPIProvider, sub2api.New(nil))
 	vision := storeVision{store: store}
 	challengeSolver, err := solver.New(solver.Options{
-		Browser: browser.NewManager(browser.Config{DataDir: cfg.DataDir, Binary: os.Getenv("ACH_BROWSER_BIN"), CDPURL: os.Getenv("ACH_BROWSER_CDP_URL")}),
-		Vision:  vision, Store: store, Resolve: solver.StoreResolver(store), Persist: solver.StorePersister(store), SaveScreenshots: os.Getenv("ACH_BROWSER_SAVE_SCREENSHOTS") == "true",
+		Browser: browser.NewManager(browser.Config{
+			DataDir: cfg.DataDir,
+			Binary:  os.Getenv("ACH_BROWSER_BIN"),
+			CDPURL:  os.Getenv("ACH_BROWSER_CDP_URL"),
+			Stealth: envBoolDefault("ACH_BROWSER_STEALTH", true),
+		}),
+		Vision: vision, Store: store, Resolve: solver.StoreResolver(store), Persist: solver.StorePersister(store), SaveScreenshots: os.Getenv("ACH_BROWSER_SAVE_SCREENSHOTS") == "true",
 	})
 	if err != nil {
 		return fmt.Errorf("initialize challenge solver: %w", err)
@@ -187,5 +192,20 @@ func run(configPath string) error {
 		}
 		log.Printf("HTTP server stopped gracefully")
 		return nil
+	}
+}
+
+func envBoolDefault(key string, fallback bool) bool {
+	raw, ok := os.LookupEnv(key)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return fallback
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
 	}
 }

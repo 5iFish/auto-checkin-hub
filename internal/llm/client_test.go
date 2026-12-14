@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image/png"
 	"io"
@@ -178,5 +179,132 @@ func TestCancellationAndInvalidInput(t *testing.T) {
 	cancel()
 	if _, _, err := c.Decide(ctx, DecisionRequest{Image: []byte("x")}); err != context.Canceled {
 		t.Fatalf("%v", err)
+	}
+}
+
+func TestDefaultMaxTokensTimeoutEnvAndReasoningTruncation(t *testing.T) {
+	// 1. Default max_tokens == 2048 and default timeout == 90s.
+	var gotMaxTokens float64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		gotMaxTokens, _ = payload["max_tokens"].(float64)
+		writeDecision(w, `{"action":"done"}`)
+	}))
+	defer server.Close()
+	t.Setenv("ACH_VLM_MAX_TOKENS", "")
+	t.Setenv("ACH_VLM_TIMEOUT", "")
+	c, err := NewClient([]Provider{{Name: "deepseek", BaseURL: server.URL, Model: "deepseek-v4-1-flash", Enabled: true}}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.timeout != 90*time.Second || c.maxTokens != 2048 {
+		t.Fatalf("unexpected defaults: timeout=%s maxTokens=%d", c.timeout, c.maxTokens)
+	}
+	if _, _, err := c.Decide(context.Background(), DecisionRequest{Image: []byte("png")}); err != nil {
+		t.Fatal(err)
+	}
+	if int(gotMaxTokens) != 2048 {
+		t.Fatalf("expected default max_tokens=2048 in payload, got %v", gotMaxTokens)
+	}
+
+	// 2. Environment overrides ACH_VLM_MAX_TOKENS and ACH_VLM_TIMEOUT.
+	t.Setenv("ACH_VLM_MAX_TOKENS", "3072")
+	t.Setenv("ACH_VLM_TIMEOUT", "120s")
+	cEnv, err := NewClient([]Provider{{Name: "deepseek", BaseURL: server.URL, Model: "deepseek-v4-1-flash", Enabled: true}}, OptionsFromEnv())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cEnv.timeout != 120*time.Second || cEnv.maxTokens != 3072 {
+		t.Fatalf("env overrides not applied: timeout=%s maxTokens=%d", cEnv.timeout, cEnv.maxTokens)
+	}
+	if _, _, err := cEnv.Decide(context.Background(), DecisionRequest{Image: []byte("png")}); err != nil {
+		t.Fatal(err)
+	}
+	if int(gotMaxTokens) != 3072 {
+		t.Fatalf("expected env max_tokens=3072 in payload, got %v", gotMaxTokens)
+	}
+
+	// 3. Reasoning model max_tokens truncation (finish_reason=length, content=null) + HTTP 4xx/5xx + timeout categories.
+	cases := []struct {
+		name         string
+		handler      http.HandlerFunc
+		wantCategory ErrorCategory
+		wantStatus   int
+	}{
+		{
+			name: "length_null_content",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"length","message":{"role":"assistant","content":null,"reasoning_content":"thinking..."}}]}`))
+			},
+			wantCategory: ErrCategoryMaxTokensExhausted,
+		},
+		{
+			name: "length_truncated_json",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"length","message":{"role":"assistant","content":"{\"action\":\"click_m"}}]}`))
+			},
+			wantCategory: ErrCategoryMaxTokensExhausted,
+		},
+		{
+			name: "http_429",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusTooManyRequests)
+			},
+			wantCategory: ErrCategoryHTTP4xx,
+			wantStatus:   429,
+		},
+		{
+			name: "http_502",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadGateway)
+			},
+			wantCategory: ErrCategoryHTTP5xx,
+			wantStatus:   502,
+		},
+		{
+			name: "timeout",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case <-r.Context().Done():
+				case <-time.After(300 * time.Millisecond):
+				}
+			},
+			wantCategory: ErrCategoryTimeout,
+		},
+		{
+			name: "parse_error",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(`not-json`))
+			},
+			wantCategory: ErrCategoryParseError,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(tc.handler)
+			defer srv.Close()
+			client, err := NewClient([]Provider{{Name: "deepseek", BaseURL: srv.URL, Model: "deepseek-v4-1-flash", Enabled: true}}, Options{Timeout: 80 * time.Millisecond, MaxTokens: 512})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, attempted, err := client.Decide(context.Background(), DecisionRequest{Image: []byte("png")})
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if attempted != "deepseek" {
+				t.Fatalf("expected attempted provider 'deepseek', got %q", attempted)
+			}
+			if got := ClassifyError(err); got != tc.wantCategory {
+				t.Fatalf("ClassifyError=%q, want %q (err=%v)", got, tc.wantCategory, err)
+			}
+			prov, modelID, status := ErrorDetails(err)
+			if prov != "deepseek" || modelID != "deepseek-v4-1-flash" || status != tc.wantStatus {
+				t.Fatalf("unexpected ErrorDetails: prov=%q model=%q status=%d", prov, modelID, status)
+			}
+			if tc.name == "length_null_content" && !errors.Is(err, ErrMaxTokensExhausted) {
+				t.Fatalf("expected ErrMaxTokensExhausted, got %v", err)
+			}
+		})
 	}
 }

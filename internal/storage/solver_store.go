@@ -493,9 +493,16 @@ func (s *Store) decryptProxy(proxy *Proxy, ciphertext []byte) error {
 
 func normalizeProxy(proxy Proxy) (Proxy, error) {
 	parsed, err := url.Parse(strings.TrimSpace(proxy.URL))
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https" && parsed.Scheme != "socks5") || parsed.Hostname() == "" || (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
+	if err != nil {
 		return Proxy{}, errors.New("proxy URL must be an HTTP(S) or SOCKS5 address without path, query or fragment")
 	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if (scheme != "http" && scheme != "https" && scheme != "socks5" && scheme != "socks5h") || parsed.Hostname() == "" || (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return Proxy{}, errors.New("proxy URL must be an HTTP(S) or SOCKS5 address without path, query or fragment")
+	}
+	parsed.Scheme = scheme
+	parsed.Path = ""
+	parsed.RawPath = ""
 	if parsed.User != nil {
 		if proxy.Username == "" {
 			proxy.Username = parsed.User.Username()

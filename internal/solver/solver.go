@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -59,15 +60,100 @@ type Options struct {
 	Store   *storage.Store
 	Resolve func(context.Context, provider.ChallengeRequest) (Access, error)
 	// Persist 可将带域 Cookie 及 OAuth 结果原子写回本地 Vault；失败会终止成功返回。
-	Persist          func(context.Context, Access, Result) error
-	MaxSteps         int
-	PassiveChecks    int
-	PollInterval     time.Duration
-	Timeout          time.Duration
-	MaxProxyAttempts int
-	SaveScreenshots  bool
-	Now              func() time.Time
-	Sleep            func(context.Context, time.Duration) error
+	Persist                func(context.Context, Access, Result) error
+	MaxSteps               int
+	PassiveChecks          int
+	TurnstilePassiveChecks int
+	PollInterval           time.Duration
+	Timeout                time.Duration
+	MaxProxyAttempts       int
+	SaveScreenshots        bool
+	Now                    func() time.Time
+	Sleep                  func(context.Context, time.Duration) error
+}
+
+const (
+	defaultTimeout            = 5 * time.Minute
+	defaultTurnstileWaitSteps = 12
+	maxConsecutiveVLMFailures = 3
+	maxServerErrorReloads     = 2
+)
+
+// ClassifiedError represents a sanitized, categorized solver failure safe for logs and alerts.
+type ClassifiedError struct {
+	Category string
+	Message  string
+}
+
+func (e *ClassifiedError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Category == "" {
+		return e.Message
+	}
+	if e.Message == "" {
+		return e.Category
+	}
+	return e.Category + ": " + e.Message
+}
+
+func (e *ClassifiedError) ErrorCategory() string {
+	if e == nil {
+		return ""
+	}
+	return e.Category
+}
+
+// ErrorSummary returns a concise, sanitized description of a solver failure.
+func ErrorSummary(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "solver_timeout: 浏览器交互超时"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "solver_canceled: 浏览器交互已取消"
+	}
+	var classified *ClassifiedError
+	if errors.As(err, &classified) {
+		return classified.Error()
+	}
+	var audit *auditError
+	if errors.As(err, &audit) {
+		return "audit_error: 无法写入交互审计记录"
+	}
+	var conn *connectionError
+	if errors.As(err, &conn) {
+		return "browser_connection_error: " + conn.message
+	}
+	msg := strings.TrimSpace(err.Error())
+	msg = strings.ReplaceAll(msg, "\r", " ")
+	msg = strings.ReplaceAll(msg, "\n", " ")
+	if idx := strings.IndexByte(msg, '?'); idx >= 0 {
+		msg = msg[:idx]
+	}
+	if len(msg) > 160 {
+		msg = msg[:160]
+	}
+	if msg == "" {
+		return "unknown_solver_error"
+	}
+	return msg
+}
+
+func defaultSolverTimeout() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("ACH_SOLVER_TIMEOUT"))
+	if raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+		if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+			return time.Duration(secs) * time.Second
+		}
+	}
+	return defaultTimeout
 }
 
 type Solver struct{ options Options }
@@ -86,15 +172,23 @@ func New(options Options) (*Solver, error) {
 	}
 	if options.PassiveChecks == 0 {
 		options.PassiveChecks = 5
+		if options.TurnstilePassiveChecks == 0 {
+			options.TurnstilePassiveChecks = defaultTurnstileWaitSteps
+		}
+	} else if options.TurnstilePassiveChecks == 0 {
+		options.TurnstilePassiveChecks = options.PassiveChecks
 	}
 	if options.PassiveChecks < 0 || options.PassiveChecks > 30 {
 		return nil, errors.New("PassiveChecks 必须在 0 到 30 之间")
+	}
+	if options.TurnstilePassiveChecks < 0 || options.TurnstilePassiveChecks > 30 {
+		return nil, errors.New("TurnstilePassiveChecks 必须在 0 到 30 之间")
 	}
 	if options.PollInterval <= 0 {
 		options.PollInterval = time.Second
 	}
 	if options.Timeout <= 0 {
-		options.Timeout = 3 * time.Minute
+		options.Timeout = defaultSolverTimeout()
 	}
 	if options.MaxProxyAttempts == 0 {
 		options.MaxProxyAttempts = 2
@@ -290,12 +384,14 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		opts.SensitiveValues = append(opts.SensitiveValues, login.Input.Username, login.Input.Password, login.TOTPSecret)
 	}
 	for _, c := range a.Cookies {
-		opts.SensitiveValues = append(opts.SensitiveValues, c.Value)
+		if browser.ShouldRedactCookieValue(c.Value) {
+			opts.SensitiveValues = append(opts.SensitiveValues, c.Value)
+		}
 	}
 	start := s.options.Now()
 	session, err := s.options.Browser.Open(ctx, opts)
 	if err != nil {
-		if e := s.trace(ctx, request, a, round, 0, "open", "failed", "", start, nil, nil); e != nil {
+		if e := s.trace(ctx, request, a, round, 0, "open", "failed", "", start, nil, nil, nil); e != nil {
 			return Result{}, e
 		}
 		return Result{}, &connectionError{"无法打开浏览器会话"}
@@ -305,13 +401,17 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		return Result{}, errors.New("无法注入授权 Cookie")
 	}
 	if err := session.Navigate(ctx, request.URL); err != nil {
-		if e := s.trace(ctx, request, a, round, 0, "navigate", "failed", "", start, nil, nil); e != nil {
+		if e := s.trace(ctx, request, a, round, 0, "navigate", "failed", "", start, nil, nil, nil); e != nil {
 			return Result{}, e
 		}
 		return Result{}, &connectionError{"浏览器导航失败"}
 	}
-	// L2：只使用本地观测和等待，不调用视觉模型。
-	for i := 0; i < s.options.PassiveChecks; i++ {
+	// L2：只使用本地观测和等待，不调用视觉模型；检测到 Turnstile/Cloudflare 质询时适当延长被动等待。
+	passiveLimit := s.options.PassiveChecks
+	if a.Goal.Kind == "turnstile" && s.options.TurnstilePassiveChecks > passiveLimit {
+		passiveLimit = s.options.TurnstilePassiveChecks
+	}
+	for i := 0; i < passiveLimit; i++ {
 		state, err := session.Observe(ctx, a.Goal)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -320,23 +420,32 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			break
 		}
 		if state.Completed {
-			if err := s.trace(ctx, request, a, round, 0, "passive", "done", "", start, nil, nil); err != nil {
+			if err := s.trace(ctx, request, a, round, 0, "passive", "done", "", start, nil, nil, nil); err != nil {
 				return Result{}, err
 			}
 			return s.collect(ctx, session, request, a, state)
 		}
+		if state.DocumentStatus >= 500 {
+			break
+		}
 		if state.LoginRequired || state.TOTPRequired || a.Goal.Kind == "browser_action" {
 			break
+		}
+		if state.Challenge && s.options.TurnstilePassiveChecks > passiveLimit {
+			passiveLimit = s.options.TurnstilePassiveChecks
 		}
 		if err := s.options.Sleep(ctx, s.options.PollInterval); err != nil {
 			return Result{}, err
 		}
 	}
-	if err := s.trace(ctx, request, a, round, 0, "passive", "pending", "", start, nil, nil); err != nil {
+	if err := s.trace(ctx, request, a, round, 0, "passive", "pending", "", start, nil, nil, nil); err != nil {
 		return Result{}, err
 	}
 	loginAttempts := map[string]int{}
 	modelOffset := 0
+	consecutiveVLMFailures := 0
+	serverErrRetries := 0
+	var lastVLMError *ClassifiedError
 	for step := 1; step <= s.options.MaxSteps; step++ {
 		if ctx.Err() != nil {
 			return Result{}, ctx.Err()
@@ -344,7 +453,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		start = s.options.Now()
 		state, err := session.Observe(ctx, a.Goal)
 		if err != nil {
-			if e := s.trace(ctx, request, a, round, step, "observe", "failed", "", start, nil, nil); e != nil {
+			if e := s.trace(ctx, request, a, round, step, "observe", "failed", "", start, nil, nil, nil); e != nil {
 				return Result{}, e
 			}
 			if err := s.options.Sleep(ctx, s.options.PollInterval); err != nil {
@@ -353,13 +462,56 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			continue
 		}
 		if state.Completed {
-			if err := s.trace(ctx, request, a, round, step, "observe", "done", "", start, nil, nil); err != nil {
+			if err := s.trace(ctx, request, a, round, step, "observe", "done", "", start, nil, nil, nil); err != nil {
 				return Result{}, err
 			}
 			return s.collect(ctx, session, request, a, state)
 		}
 		if !browser.AllowedURL(state.URL, a.AllowedOrigins) {
 			return Result{}, errors.New("页面跳转超出授权来源")
+		}
+		if state.DocumentStatus >= 500 {
+			serverErrRetries++
+			category := fmt.Sprintf("origin_http_%d", state.DocumentStatus)
+			status := "retry"
+			if serverErrRetries > maxServerErrorReloads {
+				status = "failed"
+			}
+			extra := map[string]any{
+				"error_category": category,
+				"http_status":    state.DocumentStatus,
+				"retry_count":    serverErrRetries,
+			}
+			if e := s.trace(ctx, request, a, round, step, "http_5xx", status, "", start, nil, nil, extra); e != nil {
+				return Result{}, e
+			}
+			if serverErrRetries > maxServerErrorReloads {
+				return Result{}, &ClassifiedError{
+					Category: category,
+					Message:  fmt.Sprintf("目标站点持续返回 HTTP %d", state.DocumentStatus),
+				}
+			}
+			backoff := s.options.PollInterval * time.Duration(serverErrRetries*2)
+			if err := s.options.Sleep(ctx, backoff); err != nil {
+				return Result{}, err
+			}
+			reloadTarget := reloadURL(state.URL, request.URL, a.AllowedOrigins)
+			if navErr := session.Navigate(ctx, reloadTarget); navErr != nil {
+				if ctx.Err() != nil {
+					return Result{}, ctx.Err()
+				}
+				if e := s.trace(ctx, request, a, round, step, "reload", "failed", "", start, nil, nil, extra); e != nil {
+					return Result{}, e
+				}
+				return Result{}, &ClassifiedError{
+					Category: category,
+					Message:  fmt.Sprintf("目标站点返回 HTTP %d 且重载失败", state.DocumentStatus),
+				}
+			}
+			continue
+		}
+		if state.DocumentStatus > 0 && state.DocumentStatus < 500 {
+			serverErrRetries = 0
 		}
 		if state.LoginRequired || state.TOTPRequired {
 			handled, err := s.localLogin(ctx, session, a, state, loginAttempts)
@@ -370,7 +522,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			if handled {
 				status = "submitted"
 			}
-			if e := s.trace(ctx, request, a, round, step, "local_login", status, "", start, nil, nil); e != nil {
+			if e := s.trace(ctx, request, a, round, step, "local_login", status, "", start, nil, nil, nil); e != nil {
 				return Result{}, e
 			}
 			if err != nil {
@@ -389,7 +541,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		}
 		snapshot, err := session.Snapshot(ctx)
 		if err != nil {
-			if e := s.trace(ctx, request, a, round, step, "snapshot", "failed", "", start, nil, nil); e != nil {
+			if e := s.trace(ctx, request, a, round, step, "snapshot", "failed", "", start, nil, nil, nil); e != nil {
 				return Result{}, e
 			}
 			continue
@@ -398,13 +550,45 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		visual := llm.DecisionRequest{Image: snapshot.Image, MIMEType: snapshot.MIMEType, Challenge: visualCategory(a.Goal.Kind), Marks: snapshot.Marks, Width: snapshot.Width, Height: snapshot.Height, Attempt: step, StartProvider: modelOffset}
 		decision, model, err := s.options.Vision.Decide(ctx, visual)
 		if err != nil {
-			if e := s.trace(ctx, request, a, round, step, "model", "failed", "", start, nil, snapshot.Image); e != nil {
+			if ctx.Err() != nil {
+				return Result{}, ctx.Err()
+			}
+			consecutiveVLMFailures++
+			category := string(llm.ClassifyError(err))
+			providerName, modelID, httpStatus := llm.ErrorDetails(err)
+			if model == "" {
+				model = providerName
+			}
+			extra := map[string]any{
+				"error_category":       category,
+				"consecutive_failures": consecutiveVLMFailures,
+			}
+			if modelID != "" {
+				extra["provider_model"] = modelID
+			}
+			if httpStatus > 0 {
+				extra["http_status"] = httpStatus
+			}
+			if e := s.trace(ctx, request, a, round, step, "model", "failed", model, start, nil, snapshot.Image, extra); e != nil {
 				return Result{}, e
 			}
-			return Result{}, errors.New("所有视觉模型均不可用或返回非法动作")
+			lastVLMError = &ClassifiedError{
+				Category: category,
+				Message:  vlmErrorMessage(category),
+			}
+			modelOffset++
+			if consecutiveVLMFailures >= maxConsecutiveVLMFailures {
+				return Result{}, lastVLMError
+			}
+			if sleepErr := s.options.Sleep(ctx, s.options.PollInterval); sleepErr != nil {
+				return Result{}, sleepErr
+			}
+			continue
 		}
+		consecutiveVLMFailures = 0
+		lastVLMError = nil
 		if err := validateAction(decision, snapshot); err != nil {
-			if e := s.trace(ctx, request, a, round, step, "model", "invalid", model, start, nil, snapshot.Image); e != nil {
+			if e := s.trace(ctx, request, a, round, step, "model", "invalid", model, start, nil, snapshot.Image, map[string]any{"error_category": string(llm.ErrCategoryInvalidAction)}); e != nil {
 				return Result{}, e
 			}
 			continue
@@ -427,7 +611,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		if decision.Action == llm.ActionRetry || decision.Action == llm.ActionDone {
 			modelOffset++
 		}
-		if e := s.trace(ctx, request, a, round, step, string(decision.Action), status, model, start, &decision, snapshot.Image); e != nil {
+		if e := s.trace(ctx, request, a, round, step, string(decision.Action), status, model, start, &decision, snapshot.Image, nil); e != nil {
 			return Result{}, e
 		}
 		if decision.Action == llm.ActionFailed {
@@ -440,13 +624,16 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	// 最后一步触发的动作仍需一次本地检查，不再消耗模型 Token。
 	state, err := session.Observe(ctx, a.Goal)
 	if err == nil && state.Completed {
-		if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "verify", "done", "", s.options.Now(), nil, nil); err != nil {
+		if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "verify", "done", "", s.options.Now(), nil, nil, nil); err != nil {
 			return Result{}, err
 		}
 		return s.collect(ctx, session, request, a, state)
 	}
-	if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "budget", "exhausted", "", s.options.Now(), nil, nil); err != nil {
+	if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "budget", "exhausted", "", s.options.Now(), nil, nil, nil); err != nil {
 		return Result{}, err
+	}
+	if lastVLMError != nil {
+		return Result{}, lastVLMError
 	}
 	return Result{}, errors.New("交互步数已达到上限，未获得可信成功证据")
 }
@@ -563,11 +750,14 @@ func (s *Solver) collect(ctx context.Context, session browser.Session, request p
 	return result, nil
 }
 
-func (s *Solver) trace(ctx context.Context, request provider.ChallengeRequest, a Access, round, step int, action, status, model string, start time.Time, decision *llm.Decision, image []byte) error {
+func (s *Solver) trace(ctx context.Context, request provider.ChallengeRequest, a Access, round, step int, action, status, model string, start time.Time, decision *llm.Decision, image []byte, extra map[string]any) error {
 	if s.options.Store == nil {
 		return nil
 	}
 	metadata := map[string]any{"round": round, "step": step, "action": action, "model": model, "duration_ms": s.options.Now().Sub(start).Milliseconds()}
+	for k, v := range extra {
+		metadata[k] = v
+	}
 	if decision != nil {
 		metadata["mark_id"] = decision.MarkID
 		metadata["x"] = decision.X
@@ -576,7 +766,7 @@ func (s *Solver) trace(ctx context.Context, request provider.ChallengeRequest, a
 		metadata["y2"] = decision.Y2
 		metadata["confidence"] = decision.Confidence
 	}
-	// 不存 reason/text、页面 URL、响应正文、密码或 OTP；只保存结构化动作坐标。
+	// 不存 reason/text、页面 URL、响应正文、密码或 OTP；只保存结构化动作坐标与脱敏错误分类。
 	evidence := []byte(nil)
 	if s.options.SaveScreenshots && len(image) <= 2<<20 {
 		evidence = image
@@ -586,6 +776,44 @@ func (s *Solver) trace(ctx context.Context, request provider.ChallengeRequest, a
 		return &auditError{err}
 	}
 	return nil
+}
+
+func reloadURL(currentURL, fallbackURL string, allowedOrigins []string) string {
+	candidate := strings.TrimSpace(currentURL)
+	if candidate == "" || !browser.AllowedURL(candidate, allowedOrigins) {
+		return fallbackURL
+	}
+	parsed, err := url.Parse(candidate)
+	if err != nil {
+		return fallbackURL
+	}
+	q := parsed.Query()
+	if q.Has("__cf_chl_rt_tk") {
+		q.Del("__cf_chl_rt_tk")
+		parsed.RawQuery = q.Encode()
+	}
+	return parsed.String()
+}
+
+func vlmErrorMessage(category string) string {
+	switch llm.ErrorCategory(category) {
+	case llm.ErrCategoryTimeout:
+		return "视觉模型请求超时"
+	case llm.ErrCategoryMaxTokensExhausted:
+		return "视觉模型输出被 max_tokens 截断"
+	case llm.ErrCategoryHTTP4xx:
+		return "视觉模型返回客户端错误"
+	case llm.ErrCategoryHTTP5xx:
+		return "视觉模型返回服务端错误"
+	case llm.ErrCategoryParseError:
+		return "视觉模型响应解析失败"
+	case llm.ErrCategoryInvalidAction:
+		return "视觉模型返回非法动作"
+	case llm.ErrCategoryNetworkError:
+		return "视觉模型网络请求失败"
+	default:
+		return "所有视觉模型均不可用或返回非法动作"
+	}
 }
 
 func visualCategory(kind string) string {

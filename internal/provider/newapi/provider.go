@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -855,10 +856,13 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 		if len(cookies) == 0 || strings.ContainsAny(cookie, "\r\n") {
 			return nil, errors.New("invalid third-party OAuth cookie")
 		}
-		for _, ck := range cookies {
+		filtered := filterOAuthCookiesForAuthorize(cookies, providerName)
+		for _, ck := range filtered {
 			ck.Path = "/"
 		}
-		jar.SetCookies(providerURL, cookies)
+		if len(filtered) > 0 {
+			jar.SetCookies(providerURL, filtered)
+		}
 	}
 	rawClient := *p.client.http
 	rawClient.Jar = jar
@@ -876,7 +880,7 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 		callback, _ = url.Parse(session.Account.BaseURL + "/oauth/" + providerName)
 		callback.RawQuery = url.Values{"code": []string{solution.Code}, "state": []string{state}}.Encode()
 	} else if cookie == "" {
-		return nil, oauthChallenge(session.Account.BaseURL, "oauth", nil, jar, providerURL, providerName, state, current)
+		return nil, oauthChallenge(session.Account.BaseURL, "oauth", nil, jar, providerURL, providerName, cookie, state, current)
 	}
 	for hop := 0; hop < 5 && callback == nil; hop++ {
 		req, e := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
@@ -891,14 +895,14 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
 		_ = resp.Body.Close()
 		if isChallengePage(body) || resp.Header.Get("Cf-Mitigated") == "challenge" {
-			return nil, oauthChallenge(session.Account.BaseURL, "waf", resp, jar, providerURL, providerName, state, current)
+			return nil, oauthChallenge(session.Account.BaseURL, "waf", resp, jar, providerURL, providerName, cookie, state, current)
 		}
 		if resp.StatusCode/100 != 3 {
 			if resp.StatusCode == 403 || resp.StatusCode == 401 {
-				return nil, oauthChallenge(session.Account.BaseURL, "waf", resp, jar, providerURL, providerName, state, current)
+				return nil, oauthChallenge(session.Account.BaseURL, "waf", resp, jar, providerURL, providerName, cookie, state, current)
 			}
 			if resp.StatusCode == http.StatusOK {
-				return nil, oauthChallenge(session.Account.BaseURL, "waf", resp, jar, providerURL, providerName, state, current)
+				return nil, oauthChallenge(session.Account.BaseURL, "waf", resp, jar, providerURL, providerName, cookie, state, current)
 			}
 			return nil, fmt.Errorf("OAuth authorize returned HTTP %d", resp.StatusCode)
 		}
@@ -918,7 +922,7 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 		}
 		if next.Scheme != providerURL.Scheme || !strings.EqualFold(next.Host, providerURL.Host) {
 			if providerName == "linuxdo" && next.Scheme == "https" && strings.EqualFold(next.Host, "linux.do") {
-				return nil, oauthChallenge(session.Account.BaseURL, "oauth", resp, jar, providerURL, providerName, state, current)
+				return nil, oauthChallenge(session.Account.BaseURL, "oauth", resp, jar, providerURL, providerName, cookie, state, current)
 			}
 			return nil, errors.New("OAuth redirect left the provider host")
 		}
@@ -936,7 +940,7 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 	if err != nil {
 		var challenge *ChallengeError
 		if errors.As(err, &challenge) {
-			challenge.Rotated = rotatedOAuthCredentials(jar, providerURL, providerName)
+			challenge.Rotated = rotatedOAuthCredentials(jar, providerURL, providerName, cookie)
 		}
 		return nil, err
 	}
@@ -947,40 +951,97 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 	if err != nil {
 		return nil, err
 	}
-	mergeCredentials(result, rotatedOAuthCredentials(jar, providerURL, providerName))
+	mergeCredentials(result, rotatedOAuthCredentials(jar, providerURL, providerName, cookie))
 	result["oauth_state"] = nil
 	result["oauth_site_cookie"] = nil
 	result["oauth_provider"] = []byte(providerName)
 	return result, nil
 }
 
-func oauthChallenge(base, kind string, response *http.Response, jar http.CookieJar, providerURL *url.URL, providerName, state, current string) error {
+func oauthChallenge(base, kind string, response *http.Response, jar http.CookieJar, providerURL *url.URL, providerName, existingCookie, state, current string) error {
 	challenge := challengeError(base, kind, response)
 	var typed *ChallengeError
 	if !errors.As(challenge, &typed) {
 		return challenge
 	}
-	typed.Rotated = rotatedOAuthCredentials(jar, providerURL, providerName)
+	typed.Rotated = rotatedOAuthCredentials(jar, providerURL, providerName, existingCookie)
 	typed.Challenge.Type = provider.ChallengeOAuth
 	typed.Challenge.URL = current
 	typed.Challenge.Metadata = map[string]string{"action": "oauth", "provider": providerName, "state": state, "callback_url": strings.TrimRight(base, "/") + "/oauth/" + providerName}
 	return typed
 }
 
-func rotatedOAuthCredentials(jar http.CookieJar, providerURL *url.URL, providerName string) provider.Credentials {
-	cookie := ""
-	if jar != nil && providerURL != nil {
-		for _, value := range jar.Cookies(providerURL) {
-			if cookie != "" {
-				cookie += "; "
-			}
-			cookie += value.Name + "=" + value.Value
+func filterOAuthCookiesForAuthorize(cookies []*http.Cookie, providerName string) []*http.Cookie {
+	out := make([]*http.Cookie, 0, len(cookies))
+	for _, ck := range cookies {
+		if ck == nil || isTransientOAuthCookie(ck.Name) {
+			continue
 		}
+		if providerName == "linuxdo" && isLinuxDoForumCookie(ck.Name) {
+			continue
+		}
+		out = append(out, ck)
 	}
-	if cookie == "" {
+	return out
+}
+
+func isTransientOAuthCookie(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "cf_clearance", "__cf_ob", "__cf_bm", "_cfuvid", "__cfruid", "__cfduid", "__cflb", "_ga", "_gid", "_gat", "_fbp", "_fbc":
+		return true
+	}
+	return strings.HasPrefix(lower, "cf_chl_") || strings.HasPrefix(lower, "__cf_") || strings.HasPrefix(lower, "_ga_") || strings.HasPrefix(lower, "_gat_") || strings.HasPrefix(lower, "_gcl_")
+}
+
+func isLinuxDoForumCookie(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "_t", "_forum_session", "authentication_data", "destination_url", "cn", "theme_ids", "g_state", "_bypass_cache":
+		return true
+	}
+	return strings.HasPrefix(lower, "discourse_")
+}
+
+func rotatedOAuthCredentials(jar http.CookieJar, providerURL *url.URL, providerName, existingCookie string) provider.Credentials {
+	if jar == nil || providerURL == nil {
 		return nil
 	}
-	return provider.Credentials{"oauth_cookie": []byte(cookie), "oauth_provider": []byte(providerName)}
+	jarCookies := make([]*http.Cookie, 0)
+	for _, value := range jar.Cookies(providerURL) {
+		if isTransientOAuthCookie(value.Name) {
+			continue
+		}
+		jarCookies = append(jarCookies, value)
+	}
+	if len(jarCookies) == 0 {
+		return nil
+	}
+	merged := map[string]string{}
+	if existingCookie != "" {
+		for _, ck := range (&http.Request{Header: http.Header{"Cookie": {existingCookie}}}).Cookies() {
+			if isTransientOAuthCookie(ck.Name) {
+				continue
+			}
+			merged[ck.Name] = ck.Value
+		}
+	}
+	for _, ck := range jarCookies {
+		merged[ck.Name] = ck.Value
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(merged))
+	for name := range merged {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		parts = append(parts, name+"="+merged[name])
+	}
+	return provider.Credentials{"oauth_cookie": []byte(strings.Join(parts, "; ")), "oauth_provider": []byte(providerName)}
 }
 
 func (p *Provider) oauthState(ctx context.Context, base, providerName string, client *http.Client) (string, error) {

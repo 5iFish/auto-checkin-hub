@@ -11,7 +11,7 @@ import (
 type storeVision struct{ store *storage.Store }
 
 func (v storeVision) Decide(ctx context.Context, request llm.DecisionRequest) (llm.Decision, string, error) {
-	client, err := solver.VisionFromStore(ctx, v.store, llm.Options{})
+	client, err := solver.VisionFromStore(ctx, v.store, llm.OptionsFromEnv())
 	if err != nil {
 		return llm.Decision{}, "", err
 	}

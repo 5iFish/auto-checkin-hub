@@ -73,20 +73,23 @@ func StoreResolver(store *storage.Store) func(context.Context, provider.Challeng
 		access.Cookies = append(access.Cookies, parseCookies(text["cookie"], base)...)
 		access.Cookies = append(access.Cookies, parseCookies(text["refresh_cookie"], base)...)
 		access.Cookies = append(access.Cookies, parseCookies(text["oauth_site_cookie"], base)...)
-		for _, origin := range access.OAuthOrigins {
-			oauthURL, _ := url.Parse(origin)
-			access.Cookies = append(access.Cookies, parseCookies(text["oauth_cookie"], oauthURL)...)
-		}
+		access.Cookies = append(access.Cookies, parseOAuthCookies(text["oauth_cookie"], access.OAuthProvider, access.OAuthOrigins)...)
 		// 显式 HTTP 凭据优先于旧浏览器快照，避免重新注入已被手工或 HTTP 更新的同名 Cookie。
 		fresh := map[string]bool{}
 		for _, c := range access.Cookies {
-			fresh[c.Domain+"|"+c.Path+"|"+c.Name] = true
+			fresh[strings.ToLower(c.Domain)+"|"+c.Path+"|"+c.Name] = true
 		}
-		// 完整带域 Cookie 供远程 CDP 恢复；不把路径受限 Cookie 扩大为全站 Header。
+		// 完整带域 Cookie 供远程 CDP 恢复；保留原始 Domain（如 .linux.do）与 HttpOnly，
+		// 跳过残留的非 HttpOnly / 过期 Cloudflare 临时 Cookie，杜绝 host-only 与 .domain 双份冲突。
 		var saved []browser.Cookie
 		if json.Unmarshal(values["browser_cookies"], &saved) == nil {
 			for _, c := range saved {
-				if !fresh[strings.TrimPrefix(c.Domain, ".")+"|"+c.Path+"|"+c.Name] && cookieAllowed(c, access.AllowedOrigins) && (c.Expires.IsZero() || c.Expires.After(time.Now())) {
+				if browser.ShouldSkipSavedCookie(c) {
+					continue
+				}
+				exactKey := strings.ToLower(c.Domain) + "|" + c.Path + "|" + c.Name
+				hostKey := strings.TrimPrefix(strings.ToLower(c.Domain), ".") + "|" + c.Path + "|" + c.Name
+				if !fresh[exactKey] && !fresh[hostKey] && cookieAllowed(c, access.AllowedOrigins) && (c.Expires.IsZero() || c.Expires.After(time.Now())) {
 					access.Cookies = append(access.Cookies, c)
 				}
 			}
@@ -204,7 +207,7 @@ func StorePersister(store *storage.Store) func(context.Context, Access, Result) 
 		updates := map[string][]byte{}
 		allowed := []browser.Cookie{}
 		for _, c := range result.Cookies {
-			if cookieAllowed(c, access.AllowedOrigins) {
+			if cookieAllowed(c, access.AllowedOrigins) && !browser.ShouldSkipSavedCookie(c) {
 				allowed = append(allowed, c)
 			}
 		}
@@ -233,6 +236,9 @@ func StorePersister(store *storage.Store) func(context.Context, Access, Result) 
 				parsed := (&http.Request{Header: http.Header{"Cookie": []string{part}}}).Cookies()
 				batch := make([]browser.Cookie, 0, len(parsed))
 				for _, ck := range parsed {
+					if browser.IsTransientOAuthCookie(ck.Name) {
+						continue
+					}
 					batch = append(batch, browser.Cookie{Name: ck.Name, Value: ck.Value})
 				}
 				header = mergeCookieHeader(header, batch)
@@ -261,6 +267,32 @@ func StorePersister(store *storage.Store) func(context.Context, Access, Result) 
 		}
 		return store.PutCredentialsCAS(ctx, access.AccountID, values, expected)
 	}
+}
+
+func parseOAuthCookies(raw, oauthProvider string, origins []string) []browser.Cookie {
+	if strings.TrimSpace(raw) == "" || len(origins) == 0 {
+		return nil
+	}
+	targetOrigins := origins
+	if oauthProvider == "linuxdo" {
+		// LinuxDO 论坛会话 Cookie（_t/_forum_session/authentication_data 等）仅注入 https://linux.do，
+		// 禁止全量注入 connect.linux.do，避免 Cookie 请求头超限触发 Cloudflare 520。
+		targetOrigins = []string{"https://linux.do"}
+	}
+	var out []browser.Cookie
+	for _, origin := range targetOrigins {
+		oauthURL, err := url.Parse(origin)
+		if err != nil || oauthURL.Hostname() == "" {
+			continue
+		}
+		for _, c := range parseCookies(raw, oauthURL) {
+			if browser.IsTransientOAuthCookie(c.Name) {
+				continue
+			}
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func parseCookies(raw string, target *url.URL) []browser.Cookie {

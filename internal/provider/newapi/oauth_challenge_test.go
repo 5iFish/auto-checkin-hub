@@ -149,3 +149,80 @@ func TestLinuxDOExpiredCookieRedirectToLinuxDoTriggersChallenge(t *testing.T) {
 		t.Fatalf("unexpected challenge: %+v", challenge.Challenge)
 	}
 }
+
+func TestLinuxDOHTTPOAuthStripsCloudflareAndForumCookies(t *testing.T) {
+	var seenCookieHeader string
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenCookieHeader = r.Header.Get("Cookie")
+		http.SetCookie(w, &http.Cookie{Name: "__cf_bm", Value: "bot-token", Path: "/"})
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, "cf-chl challenge-platform")
+	}))
+	defer idp.Close()
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/status":
+			fmt.Fprint(w, envelopeJSON(map[string]any{"linuxdo_oauth": true, "linuxdo_client_id": "ld-client"}))
+		case "/api/oauth/state":
+			fmt.Fprint(w, envelopeJSON(map[string]any{"flow_token": "ld-state-clean"}))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer site.Close()
+
+	p := New(site.Client())
+	p.OAuthEndpoints["linuxdo"] = OAuthEndpoint{AuthorizeURL: idp.URL + "/oauth2/authorize", CookieDomain: "127.0.0.1"}
+
+	// Case 1: Only forum + Cloudflare/tracking cookies -> HTTP request sends NO Cookie header,
+	// and challenge.Rotated must NOT overwrite/wipe the stored _t/_forum_session cookies.
+	rawForumOnly := "_t=forum-t; _forum_session=forum-sess; authentication_data=auth; cf_clearance=stale-cf; __cf_ob=stale-ob; _cfuvid=stale-uvid; cf_chl_rc_ni=2; _ga=GA1.2.1; _ga_XYZ=GS1"
+	_, err := p.oauthLogin(context.Background(), testSession(site.URL, provider.Credentials{
+		"auth_mode":      []byte("oauth"),
+		"oauth_provider": []byte("linuxdo"),
+		"oauth_cookie":   []byte(rawForumOnly),
+	}))
+	var challenge *ChallengeError
+	if !errors.Is(err, provider.ErrChallengeRequired) || !errors.As(err, &challenge) {
+		t.Fatalf("expected ChallengeOAuth, got: %v", err)
+	}
+	if seenCookieHeader != "" {
+		t.Fatalf("expected empty Cookie header to connect.linux.do when only forum/CF cookies present, got %q", seenCookieHeader)
+	}
+	if challenge.Rotated != nil {
+		t.Fatalf("expected nil Rotated when only __cf_bm was returned so forum cookies stay intact, got %#v", challenge.Rotated)
+	}
+
+	// Case 2: connect_sess present alongside forum + CF cookies -> only connect_sess is sent,
+	// and if server rotates connect_sess, Rotated preserves _t/_forum_session while stripping CF cookies.
+	idp2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenCookieHeader = r.Header.Get("Cookie")
+		http.SetCookie(w, &http.Cookie{Name: "connect_sess", Value: "c-rotated", Path: "/"})
+		http.SetCookie(w, &http.Cookie{Name: "__cf_bm", Value: "drop-bm", Path: "/"})
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, "cf-chl challenge-platform")
+	}))
+	defer idp2.Close()
+	p.OAuthEndpoints["linuxdo"] = OAuthEndpoint{AuthorizeURL: idp2.URL + "/oauth2/authorize", CookieDomain: "127.0.0.1"}
+	_, err = p.oauthLogin(context.Background(), testSession(site.URL, provider.Credentials{
+		"auth_mode":      []byte("oauth"),
+		"oauth_provider": []byte("linuxdo"),
+		"oauth_cookie":   []byte(rawForumOnly + "; connect_sess=c-old"),
+	}))
+	if !errors.Is(err, provider.ErrChallengeRequired) || !errors.As(err, &challenge) {
+		t.Fatalf("expected ChallengeOAuth, got: %v", err)
+	}
+	if seenCookieHeader != "connect_sess=c-old" {
+		t.Fatalf("expected only connect_sess sent to connect.linux.do, got %q", seenCookieHeader)
+	}
+	rotated := string(challenge.Rotated["oauth_cookie"])
+	if !strings.Contains(rotated, "_t=forum-t") || !strings.Contains(rotated, "_forum_session=forum-sess") || !strings.Contains(rotated, "connect_sess=c-rotated") {
+		t.Fatalf("rotated oauth_cookie lost forum or connect session: %q", rotated)
+	}
+	for _, forbidden := range []string{"cf_clearance", "__cf_ob", "__cf_bm", "_cfuvid", "cf_chl_rc_ni", "_ga"} {
+		if strings.Contains(rotated, forbidden) {
+			t.Fatalf("rotated oauth_cookie leaked %s: %q", forbidden, rotated)
+		}
+	}
+}

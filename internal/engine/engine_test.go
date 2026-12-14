@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -225,4 +226,50 @@ func mustLocation(name string) *time.Location {
 		panic(err)
 	}
 	return location
+}
+
+type failingClassifiedSolver struct{ err error }
+
+func (f failingClassifiedSolver) Solve(context.Context, provider.ChallengeRequest) (provider.ChallengeSolution, error) {
+	return provider.ChallengeSolution{}, f.err
+}
+
+type classifiedTestErr struct{ category, msg string }
+
+func (e classifiedTestErr) Error() string         { return e.category + ": " + e.msg }
+func (e classifiedTestErr) ErrorCategory() string { return e.category }
+
+func TestRunnerPreservesSanitizedSolverErrorSummary(t *testing.T) {
+	store := testEngineStore(t)
+	id := addTestAccount(t, store)
+	if _, err := store.PutCredential(context.Background(), id, "oauth_cookie", []byte("super-secret-cookie"), 0); err != nil {
+		t.Fatal(err)
+	}
+	p := fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
+		return provider.CheckInResult{}, testChallenge{}
+	}}
+	s := failingClassifiedSolver{err: classifiedTestErr{category: "vlm_max_tokens_exhausted", msg: "视觉模型输出被 max_tokens 截断"}}
+	r := newTestRunner(store, p, s)
+	job, err := r.Enqueue(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := awaitJob(t, r, job.ID)
+	if finished.Status != JobFailed {
+		t.Fatalf("expected JobFailed, got %+v", finished)
+	}
+	if !strings.Contains(finished.Error, "vlm_max_tokens_exhausted") {
+		t.Fatalf("runner swallowed classified solver error: %q", finished.Error)
+	}
+	// Ensure credentials inside arbitrary errors are still redacted.
+	s2 := failingClassifiedSolver{err: errors.New("broken with super-secret-cookie?token=abc")}
+	r2 := newTestRunner(store, p, s2)
+	job2, err := r2.Enqueue(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished2 := awaitJob(t, r2, job2.ID)
+	if strings.Contains(finished2.Error, "super-secret-cookie") || strings.Contains(finished2.Error, "token=abc") {
+		t.Fatalf("runner leaked secret or query in error summary: %q", finished2.Error)
+	}
 }

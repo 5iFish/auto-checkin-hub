@@ -182,3 +182,161 @@ func TestStoreGatewayAndBrowserAction(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type scriptedVision struct {
+	calls int
+	fn    func(step int) (llm.Decision, string, error)
+}
+
+func (v *scriptedVision) Decide(ctx context.Context, req llm.DecisionRequest) (llm.Decision, string, error) {
+	v.calls++
+	return v.fn(v.calls)
+}
+
+func TestVLMTransientRetriesClassifiedTraceTimeoutAndHTTP5xxReload(t *testing.T) {
+	// 1. Default solver timeout is 5m and ACH_SOLVER_TIMEOUT overrides it.
+	factoryNoop := &fakeFactory{make: func(int) (browser.Session, error) { return &fakeSession{state: browser.State{Completed: true}}, nil }}
+	t.Setenv("ACH_SOLVER_TIMEOUT", "")
+	sDef, err := New(Options{Browser: factoryNoop})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sDef.options.Timeout != 5*time.Minute || sDef.options.TurnstilePassiveChecks != 12 {
+		t.Fatalf("unexpected defaults: timeout=%s turnstilePassive=%d", sDef.options.Timeout, sDef.options.TurnstilePassiveChecks)
+	}
+	t.Setenv("ACH_SOLVER_TIMEOUT", "7m")
+	sEnv, err := New(Options{Browser: factoryNoop})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sEnv.options.Timeout != 7*time.Minute {
+		t.Fatalf("ACH_SOLVER_TIMEOUT not applied: %s", sEnv.options.Timeout)
+	}
+
+	// 2. Single-step VLM transient failures retry without destroying browser session,
+	// and traces record real model name + sanitized error_category.
+	store, id := testStore(t)
+	session := &fakeSession{state: browser.State{Challenge: true}}
+	factory := &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}
+	vision := &scriptedVision{fn: func(call int) (llm.Decision, string, error) {
+		switch call {
+		case 1:
+			return llm.Decision{}, "deepseek", &llm.CallError{Provider: "deepseek", Model: "deepseek-v4-1-flash", Category: llm.ErrCategoryMaxTokensExhausted, Err: llm.ErrMaxTokensExhausted}
+		case 2:
+			return llm.Decision{}, "deepseek", &llm.CallError{Provider: "deepseek", Model: "deepseek-v4-1-flash", Category: llm.ErrCategoryTimeout, Err: context.DeadlineExceeded}
+		default:
+			return llm.Decision{Action: llm.ActionClickMark, MarkID: 1}, "deepseek", nil
+		}
+	}}
+	s := makeSolver(t, factory, vision, store, baseAccess(id, "turnstile"), func(o *Options) { o.MaxSteps = 6 })
+	if _, err := s.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeTurnstile, URL: "https://site.test"}); err != nil {
+		t.Fatalf("transient VLM errors should retry and succeed on same session: %v", err)
+	}
+	if len(factory.opens) != 1 || vision.calls != 3 {
+		t.Fatalf("expected 1 browser session and 3 VLM calls, got opens=%d calls=%d", len(factory.opens), vision.calls)
+	}
+	traces, err := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawMaxTokensTrace, sawTimeoutTrace bool
+	for _, tr := range traces {
+		if tr.Metadata["action"] == "model" && tr.Status == "failed" {
+			if tr.Metadata["model"] != "deepseek" || tr.Metadata["provider_model"] != "deepseek-v4-1-flash" {
+				t.Fatalf("failed model trace missing real model names: %+v", tr.Metadata)
+			}
+			if tr.Metadata["error_category"] == string(llm.ErrCategoryMaxTokensExhausted) {
+				sawMaxTokensTrace = true
+			}
+			if tr.Metadata["error_category"] == string(llm.ErrCategoryTimeout) {
+				sawTimeoutTrace = true
+			}
+		}
+	}
+	if !sawMaxTokensTrace || !sawTimeoutTrace {
+		t.Fatalf("missing classified VLM failure traces: maxTokens=%v timeout=%v traces=%+v", sawMaxTokensTrace, sawTimeoutTrace, traces)
+	}
+
+	// 3. Persistent VLM failures (3 consecutive) abort early with ClassifiedError.
+	store2, id2 := testStore(t)
+	failVision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+		return llm.Decision{}, "deepseek", &llm.CallError{Provider: "deepseek", Model: "deepseek-v4-1-flash", Category: llm.ErrCategoryMaxTokensExhausted, Err: llm.ErrMaxTokensExhausted}
+	}}
+	s2 := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return &fakeSession{}, nil }}, failVision, store2, baseAccess(id2, "turnstile"), func(o *Options) { o.MaxSteps = 10 })
+	_, err = s2.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeTurnstile, URL: "https://site.test"})
+	var classified *ClassifiedError
+	if !errors.As(err, &classified) || classified.Category != string(llm.ErrCategoryMaxTokensExhausted) {
+		t.Fatalf("expected ClassifiedError(vlm_max_tokens_exhausted), got %v", err)
+	}
+	if failVision.calls != 3 {
+		t.Fatalf("expected abort after 3 consecutive VLM failures, got %d calls", failVision.calls)
+	}
+
+	// 4. Turnstile extended passive wait resolves on check #10 without invoking VLM.
+	checks := 0
+	turnstileSess := &fakeSession{observe: func(f *fakeSession) browser.State {
+		checks++
+		if checks >= 10 {
+			return browser.State{URL: "https://site.test", Completed: true, DocumentStatus: 200}
+		}
+		return browser.State{URL: "https://site.test", Challenge: true, DocumentStatus: 403}
+	}}
+	neverVision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+		t.Error("VLM should not be called when Turnstile resolves during extended passive wait")
+		return llm.Decision{Action: llm.ActionFailed}, "deepseek", nil
+	}}
+	sTurnstile, err := New(Options{
+		Browser:      &fakeFactory{make: func(int) (browser.Session, error) { return turnstileSess, nil }},
+		Vision:       neverVision,
+		PollInterval: time.Millisecond,
+		Sleep:        func(context.Context, time.Duration) error { return nil },
+		Resolve:      func(context.Context, provider.ChallengeRequest) (Access, error) { return baseAccess(0, "waf"), nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sTurnstile.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeWAF, URL: "https://site.test"}); err != nil {
+		t.Fatalf("extended Turnstile passive wait failed: %v (checks=%d)", err, checks)
+	}
+	if checks != 10 || neverVision.calls != 0 {
+		t.Fatalf("unexpected Turnstile passive wait behavior: checks=%d vlmCalls=%d", checks, neverVision.calls)
+	}
+
+	// 5. Main document HTTP 520 skips VLM, performs bounded backoff reloads, and returns origin_http_520 if persistent.
+	store520, id520 := testStore(t)
+	navCount := 0
+	sess520 := &fakeSession{}
+	sess520.observe = func(f *fakeSession) browser.State {
+		return browser.State{URL: "https://site.test/oauth2/authorize?__cf_chl_rt_tk=stale", DocumentStatus: 520}
+	}
+	navWrapper := &countingNavSession{fakeSession: sess520, onNav: func(u string) { navCount++ }}
+	vlm520 := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+		t.Error("VLM must be skipped on HTTP 520 error page")
+		return llm.Decision{Action: llm.ActionFailed}, "deepseek", nil
+	}}
+	s520 := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return navWrapper, nil }}, vlm520, store520, baseAccess(id520, "waf"), func(o *Options) { o.MaxSteps = 6 })
+	_, err = s520.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeWAF, URL: "https://site.test/oauth2/authorize"})
+	if !errors.As(err, &classified) || classified.Category != "origin_http_520" {
+		t.Fatalf("expected ClassifiedError(origin_http_520), got %v", err)
+	}
+	if vlm520.calls != 0 || navCount != 3 { // 1 initial navigate + 2 reloads
+		t.Fatalf("expected 0 VLM calls and 3 navigations (1 initial + 2 reloads), got vlm=%d nav=%d", vlm520.calls, navCount)
+	}
+	if navWrapper.lastURL != "https://site.test/oauth2/authorize" {
+		t.Fatalf("expected reload to strip __cf_chl_rt_tk, got %q", navWrapper.lastURL)
+	}
+}
+
+type countingNavSession struct {
+	*fakeSession
+	onNav   func(string)
+	lastURL string
+}
+
+func (c *countingNavSession) Navigate(ctx context.Context, u string) error {
+	c.lastURL = u
+	if c.onNav != nil {
+		c.onNav(u)
+	}
+	return c.fakeSession.Navigate(ctx, u)
+}
