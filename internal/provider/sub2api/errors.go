@@ -29,23 +29,22 @@ func (e *ChallengeError) ChallengeRequest() provider.ChallengeRequest { return e
 func (e *ChallengeError) RetryAfterDuration() time.Duration           { return e.RetryAfter }
 func (e *ChallengeError) RotatedCredentials() provider.Credentials    { return e.Rotated }
 
-func newChallenge(base string, kind provider.ChallengeType, response *http.Response, page string) *ChallengeError {
+func siteLoginURL(base string) string {
+	return strings.TrimRight(strings.TrimSpace(base), "/") + "/login"
+}
+
+// The caller chooses a browser destination. An API response only supplies retry
+// timing, never a navigable URL (its request may even be POST-only).
+func newChallenge(browserURL string, kind provider.ChallengeType, response *http.Response, page string) *ChallengeError {
 	idBytes := make([]byte, 12)
 	_, _ = rand.Read(idBytes)
 	if len(page) > 1200 {
 		page = page[:1200]
 	}
-	requestURL := base
-	if response != nil && response.Request != nil && response.Request.URL != nil {
-		// OAuth code 和 token 不进入挑战 URL；状态由加密凭据及 Metadata 维护。
-		clean := *response.Request.URL
-		clean.RawQuery, clean.Fragment = "", ""
-		requestURL = clean.String()
-	}
 	return &ChallengeError{
 		Challenge: provider.ChallengeRequest{
 			ID: hex.EncodeToString(idBytes), Site: provider.SiteSub2API, Type: kind,
-			URL: requestURL, PageText: page, ExpiresAt: time.Now().Add(10 * time.Minute),
+			URL: browserURL, PageText: page, ExpiresAt: time.Now().Add(10 * time.Minute),
 		},
 		RetryAfter: retryAfter(response),
 	}

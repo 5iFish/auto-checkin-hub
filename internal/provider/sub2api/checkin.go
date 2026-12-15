@@ -374,33 +374,6 @@ func (p *Provider) checkInByBrowserAction(ctx context.Context, session provider.
 		return p.reconcileBrowserAction(ctx, session, solution, baseline, hasBaseline)
 	}
 
-	// Capture optional Tier 3 allowance baseline before opening the check-in page.
-	// Propagate WAF/OAuth challenges first; if the session expired on an account
-	// with browser-capable credentials, still open the check-in page so the
-	// browser session can handle login redirect and verify via Tier 1 / Tier 2.
-	if err := p.ensureSession(ctx, session); err != nil {
-		if errors.Is(err, provider.ErrChallengeRequired) || !canReloginInBrowser(session) {
-			return provider.CheckInResult{}, err
-		}
-		delete(session.Credentials, "browser_action_baseline")
-		delete(session.Credentials, "browser_action_baseline_at")
-		delete(session.Credentials, "browser_action_quota_before")
-	} else {
-		before, err := p.GetProfile(ctx, session)
-		if err != nil {
-			if errors.Is(err, provider.ErrChallengeRequired) || !canReloginInBrowser(session) {
-				return provider.CheckInResult{}, err
-			}
-			delete(session.Credentials, "browser_action_baseline")
-			delete(session.Credentials, "browser_action_baseline_at")
-			delete(session.Credentials, "browser_action_quota_before")
-		} else {
-			session.Credentials["browser_action_baseline"] = []byte(strconv.FormatInt(profileTotal(before), 10))
-			session.Credentials["browser_action_baseline_at"] = []byte(time.Now().UTC().Format(time.RFC3339))
-			session.Credentials["browser_action_quota_before"] = []byte(strconv.FormatInt(before.Quota, 10))
-		}
-	}
-
 	path := strings.TrimSpace(credentialsValue(session, "checkin_page_path"))
 	if path == "" {
 		path = "/dashboard"
@@ -408,8 +381,33 @@ func (p *Provider) checkInByBrowserAction(ctx context.Context, session provider.
 	if !validCheckinPath(path) {
 		return provider.CheckInResult{}, errors.New("invalid check-in page path")
 	}
-	target := strings.TrimRight(session.Account.BaseURL, "/") + path
+	base, err := normalizeBaseURL(session.Account.BaseURL)
+	if err != nil {
+		return provider.CheckInResult{}, err
+	}
+	target := base + path
 	challenge := newChallenge(target, provider.ChallengeUnknown, nil, "打开账号页面，完成验证并点击每日签到或领取福利按钮，然后按分层证据核验结果。")
+
+	// A site login or verification during the optional Tier 3 preflight belongs
+	// to this page action. The solver returns here after any local login.
+	before, err := p.GetProfile(ctx, session)
+	if err != nil {
+		var verification *ChallengeError
+		if errors.As(err, &verification) && verification.Challenge.Metadata["action"] != "oauth" {
+			challenge.Challenge.Type = verification.Challenge.Type
+			challenge.RetryAfter = verification.RetryAfter
+		} else if isChallengeError(err) || !canReloginInBrowser(session) {
+			return provider.CheckInResult{}, err
+		}
+		// Explicitly clear old values so a snapshot reload cannot revive them.
+		session.Credentials["browser_action_baseline"] = nil
+		session.Credentials["browser_action_baseline_at"] = nil
+		session.Credentials["browser_action_quota_before"] = nil
+	} else {
+		session.Credentials["browser_action_baseline"] = []byte(strconv.FormatInt(profileTotal(before), 10))
+		session.Credentials["browser_action_baseline_at"] = []byte(time.Now().UTC().Format(time.RFC3339))
+		session.Credentials["browser_action_quota_before"] = []byte(strconv.FormatInt(before.Quota, 10))
+	}
 	challenge.Challenge.Metadata = map[string]string{
 		"action":       "browser_action",
 		"verification": "stratified_evidence",

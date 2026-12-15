@@ -113,10 +113,18 @@ func (c *Client) request(ctx context.Context, base, method, path, token, cookie 
 	}
 	if isChallengeResponse(res, raw) {
 		kind := challengeKind(string(raw))
-		if kind == provider.ChallengeUnknown {
+		// Only an explicit OAuth flow supplies a trusted callback and state.
+		if kind == provider.ChallengeUnknown || kind == provider.ChallengeOAuth {
 			kind = provider.ChallengeWAF
 		}
-		return nil, res, newChallenge(base, kind, res, "Site verification required")
+		target := normalized
+		switch path {
+		case "/api/v1/auth/login", "/api/v1/auth/login/2fa", "/api/v1/auth/refresh",
+			"/api/v1/auth/me", "/api/v1/user/profile",
+			"/api/v1/subscriptions/active", "/api/v1/subscriptions/summary":
+			target = siteLoginURL(normalized)
+		}
+		return nil, res, newChallenge(target, kind, res, "Site verification required")
 	}
 	var env map[string]json.RawMessage
 	envErr := json.Unmarshal(raw, &env)

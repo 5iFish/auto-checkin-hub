@@ -301,16 +301,14 @@ func (p *Provider) ensureSession(ctx context.Context, session provider.Session) 
 
 func (p *Provider) authorizedRequest(ctx context.Context, session provider.Session, method, path string, body any) (json.RawMessage, *http.Response, error) {
 	request := func() (json.RawMessage, *http.Response, error) {
-		return p.client.request(siteChallengeContext(ctx, session), session.Account.BaseURL, method, path, credentialsValue(session, "access_token"), credentialsValue(session, "cookie"), body)
+		data, res, err := p.client.request(siteChallengeContext(ctx, session), session.Account.BaseURL, method, path, credentialsValue(session, "access_token"), credentialsValue(session, "cookie"), body)
+		if !isChallengeError(err) && (statusCode(err, res)/100 == 3 || errors.Is(err, errUnsupportedResponse) && looksLikeHTML(data)) {
+			return nil, res, newChallenge(siteLoginURL(session.Account.BaseURL), provider.ChallengeUnknown, res, "Unexpected redirect or authentication page requires browser renewal")
+		}
+		return data, res, err
 	}
 	data, res, err := request()
-	if isChallengeError(err) {
-		return nil, res, err
-	}
-	if statusCode(err, res)/100 == 3 || errors.Is(err, errUnsupportedResponse) && looksLikeHTML(data) {
-		return nil, res, newChallenge(session.Account.BaseURL, provider.ChallengeOAuth, nil, "Unexpected redirect or authentication page requires browser renewal")
-	}
-	if statusCode(err, res) != http.StatusUnauthorized {
+	if isChallengeError(err) || statusCode(err, res) != http.StatusUnauthorized {
 		return data, res, err
 	}
 	rotated, refreshErr := p.Refresh(ctx, session)

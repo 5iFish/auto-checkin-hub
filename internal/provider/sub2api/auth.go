@@ -28,7 +28,7 @@ func (p *Provider) Refresh(ctx context.Context, session provider.Session) (provi
 			return bundle, err
 		}
 		if statusCode(err, response)/100 == 3 {
-			return nil, newChallenge(session.Account.BaseURL+"/login", provider.ChallengeUnknown, nil, "Session refresh redirected; browser renewal required")
+			return nil, newChallenge(siteLoginURL(session.Account.BaseURL), provider.ChallengeUnknown, response, "Session refresh redirected; browser renewal required")
 		}
 		if isChallengeError(err) || !errors.Is(err, errUnsupportedResponse) && !unsupportedStatus(statusCode(err, response)) && statusCode(err, response) != http.StatusUnauthorized && statusCode(err, response) != http.StatusBadRequest {
 			return nil, err
@@ -53,7 +53,7 @@ func (p *Provider) login(ctx context.Context, session provider.Session) (provide
 	if credentialsValue(session, "password") != "" {
 		return p.passwordLogin(ctx, session)
 	}
-	challenge := newChallenge(session.Account.BaseURL, provider.ChallengeUnknown, nil, "Saved site session expired; renew authentication in the browser")
+	challenge := newChallenge(siteLoginURL(session.Account.BaseURL), provider.ChallengeUnknown, nil, "Saved site session expired; renew authentication in the browser")
 	challenge.Challenge.Metadata = map[string]string{"action": "login", "account_id": strconv.FormatInt(session.Account.ID, 10), "base_url": session.Account.BaseURL}
 	return nil, challenge
 }
@@ -69,7 +69,7 @@ func (p *Provider) passwordLogin(ctx context.Context, session provider.Session) 
 	data, response, err := p.client.request(ctx, session.Account.BaseURL, http.MethodPost, "/api/v1/auth/login", "", credentialsValue(session, "cookie"), body)
 	if err != nil {
 		if statusCode(err, response)/100 == 3 || errors.Is(err, errUnsupportedResponse) && looksLikeHTML(data) {
-			return nil, newChallenge(session.Account.BaseURL+"/login", provider.ChallengeUnknown, nil, "Login requires browser verification")
+			return nil, newChallenge(siteLoginURL(session.Account.BaseURL), provider.ChallengeUnknown, response, "Login requires browser verification")
 		}
 		return nil, err
 	}
@@ -88,7 +88,7 @@ func (p *Provider) passwordLogin(ctx context.Context, session provider.Session) 
 		return nil, err
 	}
 	if code == "" {
-		challenge := newChallenge(session.Account.BaseURL+"/login", provider.ChallengeUnknown, nil, "TOTP authentication required")
+		challenge := newChallenge(siteLoginURL(session.Account.BaseURL), provider.ChallengeUnknown, response, "TOTP authentication required")
 		challenge.Challenge.Metadata = map[string]string{"action": "totp", "account_id": strconv.FormatInt(session.Account.ID, 10)}
 		return nil, challenge
 	}
@@ -101,7 +101,7 @@ func (p *Provider) passwordLogin(ctx context.Context, session provider.Session) 
 	data, response, err = p.client.request(ctx, session.Account.BaseURL, http.MethodPost, "/api/v1/auth/login/2fa", "", credentialsValue(session, "cookie"), second)
 	if err != nil {
 		if status := statusCode(err, response); !isChallengeError(err) && (status == 400 || status == 401) {
-			challenge := newChallenge(session.Account.BaseURL+"/login", provider.ChallengeUnknown, nil, "TOTP authentication requires automatic renewal")
+			challenge := newChallenge(siteLoginURL(session.Account.BaseURL), provider.ChallengeUnknown, response, "TOTP authentication requires automatic renewal")
 			challenge.Challenge.Metadata = map[string]string{"action": "totp"}
 			return nil, challenge
 		}
