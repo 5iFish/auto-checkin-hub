@@ -148,6 +148,11 @@ func (s *Scheduler) Tick(ctx context.Context) error {
 		ready = append(ready, account)
 	}
 	for _, job := range s.runner.EnqueueBatch(ctx, ready) {
+		// A manual job returned by deduplication does not own the due slot.
+		// Leave it due and try again on the next tick after that job finishes.
+		if !job.scheduled {
+			continue
+		}
 		s.mu.Lock()
 		s.pending[job.AccountID] = job.ID
 		s.mu.Unlock()
@@ -229,7 +234,14 @@ func (s *Scheduler) doneForPlanned(account storage.Account, plannedAt time.Time)
 			threshold = base
 		}
 	}
-	return !account.LastCheckInAt.Before(threshold)
+	return successSince(account, threshold)
+}
+
+// A result reconciled after a reset can still belong to the previous cycle.
+// Legacy records without a start timestamp retain their original semantics.
+func successSince(account storage.Account, threshold time.Time) bool {
+	return account.LastCheckInAt != nil && !account.LastCheckInAt.Before(threshold) &&
+		(account.LastSuccessStartedAt == nil || !account.LastSuccessStartedAt.Before(threshold))
 }
 
 func (s *Scheduler) initialPlan(account storage.Account, now time.Time) (time.Time, error) {
@@ -243,7 +255,7 @@ func (s *Scheduler) initialPlan(account storage.Account, now time.Time) (time.Ti
 	// Only treat today's scheduled run as complete when last_checkin_at occurred
 	// at or after today's scheduled base time (before additive jitter). Earlier
 	// same-day runs (e.g. before a midday site reset) must not skip today's slot.
-	lastDoneToday := account.LastCheckInAt != nil && !account.LastCheckInAt.Before(today)
+	lastDoneToday := successSince(account, today)
 	if !lastDoneToday && !candidate.After(localNow) {
 		return now.Add(2*time.Minute + s.random(0, 3*time.Minute)), nil
 	}

@@ -28,6 +28,7 @@ type Account struct {
 	LastError            string     `json:"last_error,omitempty"`
 	LastCheckInAt        *time.Time `json:"last_checkin_at,omitempty"`
 	LastAttemptAt        *time.Time `json:"last_attempt_at,omitempty"`
+	LastSuccessStartedAt *time.Time `json:"-"`
 	LastAttemptPlannedAt *time.Time `json:"-"`
 	PlannedAt            *time.Time `json:"planned_at,omitempty"`
 	CreatedAt            time.Time  `json:"created_at"`
@@ -97,7 +98,7 @@ func (s *Store) DeleteAccount(ctx context.Context, id int64) error {
 	return nil
 }
 
-const accountSelect = `SELECT a.id,a.name,a.site_type,a.base_url,a.enabled,a.auth_mode,a.checkin_mode,a.checkin_at,a.jitter_minutes,a.timezone,a.status,a.last_error,a.last_checkin_at,a.last_attempt_at,a.last_attempt_planned_at,a.planned_at,a.proxy_id,COALESCE(p.name,''),a.created_at,a.updated_at FROM accounts a LEFT JOIN proxies p ON p.id=a.proxy_id`
+const accountSelect = `SELECT a.id,a.name,a.site_type,a.base_url,a.enabled,a.auth_mode,a.checkin_mode,a.checkin_at,a.jitter_minutes,a.timezone,a.status,a.last_error,a.last_checkin_at,a.last_attempt_at,a.last_attempt_planned_at,a.last_success_started_at,a.planned_at,a.proxy_id,COALESCE(p.name,''),a.created_at,a.updated_at FROM accounts a LEFT JOIN proxies p ON p.id=a.proxy_id`
 
 func (s *Store) GetAccount(ctx context.Context, id int64) (Account, error) {
 	return scanAccount(s.db.QueryRowContext(ctx, accountSelect+` WHERE a.id=?`, id))
@@ -128,10 +129,10 @@ type rowScanner interface{ Scan(...any) error }
 func scanAccount(row rowScanner) (Account, error) {
 	var a Account
 	var enabled int
-	var last, lastAttempt, lastAttemptPlanned, planned sql.NullString
+	var last, lastAttempt, lastAttemptPlanned, successStart, planned sql.NullString
 	var proxyID sql.NullInt64
 	var created, updated string
-	err := row.Scan(&a.ID, &a.Name, &a.SiteType, &a.BaseURL, &enabled, &a.AuthMode, &a.CheckInMode, &a.CheckInAt, &a.JitterMinutes, &a.Timezone, &a.Status, &a.LastError, &last, &lastAttempt, &lastAttemptPlanned, &planned, &proxyID, &a.ProxyName, &created, &updated)
+	err := row.Scan(&a.ID, &a.Name, &a.SiteType, &a.BaseURL, &enabled, &a.AuthMode, &a.CheckInMode, &a.CheckInAt, &a.JitterMinutes, &a.Timezone, &a.Status, &a.LastError, &last, &lastAttempt, &lastAttemptPlanned, &successStart, &planned, &proxyID, &a.ProxyName, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Account{}, ErrAccountNotFound
 	}
@@ -159,6 +160,9 @@ func scanAccount(row rowScanner) (Account, error) {
 		return Account{}, err
 	}
 	if a.LastAttemptPlannedAt, err = parse(lastAttemptPlanned); err != nil {
+		return Account{}, err
+	}
+	if a.LastSuccessStartedAt, err = parse(successStart); err != nil {
 		return Account{}, err
 	}
 	if a.PlannedAt, err = parse(planned); err != nil {
@@ -269,6 +273,7 @@ func (s *Store) SetAccountPlannedAt(ctx context.Context, id int64, planned time.
 }
 
 type CheckInRecord struct {
+	StartedAt       *time.Time
 	AttemptedPlanAt *time.Time
 	Status          string
 	Outcome         string
@@ -332,10 +337,11 @@ func (s *Store) SaveCheckInRecord(ctx context.Context, id int64, record CheckInR
 			last_error=CASE WHEN ? IN ('succeeded','already_checked_in') THEN '' ELSE ? END,
 			last_attempt_at=?,
 			last_attempt_planned_at=CASE WHEN ? IS NOT NULL THEN ? ELSE last_attempt_planned_at END,
+			last_success_started_at=CASE WHEN ? IN ('succeeded','already_checked_in') THEN ? ELSE last_success_started_at END,
 			last_checkin_at=CASE WHEN ? IN ('succeeded','already_checked_in') THEN ? ELSE last_checkin_at END,
 			updated_at=CURRENT_TIMESTAMP
 		WHERE id=?`,
-		record.Status, record.Status, record.Message, ts, nullableTime(record.AttemptedPlanAt), nullableTime(record.AttemptedPlanAt), record.Status, ts, id); err != nil {
+		record.Status, record.Status, record.Message, ts, nullableTime(record.AttemptedPlanAt), nullableTime(record.AttemptedPlanAt), record.Status, nullableTime(record.StartedAt), record.Status, ts, id); err != nil {
 		return err
 	}
 	return tx.Commit()

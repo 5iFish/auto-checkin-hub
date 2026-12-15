@@ -466,6 +466,26 @@ async function runScenario(name, fetchHandler) {
   rejectInitialAccounts(new Error("stale load failed"));
   await s6.flushMicrotasks();
   assert.strictEqual(s6.getNode("#accounts-message").textContent, newRunMessage, "stale initial load catch overwrote run-all");
+  // A delayed 401 from the previous login must not clear a newly issued session.
+  let resolveOld401;
+  const s7 = await runScenario("stale-401-after-relogin", (path) => {
+    if (path === "/api/v1/health") return ok({ status: "ok" });
+    if (path === "/api/v1/settings") return ok({ checkin_at: "09:00", jitter_minutes: 0, timezone: "UTC" });
+    if (path === "/api/v1/system/info") return ok({ version: "test", providers: [], browser: {} });
+    if (path === "/api/v1/proxies") return ok({ proxies: [] });
+    if (path.startsWith("/api/v1/usage/summary")) return ok({ totals: {}, accounts: [], models: [], series: [] });
+    if (path === "/api/v1/checkin/run-all") return new Promise((resolve) => { resolveOld401 = resolve; });
+    if (path === "/api/v1/accounts") return ok({ accounts: [] });
+    if (path === "/api/v1/jobs") return ok({ jobs: [] });
+    return ok({});
+  });
+  s7.getNode("#run-all").click();
+  await s7.flushMicrotasks();
+  s7.getNode("#logout").click();
+  s7.storage.set("ach-session", "fresh-token");
+  resolveOld401({ ok: false, status: 401, json: async () => ({ error: "expired" }) });
+  await s7.flushMicrotasks();
+  assert.strictEqual(s7.storage.get("ach-session"), "fresh-token", "stale 401 cleared fresh session token");
   console.log("FRONTEND_POLLING_TESTS_OK");
 })().catch((err) => {
   console.error(err);

@@ -29,6 +29,7 @@
   let pollEpoch = 0;
   let accountLoadSequence = 0;
   let accountStateEpoch = 0;
+  let authEpoch = 0;
   let pollErrorStreak = 0;
 
   const API_DEFAULT_TIMEOUT_MS = 15000;
@@ -808,6 +809,7 @@
   function sessionToken() { return sessionStorage.getItem(tokenKey) || ""; }
 
   async function api(path, options = {}) {
+    const requestEpoch = authEpoch;
     const { timeoutMs = API_DEFAULT_TIMEOUT_MS, signal: externalSignal, ...fetchOptions } = options;
     const headers = new Headers(fetchOptions.headers || {});
     if (fetchOptions.body) headers.set("Content-Type", "application/json");
@@ -841,6 +843,7 @@
       if (!response.ok) {
         const error = new Error(payload.error || `请求失败 (${response.status})`);
         error.status = response.status;
+        error.authEpoch = requestEpoch;
         throw error;
       }
       return payload;
@@ -877,8 +880,7 @@
     pollInFlight = false;
     accountLoadSequence += 1;
     accountStateEpoch += 1;
-    // Do not pretend an in-flight request settled; its identity guard keeps
-    // it from mutating state, and prevents overlapping replacement polls.
+    // An old request may still settle. Its ID no longer owns the polling slot.
     pollErrorStreak = 0;
     if (clearTracking) {
       activeRunStarts.clear();
@@ -1061,6 +1063,8 @@
 
   function setAuthError(error) {
     if (error.status !== 401) return false;
+    if (error.authEpoch !== undefined && error.authEpoch !== authEpoch) return true;
+    authEpoch += 1;
     stopPolling(true);
     sessionStorage.removeItem(tokenKey);
     if (accountDialog.open) accountDialog.close();
@@ -1503,6 +1507,7 @@
     buttonEl.disabled = true;
     try {
       const result = await api("/api/v1/auth/login", { method: "POST", body: JSON.stringify({ admin_token: secret, password: secret }) });
+      authEpoch += 1;
       sessionStorage.setItem(tokenKey, result.token);
       loginForm.reset();
       await loadDashboard();
@@ -1624,7 +1629,7 @@
     void loadUsageSummary(true);
   });
 
-  logoutButton.addEventListener("click", () => { stopPolling(true); sessionStorage.removeItem(tokenKey); window.dispatchEvent(new Event('ach:expired')); displayLogin(); });
+  logoutButton.addEventListener("click", () => { authEpoch += 1; stopPolling(true); sessionStorage.removeItem(tokenKey); window.dispatchEvent(new Event('ach:expired')); displayLogin(); });
   window.addEventListener('ach:expired', () => { setAuthError({ status: 401 }); });
   window.addEventListener('beforeunload', () => { stopPolling(false); });
 

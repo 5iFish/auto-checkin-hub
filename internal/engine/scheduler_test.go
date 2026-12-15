@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -410,5 +411,97 @@ func TestScheduledPreflightFailureConsumesDispatchedPlan(t *testing.T) {
 	}
 	if account.LastAttemptPlannedAt == nil || !account.LastAttemptPlannedAt.Equal(plan) {
 		t.Fatalf("preflight failure did not consume dispatched plan: %+v", account)
+	}
+}
+
+func TestManualRunCrossingDueTimeDoesNotConsumeScheduledPlan(t *testing.T) {
+	ctx := context.Background()
+	store := testEngineStore(t)
+	id, err := store.CreateAccountWithOptions(ctx, storage.AccountInput{Name: "crossing-manual", SiteType: "newapi", BaseURL: "http://127.0.0.1:8000", Enabled: true, AuthMode: "token", CheckInMode: "api", CheckInAt: "12:30", Timezone: "Asia/Shanghai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc := mustLocation("Asia/Shanghai")
+	plan := time.Date(2026, 12, 16, 12, 30, 0, 0, loc).UTC()
+	if err := store.SetAccountPlannedAt(ctx, id, plan); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	runner := newTestRunner(store, fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+			return provider.CheckInResult{Succeeded: true, Message: "manual result", CheckedAt: plan.Add(-time.Minute)}, nil
+		}
+		return provider.CheckInResult{Succeeded: true, Message: "scheduled result", CheckedAt: plan}, nil
+	}}, nil)
+	defer runner.Close()
+	manual, err := runner.Enqueue(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	now := plan
+	scheduler := NewScheduler(store, runner, config.ScheduleConfig{}, SchedulerOptions{Now: func() time.Time { return now }, Random: noRandom})
+	tickErr := scheduler.Tick(ctx)
+	close(release)
+	if tickErr != nil {
+		t.Fatal(tickErr)
+	}
+	if job := awaitJob(t, runner, manual.ID); job.Status != JobSucceeded {
+		t.Fatalf("manual run failed: %+v", job)
+	}
+	now = plan.Add(time.Minute)
+	if err := scheduler.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	account, err := store.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if account.PlannedAt == nil || !account.PlannedAt.Equal(plan) {
+		t.Fatalf("manual run consumed due scheduled slot: %+v", account.PlannedAt)
+	}
+	deadline := time.Now().Add(time.Second)
+	for calls.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("scheduled run did not dispatch after manual completion: calls=%d", calls.Load())
+	}
+}
+
+func TestRunAllLateCompletionDoesNotSuppressRestartCatchup(t *testing.T) {
+	ctx := context.Background()
+	store := testEngineStore(t)
+	id := addTestAccount(t, store)
+	plan := time.Now().UTC().Add(time.Hour).Truncate(time.Minute)
+	if err := store.SetAccountPlannedAt(ctx, id, plan); err != nil {
+		t.Fatal(err)
+	}
+	runner := newTestRunner(store, fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
+		return provider.CheckInResult{Succeeded: true, Message: "ok", CheckedAt: plan.Add(time.Minute)}, nil
+	}}, nil)
+	defer runner.Close()
+	jobs, err := runner.RunAll(ctx)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("run all: %v %v", jobs, err)
+	}
+	if j := awaitJob(t, runner, jobs[0].ID); j.Status != JobSucceeded {
+		t.Fatalf("manual run: %+v", j)
+	}
+	now := plan.Add(2 * time.Minute)
+	sched := NewScheduler(store, runner, config.ScheduleConfig{}, SchedulerOptions{Now: func() time.Time { return now }, Random: noRandom})
+	if err := sched.initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a, err := store.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.PlannedAt == nil || !a.PlannedAt.Equal(now.Add(2*time.Minute)) {
+		t.Fatalf("late manual result hid due plan: %v", a.PlannedAt)
 	}
 }

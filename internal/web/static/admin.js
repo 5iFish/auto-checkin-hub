@@ -10,11 +10,12 @@
   const fields = document.querySelector('#resource-fields');
   let editing = null;
   async function api(path, options = {}) {
-    const headers = new Headers({ Authorization: `Bearer ${sessionStorage.getItem('ach-session') || ''}` });
+    const requestToken = sessionStorage.getItem('ach-session');
+    const headers = new Headers({ Authorization: `Bearer ${requestToken || ''}` });
     if (options.body) headers.set('Content-Type', 'application/json');
     const response = await fetch(`/api/v1/${path}`, { ...options, headers, cache: 'no-store' });
     const data = response.status === 204 ? {} : await response.json();
-    if (response.status === 401) { window.dispatchEvent(new Event('ach:expired')); }
+    if (response.status === 401 && requestToken === sessionStorage.getItem('ach-session')) { window.dispatchEvent(new Event('ach:expired')); }
     if (!response.ok) throw new Error(data.error || `请求失败 (${response.status})`);
     return data;
   }

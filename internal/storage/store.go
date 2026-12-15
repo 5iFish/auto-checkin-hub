@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -70,16 +71,18 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	)`); err != nil {
 		return fmt.Errorf("create migration ledger: %w", err)
 	}
-	migrations := []struct {
+	type schemaMigration struct {
 		version    int
 		statements []string
-	}{
-		{1, schemaV1},
-		{2, schemaV2},
-		{3, schemaV3},
-		{4, schemaV4},
-		{5, schemaV5},
-		{6, schemaV6},
+		apply      func(context.Context, *sql.Tx) error
+	}
+	migrations := []schemaMigration{
+		{version: 1, statements: schemaV1},
+		{version: 2, statements: schemaV2},
+		{version: 3, statements: schemaV3},
+		{version: 4, statements: schemaV4},
+		{version: 5, statements: schemaV5},
+		{version: 6, statements: schemaV6, apply: migrateLegacyBrowserFalseSuccess},
 	}
 	if len(migrations) == 0 || migrations[len(migrations)-1].version != schemaVersion {
 		return errors.New("schema migration list does not match schemaVersion")
@@ -100,6 +103,12 @@ func migrate(ctx context.Context, db *sql.DB) error {
 			if _, err := tx.ExecContext(ctx, statement); err != nil {
 				_ = tx.Rollback()
 				return fmt.Errorf("apply schema migration %d: %w", migration.version, err)
+			}
+		}
+		if migration.apply != nil {
+			if err := migration.apply(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("apply schema migration %d data repair: %w", migration.version, err)
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version) VALUES (?)`, migration.version); err != nil {
@@ -166,37 +175,78 @@ var schemaV5 = []string{
 // schedule one verification instead of trusting it as this cycle's success.
 var schemaV6 = []string{
 	`ALTER TABLE accounts ADD COLUMN last_attempt_planned_at TEXT`,
-	`UPDATE accounts
-	 SET last_attempt_at = last_checkin_at,
-	     last_checkin_at = NULL,
-	     planned_at = NULL,
-	     status = 'unknown',
-	     last_error = 'Legacy browser check-in lacked verifiable cycle evidence; scheduled for recheck.'
-	 WHERE enabled = 1
-	   AND site_type = 'sub2api'
-	   AND checkin_mode = 'browser_action'
-	   AND status = 'succeeded'
-	   AND last_checkin_at IS NOT NULL
-	   AND planned_at IS NOT NULL
-	   AND date(planned_at) = date(last_checkin_at, '+1 day')
-	   AND EXISTS (
-	       SELECT 1 FROM checkin_logs AS l
-	       WHERE l.account_id = accounts.id
-	         AND l.checked_in_at = accounts.last_checkin_at
-	         AND l.status = 'succeeded'
-	         AND COALESCE(l.outcome, '') = ''
-	         AND l.message = 'already checked in today'
-	         AND COALESCE(l.reward, '') = ''
-	         AND l.quota_before IS NULL
-	         AND l.quota_after IS NULL
-	   )
-	   AND NOT EXISTS (
-	       SELECT 1 FROM checkin_logs AS trusted
-	       WHERE trusted.account_id = accounts.id
-	         AND trusted.checked_in_at = accounts.last_checkin_at
-	         AND trusted.status IN ('succeeded','already_checked_in')
-	         AND trusted.evidence_level IN ('network','dom_state')
-	   )`,
+	`ALTER TABLE accounts ADD COLUMN last_success_started_at TEXT`,
+}
+
+// migrateLegacyBrowserFalseSuccess repairs only the exact legacy Sub2API
+// browser-action short-circuit signature. Compare calendar dates in each
+// account's IANA timezone: UTC date() can differ by two days for adjacent local
+// dates, and can differ by one day for two timestamps on the same local date.
+func migrateLegacyBrowserFalseSuccess(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `SELECT a.id, a.last_checkin_at, a.planned_at, a.timezone
+		FROM accounts a
+		WHERE a.enabled=1 AND a.site_type='sub2api' AND a.checkin_mode='browser_action'
+		  AND a.status='succeeded' AND a.last_checkin_at IS NOT NULL AND a.planned_at IS NOT NULL
+		  AND EXISTS (
+		    SELECT 1 FROM checkin_logs l WHERE l.account_id=a.id AND l.checked_in_at=a.last_checkin_at
+		      AND l.status='succeeded' AND COALESCE(l.outcome,'')=''
+		      AND l.message='already checked in today' AND COALESCE(l.reward,'')=''
+		      AND l.quota_before IS NULL AND l.quota_after IS NULL
+		  )
+		  AND NOT EXISTS (
+		    SELECT 1 FROM checkin_logs trusted WHERE trusted.account_id=a.id AND trusted.checked_in_at=a.last_checkin_at
+		      AND trusted.status IN ('succeeded','already_checked_in') AND trusted.evidence_level IN ('network','dom_state')
+		  )`)
+	if err != nil {
+		return err
+	}
+	type candidate struct {
+		id                      int64
+		last, planned, timezone string
+	}
+	var candidates []candidate
+	for rows.Next() {
+		var c candidate
+		if err := rows.Scan(&c.id, &c.last, &c.planned, &c.timezone); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		candidates = append(candidates, c)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, c := range candidates {
+		loc, err := time.LoadLocation(c.timezone)
+		if err != nil || c.timezone == "" {
+			continue // Unknown timezone: preserve the account rather than guess.
+		}
+		last, err := parseDBTime(c.last)
+		if err != nil {
+			return err
+		}
+		planned, err := parseDBTime(c.planned)
+		if err != nil {
+			return err
+		}
+		lastLocal := last.In(loc)
+		plannedLocal := planned.In(loc)
+		nextDay := lastLocal.AddDate(0, 0, 1)
+		if plannedLocal.Year() != nextDay.Year() || plannedLocal.YearDay() != nextDay.YearDay() {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE accounts
+			SET last_attempt_at=last_checkin_at, last_checkin_at=NULL, planned_at=NULL, status='unknown',
+				last_error='Legacy browser check-in lacked verifiable cycle evidence; scheduled for recheck.'
+			WHERE id=? AND status='succeeded' AND last_checkin_at=? AND planned_at=?`, c.id, c.last, c.planned); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 var schemaV1 = []string{

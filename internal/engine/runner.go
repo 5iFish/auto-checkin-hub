@@ -51,6 +51,7 @@ type Job struct {
 	CreatedAt       time.Time               `json:"created_at"`
 	StartedAt       *time.Time              `json:"started_at,omitempty"`
 	CompletedAt     *time.Time              `json:"completed_at,omitempty"`
+	scheduled       bool
 	batchID         string
 }
 
@@ -187,7 +188,7 @@ func (r *Runner) enqueueBatch(_ context.Context, accounts []storage.Account, man
 			continue
 		}
 		id := newJobID()
-		job := &Job{ID: id, AccountID: account.ID, Status: JobQueued, CreatedAt: started, batchID: batchID}
+		job := &Job{ID: id, AccountID: account.ID, Status: JobQueued, CreatedAt: started, scheduled: !manual, batchID: batchID}
 		r.jobs[id] = job
 		r.active[account.ID] = id
 		pending = append(pending, pendingJob{id: id, account: account, manual: manual})
@@ -374,6 +375,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 				checked = time.Now().UTC()
 			}
 			record := storage.CheckInRecord{
+				StartedAt:       &startedAt,
 				AttemptedPlanAt: attemptedPlan,
 				Status:          status,
 				Outcome:         string(outcome),

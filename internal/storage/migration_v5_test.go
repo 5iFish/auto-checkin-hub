@@ -251,6 +251,8 @@ func TestV6MigrationSchedulesOnlyLegacyBrowserFalseSuccessForRecheck(t *testing.
 		{4, "sub2api", "browser_action", "network", time.Date(2026, 12, 15, 12, 32, 39, 0, time.UTC)},
 		{7, "sub2api", "browser_action", "dom_state", time.Date(2026, 12, 15, 12, 32, 39, 0, time.UTC)},
 		{8, "sub2api", "browser_action", "dom", time.Date(2026, 12, 15, 12, 32, 39, 0, time.UTC)},
+		{9, "sub2api", "browser_action", "", time.Date(2026, 12, 15, 0, 30, 0, 0, time.UTC)},
+		{10, "sub2api", "browser_action", "", time.Date(2026, 12, 15, 0, 30, 0, 0, time.UTC)},
 	}
 	for _, row := range rows {
 		loc := time.FixedZone("CST", 8*60*60)
@@ -259,7 +261,15 @@ func TestV6MigrationSchedulesOnlyLegacyBrowserFalseSuccessForRecheck(t *testing.
 		if row.id == 6 {
 			minute = 20
 		}
-		planned := time.Date(2026, 12, 16, 12, minute, 0, 0, loc).UTC()
+		plannedDay := 16
+		plannedHour, plannedMinute := 12, minute
+		if row.id == 9 {
+			plannedDay, plannedHour, plannedMinute = 15, 9, 0
+		}
+		if row.id == 10 {
+			plannedDay, plannedHour, plannedMinute = 16, 9, 0
+		}
+		planned := time.Date(2026, 12, plannedDay, plannedHour, plannedMinute, 0, 0, loc).UTC()
 		message := "already checked in today"
 		if row.id == 1 {
 			message = "browser action check-in succeeded [network]"
@@ -285,24 +295,24 @@ func TestV6MigrationSchedulesOnlyLegacyBrowserFalseSuccessForRecheck(t *testing.
 		t.Fatal(err)
 	}
 	defer store.Close()
-	for id := int64(1); id <= 8; id++ {
+	for id := int64(1); id <= 10; id++ {
 		a, err := store.GetAccount(ctx, id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if id == 5 || id == 6 || id == 8 {
+		if id == 5 || id == 6 || id == 8 || id == 10 {
 			wantAttempt := time.Date(2026, 12, 15, 4, 32, 39, 0, time.UTC)
 			if id == 6 {
 				wantAttempt = time.Date(2026, 12, 15, 9, 51, 13, 0, time.UTC)
+			}
+			if id == 10 {
+				wantAttempt = time.Date(2026, 12, 14, 16, 30, 0, 0, time.UTC)
 			}
 			if a.Status != "unknown" || a.LastCheckInAt != nil || a.LastAttemptAt == nil || !a.LastAttemptAt.Equal(wantAttempt) || a.PlannedAt != nil {
 				t.Fatalf("expected narrowly matched legacy false-success to become recheckable only: %+v", a)
 			}
 			logs, err := store.ListCheckInLogs(ctx, id, time.Time{})
 			wantMessage := "already checked in today"
-			if id == 1 {
-				wantMessage = "browser action check-in succeeded [network]"
-			}
 			if err != nil || len(logs) != 1 || logs[0].Message != wantMessage {
 				t.Fatalf("historical log changed: %+v %v", logs, err)
 			}
