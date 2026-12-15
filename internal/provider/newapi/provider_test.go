@@ -37,7 +37,7 @@ func TestProbeAndPATProfileIdentity(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/status":
-			fmt.Fprint(w, envelopeJSON(map[string]any{"checkin_enabled": true, "turnstile_check": true, "github_oauth": true}))
+			fmt.Fprint(w, envelopeJSON(map[string]any{"checkin_enabled": true, "turnstile_check": true, "github_oauth": true, "quota_per_unit": 500000}))
 		case "/api/user/self":
 			if r.Header.Get("Authorization") != "Bearer pat-secret" || r.Header.Get("New-Api-User") == "" {
 				t.Errorf("auth headers missing: %v", r.Header)
@@ -60,7 +60,7 @@ func TestProbeAndPATProfileIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if profile.UserID != "42" || profile.Username != "alice" || profile.Balance != "1.23" || profile.UsedQuota != 400000 {
+	if profile.UserID != "42" || profile.Username != "alice" || profile.Balance != "2.46" || profile.Metadata["quota_per_unit"] != "500000" || profile.UsedQuota != 400000 {
 		t.Fatalf("unexpected profile: %+v", profile)
 	}
 	_, err = p.GetProfile(context.Background(), testSession(server.URL, provider.Credentials{"access_token": []byte("pat-secret"), "user_id": []byte("99")}))
@@ -125,10 +125,18 @@ func TestProfileAcceptsEmptySettingString(t *testing.T) {
 func TestStandardCheckInChecksBeforePosting(t *testing.T) {
 	posts := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer token" {
-			t.Errorf("missing bearer token")
+		if strings.HasPrefix(r.URL.Path, "/api/user/") && r.Header.Get("Authorization") != "Bearer token" {
+			t.Errorf("missing bearer token on %s", r.URL.Path)
 		}
 		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/status":
+			fmt.Fprint(w, envelopeJSON(map[string]any{"checkin_enabled": true, "quota_per_unit": 500000}))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/user/self":
+			quota := int64(1000000)
+			if posts > 0 {
+				quota = 1500000
+			}
+			fmt.Fprint(w, envelopeJSON(map[string]any{"id": 5, "username": "u", "quota": quota, "used_quota": 0}))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/user/checkin":
 			fmt.Fprint(w, envelopeJSON(map[string]any{"enabled": true, "stats": map[string]any{"checked_in_today": posts > 0}}))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/user/checkin":
@@ -142,11 +150,11 @@ func TestStandardCheckInChecksBeforePosting(t *testing.T) {
 	p := New(server.Client())
 	session := testSession(server.URL, provider.Credentials{"access_token": []byte("token"), "user_id": []byte("5"), "checkin_mode": []byte("api")})
 	result, err := p.CheckIn(context.Background(), session)
-	if err != nil || !result.Succeeded || posts != 1 || result.Reward != "0.50" {
+	if err != nil || !result.Succeeded || result.Outcome != provider.CheckInOutcomeSucceeded || posts != 1 || result.Reward != "$1.00" || result.QuotaBefore == nil || *result.QuotaBefore != 1000000 {
 		t.Fatalf("first check-in: result=%+v posts=%d err=%v", result, posts, err)
 	}
 	result, err = p.CheckIn(context.Background(), session)
-	if err != nil || !result.Succeeded || posts != 1 || !strings.Contains(result.Message, "already") {
+	if err != nil || !result.Succeeded || result.Outcome != provider.CheckInOutcomeAlreadyCheckedIn || posts != 1 || !strings.Contains(result.Message, "already") {
 		t.Fatalf("duplicate check-in should be avoided: result=%+v posts=%d err=%v", result, posts, err)
 	}
 }

@@ -21,6 +21,8 @@ const responseLimit = 2 << 20
 
 var challengeMarkers = []string{"aliyun_waf", "aliyuncaptcha", "acw_sc__v2", "cf-chl", "challenge-platform", "turnstile"}
 
+var errAlreadyCheckedIn = errors.New("already checked in")
+
 type credentialContextKey struct{}
 type credentialContext map[string][]byte
 
@@ -164,7 +166,7 @@ func (c *Client) request(ctx context.Context, base, method, path, token string, 
 		}
 		return nil, res, errors.New("unsupported NewAPI response")
 	}
-	if res.StatusCode >= 300 || (env.Success != nil && !*env.Success) {
+	if res.StatusCode < 200 || res.StatusCode >= 300 || (env.Success != nil && !*env.Success) {
 		text := strings.ToLower(env.Code + " " + env.MessageKey + " " + env.Message)
 		if strings.Contains(text, "turnstile") || strings.Contains(text, "waf") || strings.Contains(text, "challenge") {
 			kind := "waf"
@@ -178,7 +180,73 @@ func (c *Client) request(ctx context.Context, base, method, path, token string, 
 	if env.Success == nil || env.Data == nil || string(env.Data) == "null" {
 		return nil, res, errors.New("unsupported NewAPI response envelope")
 	}
+	if path == "/api/user/checkin" && (method == http.MethodGet || method == http.MethodPost) {
+		// Check both layers before discarding the envelope. A refusal takes
+		// precedence even if another field describes a duplicate or a reward.
+		var data map[string]any
+		if json.Unmarshal(env.Data, &data) != nil || hasCheckInResponseFailure(method, env.Message, data) {
+			return nil, res, errors.New("NewAPI check-in rejected")
+		}
+		if method == http.MethodPost && isAlreadyCheckedInMessage(env.Message) {
+			return nil, res, errAlreadyCheckedIn
+		}
+	}
 	return env.Data, res, nil
+}
+
+func hasCheckInResponseFailure(method, outerMessage string, data map[string]any) bool {
+	status, _ := data["status"].(string)
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "fail", "failed", "failure", "error", "rejected", "denied":
+		return true
+	}
+	for _, key := range []string{"success", "succeeded", "ok"} {
+		switch strings.ToLower(strings.TrimSpace(fmt.Sprint(data[key]))) {
+		case "false", "0", "no", "fail", "failed", "error":
+			return true
+		}
+	}
+	for _, key := range []string{"code", "errcode"} {
+		if v := data[key]; v != nil {
+			code := strings.TrimSpace(fmt.Sprint(v))
+			if code != "" && code != "0" && code != "200" {
+				return true
+			}
+		}
+	}
+	for _, key := range []string{"error", "err"} {
+		switch v := data[key].(type) {
+		case nil:
+		case bool:
+			if v {
+				return true
+			}
+		case string:
+			if strings.TrimSpace(v) != "" {
+				return true
+			}
+		case map[string]any:
+			if len(v) > 0 {
+				return true
+			}
+		case []any:
+			if len(v) > 0 {
+				return true
+			}
+		default:
+			if v != float64(0) {
+				return true
+			}
+		}
+	}
+	message, _ := data["message"].(string)
+	// "Not checked in" describes a normal negative GET, but contradicts a
+	// positive status or an awarded reward. Other refusal messages still win.
+	stats, _ := data["stats"].(map[string]any)
+	if method == http.MethodGet && stats["checked_in_today"] == false {
+		return hasCheckInRejection(outerMessage) || hasCheckInRejection(message)
+	}
+	return hasCheckInFailureMessage(outerMessage) || hasCheckInFailureMessage(message)
 }
 
 func isChallengePage(raw []byte) bool {
@@ -206,21 +274,73 @@ func challengeError(base, kind string, res *http.Response) error {
 func apiError(res *http.Response, env *envelope) error {
 	kind := strings.ToLower(env.Code + " " + env.MessageKey + " " + env.Message)
 	switch {
-	case strings.Contains(kind, "already") || strings.Contains(kind, "已签到"):
-		return errors.New("already checked in")
-	case strings.Contains(kind, "not enabled") || strings.Contains(kind, "not_enabled") || strings.Contains(kind, "未开启"):
-		return errors.New("check-in is not enabled")
-	case strings.Contains(kind, "expired") || res.StatusCode == http.StatusUnauthorized:
+	case res.StatusCode == http.StatusUnauthorized || containsAny(kind, "unauthorized", "expired", "revoked", "token_expired", "invalid_token", "已失效", "已过期", "未授权"):
 		return errors.New("authentication rejected")
-	case strings.Contains(kind, "user") && strings.Contains(kind, "new-api-user"):
-		return errors.New("New-Api-User identity does not match")
+	case res.StatusCode == http.StatusForbidden || containsAny(kind, "forbidden", "禁止访问"):
+		return errors.New("access forbidden")
 	case res.StatusCode == http.StatusTooManyRequests:
 		return &RetryableError{Message: "rate limited", RetryAfter: retryAfter(res)}
 	case res.StatusCode >= 500:
 		return errors.New("upstream service error")
+	case containsAny(kind, "turnstile", "captcha", "invalid"):
+		return fmt.Errorf("NewAPI request rejected (HTTP %d)", res.StatusCode)
+	case strings.Contains(kind, "not enabled") || strings.Contains(kind, "not_enabled") || strings.Contains(kind, "未开启"):
+		return errors.New("check-in is not enabled")
+	case strings.Contains(kind, "user") && strings.Contains(kind, "new-api-user"):
+		return errors.New("New-Api-User identity does not match")
+	case isAlreadyCheckedInMessage(kind):
+		return errAlreadyCheckedIn
 	default:
 		return fmt.Errorf("NewAPI request rejected (HTTP %d)", res.StatusCode)
 	}
+}
+
+func containsAny(text string, needles ...string) bool {
+	for _, needle := range needles {
+		if strings.Contains(text, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAlreadyCheckedInMessage(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" || hasCheckInFailureMessage(lower) {
+		return false
+	}
+	if containsAny(lower,
+		"not checked in", "haven't checked in", "have not checked in", "not yet checked in",
+		"not signed in", "尚未签到", "还未签到", "未签到", "未完成签到", "未能签到", "签到失败",
+		"expired", "revoked", "unauthorized", "forbidden", "invalid", "turnstile", "captcha",
+		"已失效", "已过期",
+	) {
+		return false
+	}
+	return containsAny(lower,
+		"already checked in",
+		"checked in today",
+		"今日已签到",
+		"今天已签到",
+		"今天已经签到",
+		"请勿重复签到",
+	)
+}
+
+func hasCheckInFailureMessage(text string) bool {
+	return strings.Contains(strings.ToLower(text), "not checked in") || hasCheckInRejection(text)
+}
+
+func hasCheckInRejection(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return false
+	}
+	return containsAny(lower,
+		"failed", "fail", "error", "denied", "rejected", "disabled", "expired", "revoked",
+		"unauthorized", "forbidden", "invalid", "not enabled",
+		"失败", "错误", "拒绝", "未开启", "关闭", "无效", "无法", "异常", "未满足", "不足", "请先",
+	)
 }
 
 func retryAfter(res *http.Response) time.Duration {

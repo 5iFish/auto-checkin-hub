@@ -124,7 +124,7 @@ func (s *Scheduler) Tick(ctx context.Context) error {
 		jobID := s.pending[account.ID]
 		if jobID != "" {
 			job, exists := s.runner.GetJob(jobID)
-			completed := !exists || job.Status == JobSucceeded || job.Status == JobUnknown || job.Status == JobFailed || job.Status == JobNeedsChallenge
+			completed := !exists || job.Status == JobSucceeded || job.Status == JobAlreadyCheckedIn || job.Status == JobUnknown || job.Status == JobFailed || job.Status == JobNeedsChallenge
 			if completed {
 				delete(s.pending, account.ID)
 			}

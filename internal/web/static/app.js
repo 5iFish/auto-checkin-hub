@@ -844,6 +844,41 @@
     return result;
   }
 
+  function accountStatusMeta(rawStatus) {
+    const code = String(rawStatus || "pending");
+    switch (code) {
+      case "succeeded":
+        return { label: "签到成功", cls: "is-good", code };
+      case "already_checked_in":
+        return { label: "今日已签", cls: "is-already", code };
+      case "unknown":
+        return { label: "结果未确认", cls: "is-warn", code };
+      case "running":
+        return { label: "签到中", cls: "is-running", code };
+      case "failed":
+        return { label: "签到失败", cls: "is-error", code };
+      case "challenge_required":
+        return { label: "需人机验证", cls: "is-error", code };
+      case "pending":
+        return { label: "待签到", cls: "", code };
+      default:
+        return { label: code, cls: "", code };
+    }
+  }
+
+  function formatLogQuota(value, account) {
+    if (value === undefined || value === null || !Number.isFinite(Number(value))) return null;
+    const num = Number(value);
+    if (account?.site_type === "sub2api") {
+      return `$${(num / 1e6).toFixed(2)}`;
+    }
+    const perUnit = Number(account?.profile?.metadata?.quota_per_unit || 0);
+    if (perUnit > 0) {
+      return `$${(num / perUnit).toFixed(2)}`;
+    }
+    return `${num} quota`;
+  }
+
   function renderAccount(account) {
     const card = document.createElement("article");
     card.className = "account-card account-card--split";
@@ -863,30 +898,27 @@
     subtitle.textContent = `${account.site_type.toUpperCase()} · ${account.auth_mode} · ${account.checkin_mode} · 代理 ${account.proxy_name || "直连"}`;
     title.append(name, siteLink, subtitle);
     const status = document.createElement("span");
-    const statusClass = account.status === "succeeded" ? "is-good" : account.status === "unknown" ? "is-warn" : (account.status === "failed" || account.status === "challenge_required") ? "is-error" : "";
-    status.className = `account-status ${statusClass}`;
-    status.textContent = account.status || "pending";
+    const statusInfo = accountStatusMeta(account.status);
+    status.className = `account-status ${statusInfo.cls}`.trim();
+    status.textContent = statusInfo.label;
+    status.title = statusInfo.code;
     header.append(title, status);
     main.append(header);
 
     const facts = document.createElement("div");
     facts.className = "account-facts";
     const user = account.profile ? (account.profile.username || account.profile.email || "用户信息未知") : "尚未刷新";
-    let balance = "—";
-    if (account.profile) {
-      const perUnit = Number(account.profile.metadata?.quota_per_unit || 0);
-      if (account.site_type === "sub2api" && account.profile.balance) {
-        balance = `$${account.profile.balance} USD`;
-      } else if (perUnit > 0 && Number.isFinite(account.profile.quota)) {
-        balance = `$${(account.profile.quota / perUnit).toFixed(2)}`;
-      } else if (account.profile.balance) {
-        balance = `${account.profile.balance} 配额`;
-      }
-    }
+    const balance = formatAccountBalance(account.profile, account.site_type);
     const checkin = account.last_checkin_at ? fmtDateTime(account.last_checkin_at) : "尚无记录";
+    const showAttempt = Boolean(
+      account.last_attempt_at
+      && account.status !== "succeeded"
+      && account.status !== "already_checked_in"
+    );
+    const attemptText = showAttempt ? `　·　最近尝试 ${fmtDateTime(account.last_attempt_at)}` : "";
     const subscription = account.profile?.metadata || {};
     const allowance = subscription.subscription_quota !== undefined ? `　·　订阅每日额度 ${subscription.subscription_quota} USD（已用 ${subscription.subscription_used_quota || "0"}）${subscription.subscription_expires_at ? `，到期 ${subscription.subscription_expires_at}` : ""}` : "";
-    facts.textContent = `${user}　·　余额 ${balance}${allowance}　·　最近签到 ${checkin}`;
+    facts.textContent = `${user}　·　余额 ${balance}${allowance}　·　最近签到 ${checkin}${attemptText}`;
     main.append(facts);
 
     main.append(renderAccountHealth(account));
@@ -1102,11 +1134,16 @@
         const delayMs = i < 15 ? 1000 : (i < 45 ? 2000 : 3000);
         await new Promise((resolve) => window.setTimeout(resolve, delayMs));
         const current = await api(`/api/v1/jobs/${encodeURIComponent(job.id)}`);
-        if (["succeeded", "unknown", "failed", "challenge_required"].includes(current.status)) {
+        if (["succeeded", "already_checked_in", "unknown", "failed", "challenge_required"].includes(current.status)) {
           const ev = current.evidence_level && current.evidence_level !== "none" ? `（证据：${current.evidence_level}）` : "";
-          accountsMessage.textContent = current.status === "succeeded"
-            ? `签到完成：${current.message || "成功"}${ev}`
-            : `签到状态：${current.status}。${current.error || current.message || ""}`;
+          const reward = current.reward ? `，奖励：${current.reward}` : "";
+          if (current.status === "succeeded") {
+            accountsMessage.textContent = `签到成功：${current.message || "已完成"}${reward}${ev}`;
+          } else if (current.status === "already_checked_in") {
+            accountsMessage.textContent = `今日已签：${current.message || "今天已签到"}${reward}${ev}`;
+          } else {
+            accountsMessage.textContent = `签到状态：${accountStatusMeta(current.status).label}。${current.error || current.message || ""}`;
+          }
           await loadAccounts();
           return;
         }
@@ -1120,8 +1157,12 @@
   async function refreshAccount(id) {
     accountsMessage.textContent = "正在更新余额、模型与用量…";
     try {
-      await api(`/api/v1/accounts/${id}/refresh`, { method: "POST" });
-      accountsMessage.textContent = "账号数据已更新。";
+      const cache = await api(`/api/v1/accounts/${id}/refresh`, { method: "POST" });
+      if (Array.isArray(cache?.warnings) && cache.warnings.length > 0) {
+        accountsMessage.textContent = `账号数据已更新（部分告警：${cache.warnings.join("；")}）`;
+      } else {
+        accountsMessage.textContent = "账号数据已更新。";
+      }
       await loadAccounts();
     } catch (error) {
       if (!setAuthError(error)) accountsMessage.textContent = error.message;
@@ -1135,7 +1176,30 @@
     historyDialog.showModal();
     try {
       const result = await api(`/api/v1/accounts/${account.id}/logs`);
-      content.textContent = result.logs?.length ? result.logs.map((log) => `${new Date(log.checked_in_at).toLocaleString()}  ${log.status}  ${log.message || ""}`).join("\n") : "近 30 天暂无签到记录。";
+      if (!result.logs?.length) {
+        content.textContent = "近 30 天暂无签到记录。";
+        return;
+      }
+      content.textContent = result.logs.map((log) => {
+        const outcome = log.outcome || log.status || "unknown";
+        const info = accountStatusMeta(outcome);
+        const parts = [`${fmtDateTime(log.checked_in_at)}`, `${info.label} [${outcome}]`];
+        if (log.reward) parts.push(`奖励 ${log.reward}`);
+        const qb = formatLogQuota(log.quota_before, account);
+        const qa = formatLogQuota(log.quota_after, account);
+        if (qb !== null && qa !== null) {
+          parts.push(`余额 ${qb} → ${qa}`);
+        } else if (qa !== null) {
+          parts.push(`余额 ${qa}`);
+        } else if (qb !== null) {
+          parts.push(`签前余额 ${qb}`);
+        }
+        if (log.evidence_level && log.evidence_level !== "none") {
+          parts.push(`证据 ${log.evidence_level}`);
+        }
+        if (log.message) parts.push(log.message);
+        return parts.join("  |  ");
+      }).join("\n");
     } catch (error) {
       content.textContent = error.message;
       setAuthError(error);

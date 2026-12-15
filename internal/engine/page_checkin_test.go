@@ -42,9 +42,9 @@ func TestRunnerHandlesStratifiedOutcomesAndEvidenceMetadata(t *testing.T) {
 				EvidenceSummary: "initial page shows already checked in",
 				Message:         "already checked in today",
 			},
-			wantJobStat: JobSucceeded,
+			wantJobStat: JobAlreadyCheckedIn,
 			wantAlready: true,
-			wantLogStat: "succeeded",
+			wantLogStat: "already_checked_in",
 			wantLogSub:  "[dom_state]",
 		},
 		{
@@ -87,7 +87,7 @@ func TestRunnerHandlesStratifiedOutcomesAndEvidenceMetadata(t *testing.T) {
 			deadline := time.Now().Add(3 * time.Second)
 			var final Job
 			for time.Now().Before(deadline) {
-				if j, ok := r.GetJob(job.ID); ok && (j.Status == JobSucceeded || j.Status == JobUnknown || j.Status == JobFailed || j.Status == JobNeedsChallenge) {
+				if j, ok := r.GetJob(job.ID); ok && (j.Status == JobSucceeded || j.Status == JobAlreadyCheckedIn || j.Status == JobUnknown || j.Status == JobFailed || j.Status == JobNeedsChallenge) {
 					final = j
 					break
 				}

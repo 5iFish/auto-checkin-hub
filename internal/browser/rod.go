@@ -280,12 +280,17 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 			return
 		}
 		method := s.requestMethods[e.RequestID]
-		// 若配置了 ResponseURL，只关注目标地址；未配置时被动记录同源非 GET（POST/PUT）响应供 Tier 1 保守判定。
+		isWriteMethod := method == "POST" || method == "PUT" || method == "PATCH"
+		// 若配置了 ResponseURL，默认也只捕获非 GET（POST/PUT/PATCH），除非显式声明 AllowGETResponse；
+		// 未配置时被动记录同源非 GET（POST/PUT/PATCH）响应供 Tier 1 保守判定。
 		if s.goal.ResponseURL != "" {
 			if !responseURLMatches(e.Response.URL, s.goal.ResponseURL) {
 				return
 			}
-		} else if method != "POST" && method != "PUT" {
+			if !isWriteMethod && !(s.goal.AllowGETResponse && method == "GET") {
+				return
+			}
+		} else if !isWriteMethod {
 			return
 		}
 		if len(s.responses) < 64 {
@@ -551,11 +556,19 @@ func (s *rodSession) Observe(ctx context.Context, goal Goal) (State, error) {
 	if err != nil {
 		return State{}, err
 	}
-	var state State
-	if err = json.Unmarshal([]byte(result.Value.JSON("", "")), &state); err != nil {
+	var inspected struct {
+		State
+		Title       string `json:"Title"`
+		BodySnippet string `json:"BodySnippet"`
+	}
+	if err = json.Unmarshal([]byte(result.Value.JSON("", "")), &inspected); err != nil {
 		return State{}, err
 	}
+	state := inspected.State
 	state.DocumentStatus = documentStatus
+	if looksLikeWAFInterstitial(inspected.Title, inspected.BodySnippet) {
+		state.Challenge = true
+	}
 	if goal.Kind == "oauth" {
 		state.Completed = false
 	}
@@ -581,7 +594,7 @@ func (s *rodSession) Observe(ctx context.Context, goal Goal) (State, error) {
 		}
 	}
 	if goal.Kind == "waf" && goal.SuccessSelector == "" {
-		state.Completed = documentStatus >= 200 && documentStatus < 300 && state.Ready && !state.Challenge && !state.LoginRequired && !state.TOTPRequired
+		state.Completed = isWAFPassiveComplete(state, inspected.Title, inspected.BodySnippet)
 	}
 	if goal.Kind == "turnstile" && state.Token != "" {
 		state.Completed = true
@@ -594,6 +607,52 @@ func (s *rodSession) Observe(ctx context.Context, goal Goal) (State, error) {
 		}
 	}
 	return state, nil
+}
+
+func looksLikeWAFInterstitial(title, bodySnippet string) bool {
+	lowerTitle := strings.ToLower(strings.TrimSpace(title))
+	for _, marker := range []string{
+		"just a moment", "attention required", "checking your browser", "verify you are human",
+		"verifying you are human", "security check", "access denied", "ddos protection", "bot check",
+		"human verification", "人机验证", "安全验证", "正在验证", "防火墙拦截", "访问受限",
+	} {
+		if strings.Contains(lowerTitle, marker) {
+			return true
+		}
+	}
+	trimmedBody := strings.TrimSpace(bodySnippet)
+	if trimmedBody == "" {
+		return false
+	}
+	lowerBody := strings.ToLower(trimmedBody)
+	for _, marker := range []string{
+		"just a moment", "checking your browser", "verify you are human", "verifying you are human",
+		"please verify you are a human", "complete the security check", "enable javascript and cookies to continue",
+		"请完成人机验证", "请完成安全验证", "正在验证您的浏览器", "请拖动滑块完成验证", "点击下方验证",
+		"行为验证", "人机身份验证", "防火墙已拦截", "aliyun_waf", "acw_sc__v2",
+	} {
+		if strings.Contains(lowerBody, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWAFPassiveComplete(state State, title, bodySnippet string) bool {
+	if state.DocumentStatus < 200 || state.DocumentStatus >= 300 {
+		return false
+	}
+	if !state.Ready || state.Challenge || state.LoginRequired || state.TOTPRequired {
+		return false
+	}
+	if looksLikeWAFInterstitial(title, bodySnippet) {
+		return false
+	}
+	// An empty 200 document (e.g., JS WAF bootstrap stub) is not proof of WAF clearance.
+	if strings.TrimSpace(title) == "" && strings.TrimSpace(bodySnippet) == "" {
+		return false
+	}
+	return true
 }
 
 func ParseMarks(data []byte) ([]llm.ElementMark, error) {
@@ -776,8 +835,21 @@ func (s *rodSession) buildDOMSnapshotLocked(ctx context.Context, ab *agentbrowse
 		URL:                    snap.URL,
 		Refs:                   ConvertAgentRefs(snap.OrderedRefs),
 		BodyText:               bodyText,
+		Timezone:               goal.Timezone,
+		CapturedAt:             time.Now().UTC(),
 		SuccessSelectorMatched: successMatched,
 		AlreadySelectorMatched: alreadyMatched,
+	}
+}
+
+func shouldArmNetworkCapture(d llm.Decision) bool {
+	switch d.Action {
+	case llm.ActionClickRef, llm.ActionClick, llm.ActionDrag:
+		return true
+	case llm.ActionPress:
+		return d.Key == "Enter" || d.Key == "Space"
+	default:
+		return false
 	}
 }
 
@@ -798,7 +870,7 @@ func (s *rodSession) Execute(ctx context.Context, d llm.Decision) error {
 	if err != nil {
 		return err
 	}
-	if d.Action == llm.ActionClickRef || d.Action == llm.ActionClick || d.Action == llm.ActionDrag || d.Action == llm.ActionPress {
+	if shouldArmNetworkCapture(d) {
 		s.mu.Lock()
 		s.actionArmed = true
 		s.mu.Unlock()

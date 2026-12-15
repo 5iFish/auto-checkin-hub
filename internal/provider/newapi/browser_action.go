@@ -35,9 +35,11 @@ func (p *Provider) checkInByBrowserAction(ctx context.Context, session provider.
 		}
 		delete(session.Credentials, "browser_action_baseline")
 		delete(session.Credentials, "browser_action_baseline_at")
+		delete(session.Credentials, "browser_action_quota_before")
 	} else {
 		session.Credentials["browser_action_baseline"] = []byte(strconv.FormatInt(before.Quota+before.UsedQuota, 10))
 		session.Credentials["browser_action_baseline_at"] = []byte(time.Now().UTC().Format(time.RFC3339))
+		session.Credentials["browser_action_quota_before"] = []byte(strconv.FormatInt(before.Quota, 10))
 	}
 
 	path := strings.TrimSpace(string(session.Credentials["checkin_page_path"]))
@@ -62,10 +64,15 @@ func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.
 	now := time.Now().UTC()
 	var delta int64
 	var deltaKnown bool
+	var quotaBefore, quotaAfter *int64
 	if hasBaseline {
+		if qb, err := strconv.ParseInt(string(session.Credentials["browser_action_quota_before"]), 10, 64); err == nil {
+			quotaBefore = ptrInt64(qb)
+		}
 		if after, err := p.GetProfile(ctx, session); err == nil {
 			delta = after.Quota + after.UsedQuota - baseline
 			deltaKnown = true
+			quotaAfter = ptrInt64(after.Quota)
 		}
 	}
 
@@ -81,6 +88,8 @@ func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.
 			EvidenceLevel:   level,
 			EvidenceSummary: solution.EvidenceSummary,
 			Message:         "already checked in today",
+			QuotaBefore:     quotaBefore,
+			QuotaAfter:      quotaAfter,
 			CheckedAt:       now,
 		}, nil
 	}
@@ -92,7 +101,7 @@ func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.
 		(solution.EvidenceLevel == provider.EvidenceNetwork || solution.EvidenceLevel == provider.EvidenceDOMState) {
 		reward := ""
 		if deltaKnown && delta > 0 {
-			reward = formatQuota(delta)
+			reward = p.formatQuotaReward(ctx, session.Account.BaseURL, &delta)
 		}
 		return provider.CheckInResult{
 			Succeeded:       true,
@@ -101,6 +110,8 @@ func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.
 			EvidenceSummary: solution.EvidenceSummary,
 			Message:         "browser action check-in succeeded",
 			Reward:          reward,
+			QuotaBefore:     quotaBefore,
+			QuotaAfter:      quotaAfter,
 			CheckedAt:       now,
 		}, nil
 	}
@@ -112,21 +123,24 @@ func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.
 			EvidenceLevel:   provider.EvidenceNone,
 			EvidenceSummary: solution.EvidenceSummary,
 			Message:         "browser action check-in failed",
+			QuotaBefore:     quotaBefore,
+			QuotaAfter:      quotaAfter,
 			CheckedAt:       now,
 		}, nil
 	}
 
-	// Tier 3 (auxiliary quota delta): if the action executed without Tier 1/2
-	// confirmation (or legacy ActionCompleted without explicit evidence level),
-	// require an observed positive allowance increase.
-	if deltaKnown && delta > 0 {
+	// Tier 3 (auxiliary quota delta): requires an actual check-in click/action
+	// executed during the browser session AND an observed positive allowance increase.
+	if solution.ActionExecuted && deltaKnown && delta > 0 {
 		return provider.CheckInResult{
 			Succeeded:       true,
 			Outcome:         provider.CheckInOutcomeSucceeded,
 			EvidenceLevel:   provider.EvidenceQuotaDelta,
 			EvidenceSummary: "quota allowance increased after browser check-in action",
 			Message:         "browser action check-in succeeded",
-			Reward:          formatQuota(delta),
+			Reward:          p.formatQuotaReward(ctx, session.Account.BaseURL, &delta),
+			QuotaBefore:     quotaBefore,
+			QuotaAfter:      quotaAfter,
 			CheckedAt:       now,
 		}, nil
 	}
@@ -141,6 +155,8 @@ func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.
 		EvidenceLevel:   provider.EvidenceNone,
 		EvidenceSummary: summary,
 		Message:         "browser action completed but no verified check-in evidence was observed",
+		QuotaBefore:     quotaBefore,
+		QuotaAfter:      quotaAfter,
 		CheckedAt:       now,
 	}, nil
 }

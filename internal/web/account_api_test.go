@@ -111,18 +111,23 @@ func TestAccountCRUDCheckinProbeAndRefreshAPI(t *testing.T) {
 		status := doRequest(handler, http.MethodGet, "/api/v1/jobs/"+job.ID, login.Token, nil)
 		if status.Code == http.StatusOK {
 			_ = json.Unmarshal(status.Body.Bytes(), &job)
-			if job.Status == engine.JobSucceeded {
+			if job.Status == engine.JobSucceeded || job.Status == engine.JobAlreadyCheckedIn {
 				break
 			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if job.Status != engine.JobSucceeded {
-		t.Fatalf("check-in job failed: %+v", job)
+	if job.Status != engine.JobAlreadyCheckedIn {
+		t.Fatalf("check-in job expected already_checked_in: %+v", job)
 	}
 	logs := doRequest(handler, http.MethodGet, fmt.Sprintf("/api/v1/accounts/%d/logs", id), login.Token, nil)
-	if logs.Code != http.StatusOK || !strings.Contains(logs.Body.String(), "succeeded") {
-		t.Fatalf("check-in logs missing: %d %s", logs.Code, logs.Body.String())
+	if logs.Code != http.StatusOK || !strings.Contains(logs.Body.String(), `"status":"already_checked_in"`) || !strings.Contains(logs.Body.String(), `"outcome":"already_checked_in"`) {
+		t.Fatalf("check-in logs missing rich already_checked_in fields: %d %s", logs.Code, logs.Body.String())
+	}
+	// Verify post-check-in auto-refresh populated usage_cache before manual refresh endpoint is called.
+	afterCheckInList := doRequest(handler, http.MethodGet, "/api/v1/accounts", login.Token, nil)
+	if afterCheckInList.Code != http.StatusOK || !strings.Contains(afterCheckInList.Body.String(), `"status":"already_checked_in"`) || !strings.Contains(afterCheckInList.Body.String(), `"username":"api-user"`) {
+		t.Fatalf("accounts list should expose already_checked_in and auto-refreshed profile: %d %s", afterCheckInList.Code, afterCheckInList.Body.String())
 	}
 	refreshed := doRequest(handler, http.MethodPost, fmt.Sprintf("/api/v1/accounts/%d/refresh", id), login.Token, nil)
 	if refreshed.Code != http.StatusOK || !strings.Contains(refreshed.Body.String(), "api-user") {

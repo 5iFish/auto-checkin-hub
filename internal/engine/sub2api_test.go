@@ -23,7 +23,7 @@ func (s sub2BrowserSolver) Solve(_ context.Context, request provider.ChallengeRe
 		s.t.Errorf("invalid challenge: %+v", request)
 	}
 	s.balance.Add(2)
-	return provider.ChallengeSolution{ActionCompleted: true}, nil
+	return provider.ChallengeSolution{ActionExecuted: true, ActionOutcome: provider.CheckInOutcomeUnknown}, nil
 }
 
 func TestSub2APIBrowserActionRunnerVerifiesAndPersists(t *testing.T) {

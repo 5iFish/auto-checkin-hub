@@ -3,15 +3,15 @@ package account
 import (
 	"context"
 	"errors"
-	"sync"
-
 	"fmt"
-	"github.com/5iFish/auto-checkin-hub/internal/config"
+	"log"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/engine"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
@@ -39,6 +39,7 @@ type Cache struct {
 	Usage       *provider.UsageSnapshot  `json:"usage,omitempty"`
 	UsageStats  *provider.UsageStats     `json:"usage_stats,omitempty"`
 	Models      []string                 `json:"models,omitempty"`
+	Warnings    []string                 `json:"warnings,omitempty"`
 	RefreshedAt time.Time                `json:"refreshed_at"`
 }
 
@@ -339,6 +340,8 @@ func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultEr
 	if err != nil {
 		return Cache{}, err
 	}
+	var existing Cache
+	_, hasExisting, _ := s.store.GetUsageCache(ctx, id, &existing)
 	cache := Cache{Profile: &profile, Usage: &usage, RefreshedAt: time.Now().UTC()}
 	if statsProvider, ok := p.(provider.UsageStatsProvider); ok {
 		stats, err := runWithChallenge(ctx, session, snapshot, s.challengeSolver, func(callCtx context.Context) (provider.UsageStats, error) {
@@ -348,6 +351,13 @@ func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultEr
 			cache.UsageStats = &stats
 		} else if errors.Is(err, provider.ErrChallengeRequired) {
 			return Cache{}, err
+		} else {
+			if hasExisting && existing.UsageStats != nil {
+				cache.UsageStats = existing.UsageStats
+			}
+			warn := "usage_stats refresh failed: " + safeUsageError(err)
+			cache.Warnings = append(cache.Warnings, warn)
+			log.Printf("account %d partial refresh warning: %s", id, warn)
 		}
 	}
 	if modelsProvider, ok := p.(provider.ModelProvider); ok {
@@ -358,9 +368,18 @@ func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultEr
 			cache.Models = models
 		} else if errors.Is(err, provider.ErrChallengeRequired) {
 			return Cache{}, err
+		} else {
+			if hasExisting && len(existing.Models) > 0 {
+				cache.Models = existing.Models
+			}
+			warn := "models refresh failed: " + safeUsageError(err)
+			cache.Warnings = append(cache.Warnings, warn)
+			log.Printf("account %d partial refresh warning: %s", id, warn)
 		}
 	}
-	if err := s.store.SaveUsageCache(ctx, id, cache, cache.RefreshedAt); err != nil {
+	persisted := cache
+	persisted.Warnings = nil
+	if err := s.store.SaveUsageCache(ctx, id, persisted, cache.RefreshedAt); err != nil {
 		return Cache{}, err
 	}
 	return cache, nil

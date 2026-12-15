@@ -321,3 +321,27 @@ func TestLinuxDOOAuthCookieStrippingDomainIsolationAndReplay(t *testing.T) {
 		t.Fatalf("valid .linux.do HttpOnly cf_clearance missing from browser_cookies: %+v", persistedJar)
 	}
 }
+
+func TestStoreResolverPassesAccountTimezoneIntoBrowserActionGoal(t *testing.T) {
+	ctx := context.Background()
+	vault, _ := storage.NewVault(bytes.Repeat([]byte{3}, 32))
+	store, err := storage.Open(t.TempDir(), vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	id, err := store.CreateAccountWithOptions(ctx, storage.AccountInput{Name: "browser-action", SiteType: "newapi", BaseURL: "https://site.example", Enabled: true, AuthMode: "oauth", CheckInMode: "browser_action", CheckInAt: "09:00", Timezone: "Asia/Shanghai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PutCredential(ctx, id, "oauth_provider", []byte("github"), 0); err != nil {
+		t.Fatal(err)
+	}
+	access, err := StoreResolver(store)(ctx, provider.ChallengeRequest{AccountID: id, Site: provider.SiteNewAPI, Type: provider.ChallengeWAF, URL: "https://site.example", Metadata: map[string]string{"action": "browser_action"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if access.Goal.Timezone != "Asia/Shanghai" {
+		t.Fatalf("account-day context missing from browser goal: %+v", access.Goal)
+	}
+}

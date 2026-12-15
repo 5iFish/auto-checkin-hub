@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
@@ -35,10 +36,43 @@ type OAuthEndpoint struct {
 type Provider struct {
 	client         *Client
 	OAuthEndpoints map[string]OAuthEndpoint
+	quotaMu        sync.RWMutex
+	quotaUnits     map[string]int64
 }
 
 func New(httpClient *http.Client) *Provider {
-	return &Provider{client: NewClient(httpClient), OAuthEndpoints: map[string]OAuthEndpoint{}}
+	return &Provider{
+		client:         NewClient(httpClient),
+		OAuthEndpoints: map[string]OAuthEndpoint{},
+		quotaUnits:     map[string]int64{},
+	}
+}
+
+func (p *Provider) rememberQuotaPerUnit(base string, perUnit int64) {
+	if perUnit <= 0 {
+		return
+	}
+	normalized, err := NormalizeBaseURL(base)
+	if err != nil {
+		return
+	}
+	p.quotaMu.Lock()
+	if p.quotaUnits == nil {
+		p.quotaUnits = map[string]int64{}
+	}
+	p.quotaUnits[normalized] = perUnit
+	p.quotaMu.Unlock()
+}
+
+func (p *Provider) cachedQuotaPerUnit(base string) int64 {
+	normalized, err := NormalizeBaseURL(base)
+	if err != nil {
+		return 0
+	}
+	p.quotaMu.RLock()
+	perUnit := p.quotaUnits[normalized]
+	p.quotaMu.RUnlock()
+	return perUnit
 }
 func (p *Provider) Type() provider.SiteType { return provider.SiteNewAPI }
 func (p *Provider) Capabilities() provider.SiteCapabilities {
@@ -62,9 +96,13 @@ func (p *Provider) Probe(ctx context.Context, base string) (provider.SiteCapabil
 		TurnstileCheck *bool `json:"turnstile_check"`
 		GithubOAuth    bool  `json:"github_oauth"`
 		LinuxDOOAuth   bool  `json:"linuxdo_oauth"`
+		QuotaPerUnit   int64 `json:"quota_per_unit"`
 	}
 	if err := json.Unmarshal(data, &status); err != nil {
 		return provider.SiteCapabilities{}, errors.New("invalid NewAPI status response")
+	}
+	if status.QuotaPerUnit > 0 {
+		p.rememberQuotaPerUnit(base, status.QuotaPerUnit)
 	}
 	caps := p.Capabilities()
 	caps.CheckIn = status.CheckInEnabled != nil && *status.CheckInEnabled
@@ -87,7 +125,23 @@ func (p *Provider) GetProfile(ctx context.Context, session provider.Session) (pr
 	if err != nil {
 		return provider.AccountProfile{}, err
 	}
-	return provider.AccountProfile{UserID: strconv.FormatInt(user.ID, 10), Username: user.Username, Email: user.Email, Balance: formatQuota(*user.Quota), Quota: *user.Quota, UsedQuota: user.UsedQuota, CheckedAt: time.Now().UTC()}, nil
+	perUnit := p.fetchQuotaPerUnit(ctx, session.Account.BaseURL)
+	var metadata map[string]string
+	balance := formatRawQuota(*user.Quota)
+	if perUnit > 0 {
+		balance = formatQuotaDecimal(*user.Quota, perUnit)
+		metadata = map[string]string{"quota_per_unit": strconv.FormatInt(perUnit, 10)}
+	}
+	return provider.AccountProfile{
+		UserID:    strconv.FormatInt(user.ID, 10),
+		Username:  user.Username,
+		Email:     user.Email,
+		Balance:   balance,
+		Quota:     *user.Quota,
+		UsedQuota: user.UsedQuota,
+		Metadata:  metadata,
+		CheckedAt: time.Now().UTC(),
+	}, nil
 }
 
 type wireUser struct {
@@ -144,29 +198,31 @@ func (p *Provider) CheckIn(ctx context.Context, session provider.Session) (provi
 	if err != nil {
 		return provider.CheckInResult{}, err
 	}
-	before, _, err := p.authorizedRequest(ctx, session, http.MethodGet, "/api/user/checkin", userID, nil)
+	var quotaBefore *int64
+	if beforeUser, selfErr := p.readSelf(ctx, session); selfErr == nil && beforeUser.Quota != nil {
+		quotaBefore = ptrInt64(*beforeUser.Quota)
+	}
+	enabled, checkedToday, err := p.checkInStatus(ctx, session, userID)
 	if err != nil {
 		return provider.CheckInResult{}, err
 	}
-	var state struct {
-		Enabled *bool `json:"enabled"`
-		Stats   *struct {
-			CheckedInToday *bool `json:"checked_in_today"`
-		} `json:"stats"`
-	}
-	if err := json.Unmarshal(before, &state); err != nil || state.Enabled == nil || state.Stats == nil || state.Stats.CheckedInToday == nil {
-		return provider.CheckInResult{}, errors.New("invalid NewAPI check-in status")
-	}
-	if !*state.Enabled {
+	if !enabled {
 		return provider.CheckInResult{}, errors.New("check-in is not enabled")
 	}
-	if *state.Stats.CheckedInToday {
-		return provider.CheckInResult{Succeeded: true, Message: "already checked in today", CheckedAt: time.Now().UTC()}, nil
+	if checkedToday {
+		return provider.CheckInResult{
+			Succeeded:   true,
+			Outcome:     provider.CheckInOutcomeAlreadyCheckedIn,
+			Message:     "already checked in today",
+			QuotaBefore: quotaBefore,
+			QuotaAfter:  quotaBefore,
+			CheckedAt:   time.Now().UTC(),
+		}, nil
 	}
 	data, _, err := p.authorizedRequest(ctx, session, http.MethodPost, "/api/user/checkin", userID, map[string]any{})
 	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "already checked in") {
-			return provider.CheckInResult{Succeeded: true, Message: "already checked in today", CheckedAt: time.Now().UTC()}, nil
+		if errors.Is(err, errAlreadyCheckedIn) {
+			return p.confirmAlreadyCheckedIn(ctx, session, userID, quotaBefore)
 		}
 		return provider.CheckInResult{}, err
 	}
@@ -175,9 +231,28 @@ func (p *Provider) CheckIn(ctx context.Context, session provider.Session) (provi
 		Quota   *int64 `json:"quota_awarded"`
 		Message string `json:"message"`
 	}
-	if err := json.Unmarshal(data, &result); err != nil || result.Date != "" && !validDate(result.Date) {
+	if err := json.Unmarshal(data, &result); err != nil {
 		return provider.CheckInResult{}, errors.New("invalid NewAPI check-in result")
 	}
+	if result.Date != "" && !validDate(result.Date) {
+		return provider.CheckInResult{}, errors.New("invalid NewAPI check-in result")
+	}
+	if hasCheckInFailureMessage(result.Message) {
+		return provider.CheckInResult{}, errors.New("NewAPI check-in rejected")
+	}
+	if isAlreadyCheckedInMessage(result.Message) {
+		// A duplicate notice is authoritative even when a broken fork includes a
+		// positive quota field.  Never turn an already-consumed reward into a new
+		// reward; verify the current-day state with the status endpoint.
+		return p.confirmAlreadyCheckedIn(ctx, session, userID, quotaBefore)
+	}
+	if result.Quota != nil && *result.Quota < 0 {
+		return provider.CheckInResult{}, errors.New("invalid NewAPI check-in quota")
+	}
+	if result.Quota == nil && !validDate(result.Date) {
+		return provider.CheckInResult{}, errors.New("NewAPI check-in response missing structured proof")
+	}
+	reward := p.formatQuotaReward(ctx, session.Account.BaseURL, result.Quota)
 	message := result.Message
 	if message == "" && result.Quota != nil {
 		message = fmt.Sprintf("签到成功，获得 %d 配额", *result.Quota)
@@ -185,7 +260,52 @@ func (p *Provider) CheckIn(ctx context.Context, session provider.Session) (provi
 	if message == "" {
 		message = "check-in succeeded"
 	}
-	return provider.CheckInResult{Succeeded: true, Message: message, Reward: quotaReward(result.Quota), CheckedAt: time.Now().UTC()}, nil
+	return provider.CheckInResult{
+		Succeeded:   true,
+		Outcome:     provider.CheckInOutcomeSucceeded,
+		Message:     message,
+		Reward:      reward,
+		QuotaBefore: quotaBefore,
+		CheckedAt:   time.Now().UTC(),
+	}, nil
+}
+
+func (p *Provider) checkInStatus(ctx context.Context, session provider.Session, userID string) (bool, bool, error) {
+	before, _, err := p.authorizedRequest(ctx, session, http.MethodGet, "/api/user/checkin", userID, nil)
+	if err != nil {
+		return false, false, err
+	}
+	var state struct {
+		Enabled *bool `json:"enabled"`
+		Stats   *struct {
+			CheckedInToday *bool `json:"checked_in_today"`
+		} `json:"stats"`
+	}
+	if err := json.Unmarshal(before, &state); err != nil || state.Enabled == nil || state.Stats == nil || state.Stats.CheckedInToday == nil {
+		return false, false, errors.New("invalid NewAPI check-in status")
+	}
+	return *state.Enabled, *state.Stats.CheckedInToday, nil
+}
+
+func (p *Provider) confirmAlreadyCheckedIn(ctx context.Context, session provider.Session, userID string, quotaBefore *int64) (provider.CheckInResult, error) {
+	enabled, checkedToday, verifyErr := p.checkInStatus(ctx, session, userID)
+	if verifyErr != nil {
+		return provider.CheckInResult{}, fmt.Errorf("failed to verify already-checked-in status: %w", verifyErr)
+	}
+	if !enabled {
+		return provider.CheckInResult{}, errors.New("check-in is not enabled")
+	}
+	if !checkedToday {
+		return provider.CheckInResult{}, errors.New("check-in rejected: server reported already checked in but GET /api/user/checkin returned checked_in_today=false")
+	}
+	return provider.CheckInResult{
+		Succeeded:   true,
+		Outcome:     provider.CheckInOutcomeAlreadyCheckedIn,
+		Message:     "already checked in today",
+		QuotaBefore: quotaBefore,
+		QuotaAfter:  quotaBefore,
+		CheckedAt:   time.Now().UTC(),
+	}, nil
 }
 
 func (p *Provider) checkInByLogin(ctx context.Context, session provider.Session) (provider.CheckInResult, error) {
@@ -212,16 +332,33 @@ func (p *Provider) checkInByLogin(ctx context.Context, session provider.Session)
 		}
 		before = &user
 		if needsDailyLog(session, user) {
-			signed, err := p.dailyCheckInLog(ctx, session, user, at)
+			signed, amount, err := p.dailyCheckInLog(ctx, session, user, at)
 			if err != nil {
 				return provider.CheckInResult{}, err
 			}
 			if !signed.IsZero() {
-				return provider.CheckInResult{Succeeded: true, Message: "already checked in today", CheckedAt: at}, nil
+				q := ptrInt64(*user.Quota)
+				return provider.CheckInResult{
+					Succeeded:   true,
+					Outcome:     provider.CheckInOutcomeAlreadyCheckedIn,
+					Message:     formatDailyLogMessage("already checked in today", signed, amount, session.Account),
+					Reward:      amount,
+					QuotaBefore: q,
+					QuotaAfter:  q,
+					CheckedAt:   at,
+				}, nil
 			}
 		}
 		if allowanceToday(user, at, session.Account) {
-			return provider.CheckInResult{Succeeded: true, Message: "already checked in today", CheckedAt: at}, nil
+			q := ptrInt64(*user.Quota)
+			return provider.CheckInResult{
+				Succeeded:   true,
+				Outcome:     provider.CheckInOutcomeAlreadyCheckedIn,
+				Message:     "already checked in today",
+				QuotaBefore: q,
+				QuotaAfter:  q,
+				CheckedAt:   at,
+			}, nil
 		}
 	}
 
@@ -253,38 +390,91 @@ func (p *Provider) checkInByLogin(ctx context.Context, session provider.Session)
 	}
 	if needsDailyLog(session, after) {
 		checked := time.Now().UTC()
-		signed, err := p.dailyCheckInLog(ctx, session, after, checked)
+		signed, amount, err := p.dailyCheckInLog(ctx, session, after, checked)
 		if err != nil {
 			return provider.CheckInResult{}, err
 		}
 		if signed.IsZero() {
-			return provider.CheckInResult{Message: "login completed but no same-day check-in record was observed", CheckedAt: checked}, nil
+			return provider.CheckInResult{
+				Succeeded:   false,
+				Outcome:     provider.CheckInOutcomeUnknown,
+				Message:     "login completed but no same-day check-in record was observed",
+				QuotaBefore: userQuotaPtr(before),
+				QuotaAfter:  ptrInt64(*after.Quota),
+				CheckedAt:   checked,
+			}, nil
 		}
-		message := "login check-in succeeded"
-		if signed.Unix() < at.Unix() {
-			message = "already checked in today"
+		// An exact same-user daily ledger row proves a credit even after it
+		// has been spent. Attributing it to this login also requires a known
+		// baseline, a positive allowance delta and a newly dated row.
+		outcome := provider.CheckInOutcomeAlreadyCheckedIn
+		prefix := "already checked in today"
+		if before != nil {
+			if before.ID != after.ID {
+				return provider.CheckInResult{}, errors.New("New-Api-User identity mismatch")
+			}
+			delta := (*after.Quota + after.UsedQuota) - (*before.Quota + before.UsedQuota)
+			if signed.Unix() >= at.Unix() && delta > 0 {
+				outcome = provider.CheckInOutcomeSucceeded
+				prefix = "login check-in succeeded"
+			}
 		}
-		return provider.CheckInResult{Succeeded: true, Message: message, CheckedAt: checked}, nil
+		return provider.CheckInResult{
+			Succeeded:   true,
+			Outcome:     outcome,
+			Message:     formatDailyLogMessage(prefix, signed, amount, session.Account),
+			Reward:      amount,
+			QuotaBefore: userQuotaPtr(before),
+			QuotaAfter:  ptrInt64(*after.Quota),
+			CheckedAt:   checked,
+		}, nil
 	}
-	delta := *after.Quota + after.UsedQuota
-	if before != nil {
-		if before.ID != after.ID {
-			return provider.CheckInResult{}, errors.New("New-Api-User identity mismatch")
-		}
-		delta -= *before.Quota + before.UsedQuota
+	if before == nil {
+		return provider.CheckInResult{
+			Succeeded:  false,
+			Outcome:    provider.CheckInOutcomeUnknown,
+			Message:    "login completed without pre-login baseline; allowance increase cannot be confirmed",
+			QuotaAfter: ptrInt64(*after.Quota),
+			CheckedAt:  at,
+		}, nil
 	}
+	if before.ID != after.ID {
+		return provider.CheckInResult{}, errors.New("New-Api-User identity mismatch")
+	}
+	delta := (*after.Quota + after.UsedQuota) - (*before.Quota + before.UsedQuota)
 	today := allowanceToday(after, at, session.Account)
 	loggedInToday := lastLoginToday(after.LastLoginTime, at, session.Account)
-	if before != nil && delta > 0 {
-		return provider.CheckInResult{Succeeded: true, Message: "login check-in succeeded", Reward: formatQuota(delta), CheckedAt: at}, nil
+	sameDaySignal := today || loggedInToday
+	if delta > 0 && sameDaySignal {
+		reward := p.formatQuotaReward(ctx, session.Account.BaseURL, &delta)
+		return provider.CheckInResult{
+			Succeeded:   true,
+			Outcome:     provider.CheckInOutcomeSucceeded,
+			Message:     "login check-in succeeded",
+			Reward:      reward,
+			QuotaBefore: ptrInt64(*before.Quota),
+			QuotaAfter:  ptrInt64(*after.Quota),
+			CheckedAt:   at,
+		}, nil
 	}
-	if today && loggedInToday && before == nil {
-		return provider.CheckInResult{Succeeded: true, Message: "login check-in succeeded", CheckedAt: at}, nil
+	if delta > 0 && !sameDaySignal {
+		return provider.CheckInResult{
+			Succeeded:   false,
+			Outcome:     provider.CheckInOutcomeUnknown,
+			Message:     "login completed with quota increase but no same-day login signal was observed",
+			QuotaBefore: ptrInt64(*before.Quota),
+			QuotaAfter:  ptrInt64(*after.Quota),
+			CheckedAt:   at,
+		}, nil
 	}
-	if today && loggedInToday && before != nil && after.LastLoginTime > before.LastLoginTime {
-		return provider.CheckInResult{Succeeded: true, Message: "login check-in succeeded", Reward: formatQuota(delta), CheckedAt: at}, nil
-	}
-	return provider.CheckInResult{Succeeded: false, Message: "login completed but no same-day allowance increase was observed", CheckedAt: at}, nil
+	return provider.CheckInResult{
+		Succeeded:   false,
+		Outcome:     provider.CheckInOutcomeUnknown,
+		Message:     "login completed but no same-day allowance increase was observed",
+		QuotaBefore: ptrInt64(*before.Quota),
+		QuotaAfter:  ptrInt64(*after.Quota),
+		CheckedAt:   at,
+	}, nil
 }
 
 func accountLocation(account provider.SiteAccount) *time.Location {
@@ -302,10 +492,15 @@ func allowanceToday(user wireUser, now time.Time, account provider.SiteAccount) 
 		return false
 	}
 	location := accountLocation(account)
-	for _, layout := range []string{"2006-01-02", time.RFC3339, "2006-01-02 15:04:05"} {
-		if parsed, err := time.Parse(layout, value); err == nil {
-			return parsed.In(location).Format("2006-01-02") == now.In(location).Format("2006-01-02")
-		}
+	today := now.In(location).Format("2006-01-02")
+	if _, err := time.Parse("2006-01-02", value); err == nil {
+		return value == today
+	}
+	if parsed, err := time.Parse(time.RFC3339, value); err == nil {
+		return parsed.In(location).Format("2006-01-02") == today
+	}
+	if parsed, err := time.ParseInLocation("2006-01-02 15:04:05", value, location); err == nil {
+		return parsed.Format("2006-01-02") == today
 	}
 	return false
 }
@@ -490,16 +685,17 @@ func (p *Provider) fetchLogs(ctx context.Context, session provider.Session, user
 			return nil, false, errors.New("invalid NewAPI usage log response")
 		}
 		for _, entry := range wire.Items {
-			if entry.Type != 0 && entry.Type != logType {
+			if entry.Type != logType {
 				return nil, false, errors.New("unexpected log type")
 			}
 			ts := entry.CreatedAt
 			if ts > 1e12 {
 				ts /= 1000
 			}
-			if ts >= start.Unix() && ts < end.Unix() {
-				out = append(out, entry)
+			if ts < start.Unix() || ts > end.Unix() {
+				return nil, false, errors.New("log entry outside requested time window")
 			}
+			out = append(out, entry)
 		}
 		fetched += len(wire.Items)
 		if len(wire.Items) == 0 || (wire.Total > 0 && fetched >= wire.Total) {
@@ -535,8 +731,10 @@ func (p *Provider) identity(ctx context.Context, session provider.Session) (stri
 func (p *Provider) self(ctx context.Context, session provider.Session) (wireUser, error) {
 	ctx = withCredentials(ctx, session.Credentials)
 	if usesOAuthCookie(session) {
+		// The callback clears oauth_state after exchanging the one-time code.
+		// A refresh sharing that context must use the verified site session.
 		solution, _ := provider.ChallengeFromContext(ctx)
-		if _, ok := savedOAuthSession(session); solution.Code != "" || !ok {
+		if _, ok := savedOAuthSession(session); !ok || (solution.Code != "" && len(session.Credentials["oauth_state"]) > 0) {
 			return p.oauthProfile(ctx, session)
 		}
 		return p.readSelf(ctx, session)
@@ -788,9 +986,13 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 		LinuxdoOAuth    bool   `json:"linuxdo_oauth"`
 		GithubClientID  string `json:"github_client_id"`
 		LinuxdoClientID string `json:"linuxdo_client_id"`
+		QuotaPerUnit    int64  `json:"quota_per_unit"`
 	}
 	if json.Unmarshal(statusData, &status) != nil {
 		return nil, errors.New("invalid OAuth status")
+	}
+	if status.QuotaPerUnit > 0 {
+		p.rememberQuotaPerUnit(session.Account.BaseURL, status.QuotaPerUnit)
 	}
 	clientID := status.GithubClientID
 	if providerName == "github" && !status.GithubOAuth {
@@ -1107,26 +1309,51 @@ func mergeCredentials(target, source provider.Credentials) {
 		target[k] = append([]byte(nil), v...)
 	}
 }
-func formatQuota(value int64) string {
-	sign := ""
-	magnitude := uint64(value)
-	if value < 0 {
-		sign = "-"
-		magnitude = uint64(-(value + 1)) + 1
+func formatQuotaDecimal(value int64, perUnit int64) string {
+	if perUnit <= 0 {
+		return formatRawQuota(value)
 	}
-	whole := magnitude / 1_000_000
-	fraction := (magnitude%1_000_000 + 5_000) / 10_000
-	if fraction == 100 {
-		whole++
-		fraction = 0
+	if value == 0 {
+		return "0.00"
 	}
-	return fmt.Sprintf("%s%d.%02d", sign, whole, fraction)
+	return strconv.FormatFloat(float64(value)/float64(perUnit), 'f', 2, 64)
 }
-func validDate(value string) bool { _, err := time.Parse("2006-01-02", value); return err == nil }
 
-func quotaReward(value *int64) string {
+func formatRawQuota(value int64) string {
+	return fmt.Sprintf("%d quota", value)
+}
+
+func (p *Provider) formatQuotaReward(ctx context.Context, base string, value *int64) string {
 	if value == nil {
 		return ""
 	}
-	return formatQuota(*value)
+	perUnit := p.fetchQuotaPerUnit(ctx, base)
+	if perUnit > 0 {
+		return "$" + formatQuotaDecimal(*value, perUnit)
+	}
+	return formatRawQuota(*value)
 }
+
+func formatDailyLogMessage(prefix string, signedAt time.Time, amount string, account provider.SiteAccount) string {
+	if signedAt.IsZero() {
+		return prefix
+	}
+	localTime := signedAt.In(accountLocation(account)).Format("15:04:05")
+	if amount != "" {
+		return fmt.Sprintf("%s (credited at %s, +%s)", prefix, localTime, amount)
+	}
+	return fmt.Sprintf("%s (credited at %s)", prefix, localTime)
+}
+
+func ptrInt64(v int64) *int64 {
+	return &v
+}
+
+func userQuotaPtr(u *wireUser) *int64 {
+	if u == nil || u.Quota == nil {
+		return nil
+	}
+	return ptrInt64(*u.Quota)
+}
+
+func validDate(value string) bool { _, err := time.Parse("2006-01-02", value); return err == nil }

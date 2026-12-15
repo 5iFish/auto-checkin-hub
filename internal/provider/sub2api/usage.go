@@ -240,6 +240,7 @@ func (p *Provider) GetModels(ctx context.Context, session provider.Session) ([]s
 	if err := p.ensureSession(ctx, session); err != nil {
 		return nil, err
 	}
+	anySupported := false
 	for _, path := range []string{"/api/v1/usage/dashboard/models", "/api/v1/groups/available", "/api/v1/channels/available"} {
 		raw, response, err := p.authorizedRequest(ctx, session, http.MethodGet, path, nil)
 		if err != nil {
@@ -248,10 +249,14 @@ func (p *Provider) GetModels(ctx context.Context, session provider.Session) ([]s
 			}
 			return nil, err
 		}
+		anySupported = true
 		models := extractModels(raw, strings.HasSuffix(path, "/models"))
 		if len(models) > 0 {
 			return models, nil
 		}
+	}
+	if !anySupported {
+		return nil, errors.New("Sub2API models endpoints are unavailable")
 	}
 	return []string{}, nil
 }

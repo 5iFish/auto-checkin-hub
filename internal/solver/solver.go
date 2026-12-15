@@ -424,7 +424,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			if err := s.trace(ctx, request, a, round, 0, "passive", "done", "", start, nil, nil, nil); err != nil {
 				return Result{}, err
 			}
-			return s.collect(ctx, session, request, a, state)
+			return s.collect(ctx, session, request, a, state, false)
 		}
 		if state.DocumentStatus >= 500 {
 			break
@@ -449,6 +449,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	var lastVLMError *ClassifiedError
 	var beforeDOM *browser.DOMSnapshot
 	actionExecuted := false
+	domAction := false
 	loginOccurred := false
 	loginRelocated := false
 	for step := 1; step <= s.options.MaxSteps; step++ {
@@ -471,7 +472,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			if err := s.trace(ctx, request, a, round, step, "observe", "done", "", start, nil, nil, extra); err != nil {
 				return Result{}, err
 			}
-			return s.collect(ctx, session, request, a, state)
+			return s.collect(ctx, session, request, a, state, actionExecuted)
 		}
 		if !browser.AllowedURL(state.URL, a.AllowedOrigins) {
 			return Result{}, errors.New("页面跳转超出授权来源")
@@ -547,6 +548,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			loginRelocated = true
 			if navErr := session.Navigate(ctx, request.URL); navErr == nil {
 				beforeDOM = nil
+				actionExecuted, domAction = false, false
 				continue
 			}
 		}
@@ -571,7 +573,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		if engineName == "" {
 			engineName = agentbrowser.EngineName
 		}
-		if a.Goal.Kind == "browser_action" && beforeDOM == nil && snapshot.DOMState != nil {
+		if a.Goal.Kind == "browser_action" && !domAction && snapshot.DOMState != nil {
 			beforeDOM = snapshot.DOMState
 			if outcome, summary, matched := browser.EvaluateDOMTransition(nil, beforeDOM, false, a.AllowedOrigins); matched {
 				verified := state
@@ -584,7 +586,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				if err := s.trace(ctx, request, a, round, step, "verify", string(outcome), "", start, nil, snapshot.Image, extra); err != nil {
 					return Result{}, err
 				}
-				return s.collect(ctx, session, request, a, verified)
+				return s.collect(ctx, session, request, a, verified, actionExecuted)
 			}
 		}
 		// 不使用 request.PageText、Metadata、Image 或任意提示词作为模型上下文；
@@ -660,8 +662,12 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			err = session.Execute(ctx, decision)
 			if err != nil {
 				fatalExecErr = classifyFatalAgentBrowserError(err)
-			} else if isInteractiveAction(decision.Action) {
-				actionExecuted = true
+			} else if a.Goal.Kind == "browser_action" {
+				// A coordinate click or activation key can cause a verifiable DOM
+				// transition, but cannot identify a check-in target on its own.
+				actionExecuted = actionExecuted || isCheckInAction(a.Goal.Kind, decision, snapshot)
+				domAction = domAction || actionExecuted || decision.Action == llm.ActionClick ||
+					(decision.Action == llm.ActionPress && (decision.Key == "Enter" || decision.Key == "Space"))
 			}
 		}
 		if err != nil {
@@ -687,8 +693,8 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		if err := s.options.Sleep(ctx, s.options.PollInterval); err != nil {
 			return Result{}, err
 		}
-		if a.Goal.Kind == "browser_action" && (actionExecuted || decision.Action == llm.ActionDone) {
-			verified, matched, verifyErr := s.verifyPageCheckIn(ctx, session, a, beforeDOM, actionExecuted)
+		if a.Goal.Kind == "browser_action" && (domAction || decision.Action == llm.ActionDone) {
+			verified, matched, verifyErr := s.verifyPageCheckIn(ctx, session, a, beforeDOM, domAction)
 			if verifyErr != nil {
 				if classified := classifyFatalAgentBrowserError(verifyErr); classified != nil {
 					return Result{}, classified
@@ -699,7 +705,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				if e := s.trace(ctx, request, a, round, step, "verify", string(verified.Outcome), model, s.options.Now(), nil, nil, extra); e != nil {
 					return Result{}, e
 				}
-				return s.collect(ctx, session, request, a, verified)
+				return s.collect(ctx, session, request, a, verified, actionExecuted)
 			}
 			// 若模型声称 done 但本地 Tier 1 / Tier 2 均未命中，且确实执行过交互动作，
 			// 则交由上层 Provider 结合 Tier 3 额度增量作最终有界裁决（绝不凭模型口头 done 判成功）。
@@ -719,7 +725,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	}
 	// 最后一步触发的动作仍需一次本地检查，不再消耗模型 Token。
 	if a.Goal.Kind == "browser_action" {
-		verified, matched, verifyErr := s.verifyPageCheckIn(ctx, session, a, beforeDOM, actionExecuted)
+		verified, matched, verifyErr := s.verifyPageCheckIn(ctx, session, a, beforeDOM, domAction)
 		if verifyErr != nil {
 			if classified := classifyFatalAgentBrowserError(verifyErr); classified != nil {
 				return Result{}, classified
@@ -730,7 +736,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "verify", string(verified.Outcome), "", s.options.Now(), nil, nil, extra); err != nil {
 				return Result{}, err
 			}
-			return s.collect(ctx, session, request, a, verified)
+			return s.collect(ctx, session, request, a, verified, actionExecuted)
 		}
 		if actionExecuted {
 			extra := map[string]any{
@@ -751,7 +757,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "verify", "done", "", s.options.Now(), nil, nil, extra); err != nil {
 			return Result{}, err
 		}
-		return s.collect(ctx, session, request, a, state)
+		return s.collect(ctx, session, request, a, state, actionExecuted)
 	}
 	if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "budget", "exhausted", "", s.options.Now(), nil, nil, map[string]any{"engine": agentbrowser.EngineName}); err != nil {
 		return Result{}, err
@@ -916,13 +922,29 @@ func (s *Solver) collectUnknown(ctx context.Context, session browser.Session, re
 	return result, nil
 }
 
-func isInteractiveAction(action llm.Action) bool {
-	switch action {
-	case llm.ActionClickRef, llm.ActionClick, llm.ActionDrag, llm.ActionPress, llm.ActionFill, llm.ActionType, llm.ActionClickMark:
-		return true
-	default:
+func isCheckInAction(goalKind string, decision llm.Decision, snapshot browser.Snapshot) bool {
+	if goalKind != "browser_action" {
 		return false
 	}
+	switch decision.Action {
+	case llm.ActionClickRef:
+		want, ok := agentbrowser.NormalizeRef(decision.Ref)
+		if !ok {
+			return false
+		}
+		for _, ref := range snapshot.Refs {
+			if id, ok := agentbrowser.NormalizeRef(ref.ID); ok && id == want {
+				return !ref.Disabled && browser.IsCheckInControl(ref.Role, ref.Name)
+			}
+		}
+	case llm.ActionClickMark:
+		for _, mark := range snapshot.Marks {
+			if mark.ID == decision.MarkID {
+				return browser.IsCheckInControl("", mark.Text)
+			}
+		}
+	}
+	return false
 }
 
 func classifyFatalAgentBrowserError(err error) *ClassifiedError {
@@ -972,7 +994,7 @@ func sameURLPath(a, b string) bool {
 		strings.TrimRight(ua.Path, "/") == strings.TrimRight(ub.Path, "/")
 }
 
-func (s *Solver) collect(ctx context.Context, session browser.Session, request provider.ChallengeRequest, a Access, state browser.State) (Result, error) {
+func (s *Solver) collect(ctx context.Context, session browser.Session, request provider.ChallengeRequest, a Access, state browser.State, actionExecuted bool) (Result, error) {
 	if !state.Completed || !browser.AllowedURL(state.URL, a.AllowedOrigins) {
 		return Result{}, errors.New("无可信的授权页面成功证据")
 	}
@@ -1014,7 +1036,7 @@ func (s *Solver) collect(ctx context.Context, session browser.Session, request p
 		result.Solution.ActionOutcome = outcome
 		result.Solution.EvidenceLevel = state.EvidenceLevel
 		result.Solution.EvidenceSummary = state.EvidenceSummary
-		result.Solution.ActionExecuted = state.Completed
+		result.Solution.ActionExecuted = actionExecuted
 	}
 	result.SiteToken = state.SiteToken
 	if a.Goal.Kind == "oauth" && result.SiteToken == "" {

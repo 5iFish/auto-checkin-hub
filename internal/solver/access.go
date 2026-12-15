@@ -143,6 +143,7 @@ func StoreResolver(store *storage.Store) func(context.Context, provider.Challeng
 			alreadySelector := strings.TrimSpace(text["checkin_already_selector"])
 			access.Goal = browser.Goal{
 				Kind:               "browser_action",
+				Timezone:           account.Timezone,
 				ResponseURL:        responseURL,
 				ResponseSuccessKey: responseKey,
 				SuccessSelector:    successSelector,

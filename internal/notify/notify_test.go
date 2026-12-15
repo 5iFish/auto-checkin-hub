@@ -73,7 +73,27 @@ func TestDeliveryFailureAndRedirect(t *testing.T) {
 	leaked := false
 	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { leaked = true }))
 	defer target.Close()
-	for _, body := range []string{`{"ok":false}`, `{"errcode":400}`, `{"code":100}`, "redirect"} {
+	for _, body := range []string{
+		`{"ok":false}`,
+		`{"ok":"false"}`,
+		`{"success":false}`,
+		`{"success":"false"}`,
+		`{"succeeded":false}`,
+		`{"status":"failed"}`,
+		`{"errcode":400}`,
+		`{"errcode":"40001"}`,
+		`{"code":100}`,
+		`{"code":"40001"}`,
+		`{"StatusCode":500}`,
+		`{"error":"invalid webhook token"}`,
+		`<!doctype html><html><body>502 Bad Gateway</body></html>`,
+		`<html><head><title>Blocked</title></head><body>Denied</body></html>`,
+		`<h1>Bad Gateway</h1>`,
+		`{"ok":`,
+		`Bad Gateway`,
+		`null`,
+		"redirect",
+	} {
 		t.Run(body, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if body == "redirect" {
@@ -85,12 +105,48 @@ func TestDeliveryFailureAndRedirect(t *testing.T) {
 			defer server.Close()
 			err := New(nil, server.Client()).sendChannel(context.Background(), storage.NotifyChannel{Type: "webhook", Enabled: true, Secrets: map[string]string{"webhook_url": server.URL}}, "test")
 			if err == nil {
-				t.Fatal("expected delivery failure")
+				t.Fatalf("expected delivery failure for body %q", body)
 			}
 		})
 	}
 	if leaked {
 		t.Fatal("redirect leaked notification")
+	}
+
+	// Plain-text webhook acknowledgements like "ok" / "success" / "" must still be accepted.
+	for _, okBody := range []string{"", "ok", "OK", "success", `{"code":"0","success":true}`, `{"code":200,"status":"ok"}`} {
+		t.Run("accept/"+okBody, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.WriteString(w, okBody)
+			}))
+			defer server.Close()
+			if err := New(nil, server.Client()).sendChannel(context.Background(), storage.NotifyChannel{Type: "webhook", Enabled: true, Secrets: map[string]string{"webhook_url": server.URL}}, "test"); err != nil {
+				t.Fatalf("unexpected delivery failure for %q: %v", okBody, err)
+			}
+		})
+	}
+}
+
+func TestNotificationResponseContracts(t *testing.T) {
+	for _, tc := range []struct{ kind, contentType, body string }{
+		{"webhook", "application/json", "ok"},
+		{"webhook", "text/html", "success"},
+		{"webhook", "text/plain", "<h1>Bad Gateway</h1>"},
+		{"feishu", "text/plain", "ok"},
+		{"wecom", "application/json", ""},
+		{"telegram", "application/json", `{"ok":`},
+	} {
+		t.Run(tc.kind+"/"+tc.contentType, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			channel := storage.NotifyChannel{Type: tc.kind, Enabled: true, Config: map[string]any{"chat_id": "123", "api_base_url": server.URL}, Secrets: map[string]string{"bot_token": "secret", "webhook_url": server.URL}}
+			if err := New(nil, server.Client()).sendChannel(context.Background(), channel, "test"); err == nil {
+				t.Fatalf("accepted %q", tc.body)
+			}
+		})
 	}
 }
 

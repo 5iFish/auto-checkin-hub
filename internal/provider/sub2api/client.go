@@ -119,30 +119,233 @@ func (c *Client) request(ctx context.Context, base, method, path, token, cookie 
 		return nil, res, newChallenge(base, kind, res, "Site verification required")
 	}
 	var env map[string]json.RawMessage
-	_ = json.Unmarshal(raw, &env)
-	failed := string(env["success"]) == "false"
-	if code := string(env["code"]); code != "" && code != "0" && code != "200" && code != `"0"` && code != `"200"` {
-		failed = true
-	}
-	if res.StatusCode >= 300 || failed {
-		text := strings.ToLower(valueString(decodeMap(raw)["message"]) + " " + valueString(decodeMap(raw)["code"]) + " " + valueString(decodeMap(raw)["error"]))
+	envErr := json.Unmarshal(raw, &env)
+	trimmed := bytes.TrimSpace(raw)
+	isJSONContainer := len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') && json.Valid(trimmed)
+	failed := envErr == nil && hasSub2APIFailureEnvelope(env)
+	if res.StatusCode < 200 || res.StatusCode >= 300 || failed {
+		obj := decodeMap(raw)
+		text := strings.ToLower(extractSub2APIErrorText(obj))
 		status := res.StatusCode
-		if failed && status < 400 {
+		if failed && status >= 200 && status < 400 {
 			status = http.StatusBadRequest
 		}
 		message := "Sub2API request rejected (HTTP " + strconv.Itoa(status) + ")"
 		switch {
-		case strings.Contains(text, "already") || strings.Contains(text, "已签到") || strings.Contains(text, "已签"):
-			status, message = http.StatusConflict, "already checked in today"
-		case strings.Contains(text, "token_expired") || strings.Contains(text, "invalid_token") || strings.Contains(text, "unauthorized"):
+		case res.StatusCode == http.StatusUnauthorized || containsAny(text, "token_expired", "invalid_token", "unauthorized", "expired", "revoked", "已失效", "已过期", "未授权"):
 			status, message = http.StatusUnauthorized, "authentication rejected"
+		case res.StatusCode == http.StatusForbidden || containsAny(text, "forbidden", "禁止访问"):
+			status, message = http.StatusForbidden, "access forbidden"
+		case res.StatusCode == http.StatusTooManyRequests:
+			status, message = http.StatusTooManyRequests, "rate limited"
+		case res.StatusCode >= 500:
+			status, message = res.StatusCode, "Sub2API upstream error (HTTP "+strconv.Itoa(res.StatusCode)+")"
+		case containsAny(text, "invalid", "turnstile", "captcha"):
+			// Keep rejection status/message; never reclassify challenge/validation errors as already checked in.
+		case isAlreadyCheckedInMessage(text):
+			status, message = http.StatusConflict, "already checked in today"
 		}
 		return nil, res, &HTTPError{StatusCode: status, Message: message, RetryAfter: retryAfter(res)}
 	}
-	if !json.Valid(raw) {
+	if !isJSONContainer {
 		return raw, res, errUnsupportedResponse
 	}
 	return unwrap(raw), res, nil
+}
+
+func hasSub2APIFailureEnvelope(env map[string]json.RawMessage) bool {
+	if hasSub2APIFailureFields(env) {
+		return true
+	}
+	var data map[string]json.RawMessage
+	return json.Unmarshal(env["data"], &data) == nil && hasSub2APIFailureFields(data)
+}
+
+func hasSub2APIFailureFields(env map[string]json.RawMessage) bool {
+	if len(env) == 0 {
+		return false
+	}
+	for _, key := range []string{"success", "ok", "succeeded"} {
+		if raw, exists := env[key]; exists && isExplicitFalseJSON(raw) {
+			return true
+		}
+	}
+	if raw, exists := env["status"]; exists {
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			switch strings.ToLower(strings.TrimSpace(s)) {
+			case "error", "fail", "failed", "rejected", "denied":
+				return true
+			}
+		}
+	}
+	for _, key := range []string{"error", "err"} {
+		if raw, exists := env[key]; exists && hasNonEmptyErrorJSON(raw) {
+			return true
+		}
+	}
+	for _, key := range []string{"code", "errcode"} {
+		if raw, exists := env[key]; exists && isFailureCodeJSON(raw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isExplicitFalseJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var b bool
+	if json.Unmarshal(trimmed, &b) == nil {
+		return !b
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "false", "0", "no", "fail", "failed", "error":
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonEmptyErrorJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var b bool
+	if json.Unmarshal(trimmed, &b) == nil {
+		return b
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		return strings.TrimSpace(s) != ""
+	}
+	var obj map[string]any
+	if json.Unmarshal(trimmed, &obj) == nil {
+		return len(obj) > 0
+	}
+	var arr []any
+	if json.Unmarshal(trimmed, &arr) == nil {
+		return len(arr) > 0
+	}
+	var num float64
+	if json.Unmarshal(trimmed, &num) == nil {
+		return num != 0
+	}
+	return true
+}
+
+func isFailureCodeJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var n int64
+	if json.Unmarshal(trimmed, &n) == nil {
+		return n != 0 && n != 200
+	}
+	var f float64
+	if json.Unmarshal(trimmed, &f) == nil {
+		return f != 0 && f != 200
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		s = strings.TrimSpace(s)
+		return s != "" && s != "0" && s != "200"
+	}
+	return true
+}
+
+func extractSub2APIErrorText(obj map[string]any) string {
+	var parts []string
+	for _, key := range []string{"message", "msg", "detail", "code", "errcode"} {
+		if s := valueString(obj[key]); s != "" {
+			parts = append(parts, s)
+		}
+	}
+	for _, key := range []string{"error", "err"} {
+		switch v := obj[key].(type) {
+		case string:
+			if strings.TrimSpace(v) != "" {
+				parts = append(parts, strings.TrimSpace(v))
+			}
+		case map[string]any:
+			for _, sub := range []string{"message", "msg", "detail", "code"} {
+				if s := valueString(v[sub]); s != "" {
+					parts = append(parts, s)
+				}
+			}
+		}
+	}
+	if data, ok := obj["data"].(map[string]any); ok {
+		for _, key := range []string{"message", "msg", "detail"} {
+			if s := valueString(data[key]); s != "" {
+				parts = append(parts, s)
+			}
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func containsAny(text string, needles ...string) bool {
+	for _, needle := range needles {
+		if strings.Contains(text, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAlreadyCheckedInMessage(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" || hasCheckInFailureMessage(lower) {
+		return false
+	}
+	if containsAny(lower,
+		"not checked in", "haven't checked in", "have not checked in", "not yet checked in",
+		"not signed in", "尚未签到", "还未签到", "未签到", "未完成签到", "未能签到", "签到失败",
+		"expired", "revoked", "unauthorized", "forbidden", "invalid", "turnstile", "captcha",
+		"已失效", "已过期",
+	) {
+		return false
+	}
+	return containsAny(lower,
+		"already checked in",
+		"checked in today",
+		"今日已签到",
+		"今天已签到",
+		"今天已经签到",
+		"请勿重复签到",
+	)
+}
+
+func hasCheckInFailureMessage(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return false
+	}
+	return containsAny(lower,
+		"failed", "fail", "error", "denied", "rejected", "disabled", "expired", "revoked",
+		"unauthorized", "forbidden", "invalid", "not enabled", "not checked in",
+		"失败", "错误", "拒绝", "未开启", "关闭", "无效", "无法", "异常", "未满足", "不足", "请先",
+	)
+}
+
+func hasCheckInSuccessMessage(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" || hasCheckInFailureMessage(lower) {
+		return false
+	}
+	return containsAny(lower,
+		"签到成功", "打卡成功", "领取成功", "奖励已发放", "签到奖励已到账",
+		"check-in succeeded", "check-in successful", "checked in successfully",
+		"checkin succeeded", "checkin successful", "successfully checked in",
+		"reward claimed", "claimed successfully",
+	)
 }
 
 func unwrap(raw []byte) json.RawMessage {
@@ -172,9 +375,9 @@ func isChallengeResponse(res *http.Response, raw []byte) bool {
 		return res.StatusCode == http.StatusForbidden
 	}
 	object := decodeMap(raw)
-	text := strings.ToLower(valueString(object["message"]) + " " + valueString(object["code"]) + " " + valueString(object["error"]))
-	code := valueString(object["code"])
-	failed := res.StatusCode >= 400 || object["success"] == false || code != "" && code != "0" && code != "200"
+	text := strings.ToLower(extractSub2APIErrorText(object))
+	var env map[string]json.RawMessage
+	failed := res.StatusCode >= 400 || (json.Unmarshal(raw, &env) == nil && hasSub2APIFailureEnvelope(env))
 	return failed && (strings.Contains(text, "turnstile") || strings.Contains(text, "captcha") || strings.Contains(text, "waf") || strings.Contains(text, "challenge"))
 }
 

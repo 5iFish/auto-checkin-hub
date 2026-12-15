@@ -84,6 +84,8 @@ footer { display: flex; justify-content: space-between; gap: 12px; margin: 31px 
 .account-subtitle, .model-list { margin: 4px 0 0; color: var(--muted); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .account-status { flex: 0 0 auto; white-space: nowrap; padding: 5px 10px; border-radius: 999px; color: #776b45; background: #f6f1dd; font-size: 10px; font-weight: 700; }
 .account-status.is-good { color: var(--green); background: var(--green-soft); }
+.account-status.is-already { color: #0c5460; background: #e0f2fe; }
+.account-status.is-running { color: #1d4ed8; background: #e8f0fe; }
 .account-status.is-warn { color: #8c5319; background: #fef3dc; }
 .account-status.is-error { color: #a83d2d; background: #fff0eb; }
 .account-status.is-muted { color: var(--muted); background: #eef2f0; }
