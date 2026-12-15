@@ -14,10 +14,16 @@ import (
 )
 
 type fakeProvider struct {
-	run func(context.Context, provider.Session) (provider.CheckInResult, error)
+	run      func(context.Context, provider.Session) (provider.CheckInResult, error)
+	siteType provider.SiteType
 }
 
-func (fakeProvider) Type() provider.SiteType { return provider.SiteNewAPI }
+func (p fakeProvider) Type() provider.SiteType {
+	if p.siteType != "" {
+		return p.siteType
+	}
+	return provider.SiteNewAPI
+}
 func (fakeProvider) Capabilities() provider.SiteCapabilities {
 	return provider.SiteCapabilities{CheckIn: true}
 }

@@ -134,6 +134,45 @@ func TestEvaluateNetworkResponseMatrix(t *testing.T) {
 			body:        `{"success":true}`,
 			wantMatched: false,
 		},
+		{
+			name:        "ChatFlowsAI POST /api/checkin 200 success JSON with reward",
+			goal:        Goal{Kind: "browser_action"},
+			method:      "POST",
+			url:         "https://site.test/api/checkin",
+			status:      200,
+			body:        `{"success":true,"message":"签到成功","reward":1.5}`,
+			wantMatched: true,
+			wantOutcome: provider.CheckInOutcomeSucceeded,
+		},
+		{
+			name:        "POST /api/checkin 200 with checked_in_today=true and explicit success message",
+			goal:        Goal{Kind: "browser_action"},
+			method:      "POST",
+			url:         "https://site.test/api/checkin",
+			status:      200,
+			body:        `{"success":true,"checked_in_today":true,"message":"签到成功"}`,
+			wantMatched: true,
+			wantOutcome: provider.CheckInOutcomeSucceeded,
+		},
+		{
+			name:        "ChatFlowsAI cycle already checked in message classifies as already_checked_in",
+			goal:        Goal{Kind: "browser_action"},
+			method:      "POST",
+			url:         "https://site.test/api/checkin",
+			status:      200,
+			body:        `{"success":true,"message":"本轮已签到，下次重置 12:00"}`,
+			wantMatched: true,
+			wantOutcome: provider.CheckInOutcomeAlreadyCheckedIn,
+		},
+		{
+			name:        "negated cycle not-checked-in message is rejected",
+			goal:        Goal{Kind: "browser_action"},
+			method:      "POST",
+			url:         "https://site.test/api/checkin",
+			status:      200,
+			body:        `{"success":true,"message":"本轮未签到"}`,
+			wantMatched: false,
+		},
 	}
 
 	for _, tc := range tests {
@@ -298,4 +337,92 @@ func TestEvaluateDOMTransitionMatrix(t *testing.T) {
 			t.Fatal("cross-origin DOM must be rejected")
 		}
 	})
+
+	t.Run("ChatFlowsAI morning cycle already checked in returns already_checked_in", func(t *testing.T) {
+		initial := &DOMSnapshot{
+			URL:        "https://site.test/custom/daily-checkin",
+			BodyText:   "每日签到\n本轮已签到\n下次重置 12:00",
+			Timezone:   "Asia/Shanghai",
+			CapturedAt: now,
+		}
+		outcome, _, ok := EvaluateDOMTransition(nil, initial, false, origins)
+		if !ok || outcome != provider.CheckInOutcomeAlreadyCheckedIn {
+			t.Fatalf("expected already_checked_in for cycle already text, got %q %v", outcome, ok)
+		}
+	})
+
+	t.Run("loading SPA/iframe or negated cycle text must NOT prematurely return already_checked_in", func(t *testing.T) {
+		for _, body := range []string{
+			"每日签到\n加载中...\n下次重置 12:00",
+			"每日签到\n本轮未签到\n下次重置 12:00",
+			"每日签到\n本轮签到规则：每天 12:00 重置",
+		} {
+			initial := &DOMSnapshot{
+				URL:        "https://site.test/custom/daily-checkin",
+				BodyText:   body,
+				Timezone:   "Asia/Shanghai",
+				CapturedAt: now,
+			}
+			if outcome, summary, ok := EvaluateDOMTransition(nil, initial, false, origins); ok {
+				t.Fatalf("body %q falsely triggered %q (%s)", body, outcome, summary)
+			}
+		}
+	})
+}
+
+func TestAlreadyPayloadPrefersExplicitAlreadyClaimedOverGenericCurrentStatus(t *testing.T) {
+	for _, payload := range []map[string]any{
+		{"checked_in_today": true, "already_claimed": true},
+		{"already_claimed": true, "checked_in_today": true},
+		{"signed_today": true, "already_checked_in": true},
+		{"checked_in_today": true, "already_claimed": true, "quota_awarded": 100},
+	} {
+		if !hasAlreadyCheckedInPayload(payload) {
+			t.Errorf("expected already-claimed evidence to win regardless of key order: %#v", payload)
+		}
+	}
+}
+
+func TestNegatedClaimMessagesAreNotSuccess(t *testing.T) {
+	for _, message := range []string{"未领取", "尚未领取", "还未领取", "未能领取", "not claimed", "not yet claimed"} {
+		t.Run(message, func(t *testing.T) {
+			body := []byte(`{"success":true,"message":"` + message + `"}`)
+			ev := EvaluateNetworkResponse(Goal{Kind: "browser_action"}, []string{"https://site.test"}, "POST", "https://site.test/api/checkin", 200, body)
+			if ev.Outcome == provider.CheckInOutcomeSucceeded || ev.Outcome == provider.CheckInOutcomeAlreadyCheckedIn {
+				t.Fatalf("negated claim message became success: %+v", ev)
+			}
+		})
+	}
+}
+
+func TestInstructionalDOMTextIsNotAlreadyCheckedIn(t *testing.T) {
+	for _, phrase := range []string{"不可重复签到", "禁止重复签到", "领取规则", "领取说明", "活动说明", "还未领取"} {
+		dom := &DOMSnapshot{CapturedAt: time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC), BodyText: "活动\n" + phrase}
+		if outcome, summary, ok := EvaluateDOMTransition(nil, dom, false, []string{"https://site.test"}); ok {
+			t.Errorf("instructional text %q falsely yielded %q (%s)", phrase, outcome, summary)
+		}
+	}
+	confirmed := &DOMSnapshot{URL: "https://site.test/checkin", CapturedAt: time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC), BodyText: "今日已签到"}
+	if outcome, _, ok := EvaluateDOMTransition(nil, confirmed, false, []string{"https://site.test"}); !ok || outcome != provider.CheckInOutcomeAlreadyCheckedIn {
+		t.Fatalf("real already-checked-in state no longer recognized: %q %v", outcome, ok)
+	}
+}
+
+func TestConditionalCheckInEvidence(t *testing.T) {
+	for _, message := range []string{"领取成功后可使用积分", "如果本轮已签到，请等待明天", "若本轮已领取不再发放", "签到成功后奖励到账", "满足条件即可签到", "If you already claimed today, come back tomorrow", "After a successful check-in, rewards appear here", "不可重复签到", "请勿重复签到"} {
+		body := []byte(`{"success":true,"message":"` + message + `"}`)
+		ev := EvaluateNetworkResponse(Goal{Kind: "browser_action"}, []string{"https://site.test"}, "POST", "https://site.test/api/checkin", 200, body)
+		if ev.Outcome == provider.CheckInOutcomeSucceeded || ev.Outcome == provider.CheckInOutcomeAlreadyCheckedIn {
+			t.Errorf("%q => %+v", message, ev)
+		}
+		dom := &DOMSnapshot{URL: "https://site.test/checkin", BodyText: message}
+		if _, _, ok := EvaluateDOMTransition(nil, dom, false, []string{"https://site.test"}); ok {
+			t.Errorf("instruction counted as DOM evidence: %q", message)
+		}
+	}
+	for _, msg := range []string{"今日已领取，请勿重复领取", "already claimed"} {
+		if !hasAlreadyCheckedInPayload(map[string]any{"message": msg, "reward": 3}) {
+			t.Errorf("lost duplicate: %q", msg)
+		}
+	}
 }

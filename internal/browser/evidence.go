@@ -309,31 +309,79 @@ func lookupNestedWithStats(obj map[string]any, key string) (any, bool) {
 	return nil, false
 }
 
+var alreadyNetworkPhrases = []string{
+	"already checked in", "already signed in", "already claimed",
+	"今日已签到", "今天已签到", "今天已经签到", "今日已完成签到", "请勿重复签到", "今日已领取", "已领取过",
+	"本轮已签到", "本轮已完成签到", "本轮已领取", "本周期已签到", "本期已签到",
+}
+
+func hasAlreadyNetworkPhrase(lower string) bool {
+	if lower == "" || isNegatedNetworkMessage(lower) {
+		return false
+	}
+	if isInstructionalOrConditionalCheckInMessage(lower) && !hasExplicitCurrentAlreadyMessage(lower) {
+		return false
+	}
+	for _, phrase := range alreadyNetworkPhrases {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
 func hasAlreadyCheckedInPayload(payload map[string]any) bool {
-	for _, k := range []string{"already_checked_in", "checked_in_today", "signed_today", "already_claimed"} {
-		if v, ok := lookupNestedWithStats(payload, k); ok {
+	msg := strings.ToLower(extractPayloadMessage(payload))
+	// Explicit duplicate/claim outcomes outrank generic current-state echoes
+	// and positive-reward fields, independent of object key order.
+	for _, key := range []string{"already_checked_in", "already_claimed"} {
+		if v, ok := lookupNestedWithStats(payload, key); ok {
 			if b, ok := v.(bool); ok && b {
-				// If a fresh positive reward was also awarded in this exact response,
-				// treat it as a newly succeeded check-in rather than already checked in.
-				if hasPositiveReward(payload) {
+				return true
+			}
+		}
+	}
+	if hasAlreadyNetworkPhrase(msg) {
+		return true
+	}
+	// A fresh positive reward without an explicit duplicate outcome denotes a
+	// newly completed check-in rather than a prior-state echo.
+	if hasPositiveReward(payload) {
+		return false
+	}
+	for _, key := range []string{"checked_in_today", "signed_today"} {
+		if v, ok := lookupNestedWithStats(payload, key); ok {
+			if b, ok := v.(bool); ok && b {
+				if hasExplicitSuccessMessage(msg) && !hasAlreadyNetworkPhrase(msg) {
 					return false
 				}
 				return true
 			}
 		}
 	}
-	msg := strings.ToLower(extractPayloadMessage(payload))
-	if msg == "" {
-		return false
+	return hasAlreadyNetworkPhrase(msg)
+}
+
+func hasExplicitCurrentAlreadyMessage(lower string) bool {
+	for _, conditional := range []string{"\u5982\u679c", "\u82e5\u672c\u8f6e", "\u82e5\u60a8", "\u5982\u9700", "if you", "if the", "when you", "after a successful", "after you claim"} {
+		if strings.Contains(lower, conditional) {
+			return false
+		}
 	}
-	if isNegatedNetworkMessage(msg) {
-		return false
+	for _, phrase := range []string{"already checked in", "already claimed", "checked in today", "today already claimed", "\u4eca\u65e5\u5df2\u7b7e\u5230", "\u4eca\u5929\u5df2\u7b7e\u5230", "\u4eca\u5929\u5df2\u7ecf\u7b7e\u5230", "\u672c\u8f6e\u5df2\u7b7e\u5230", "\u672c\u8f6e\u5df2\u9886\u53d6", "\u4eca\u65e5\u5df2\u9886\u53d6", "\u672c\u5468\u671f\u5df2\u7b7e\u5230", "\u672c\u671f\u5df2\u7b7e\u5230"} {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
 	}
+	return false
+}
+
+func isInstructionalOrConditionalCheckInMessage(lower string) bool {
 	for _, phrase := range []string{
-		"already checked in", "already signed in", "already claimed",
-		"今日已签到", "今天已签到", "今天已经签到", "今日已完成签到", "请勿重复签到", "今日已领取", "已领取过",
+		"\u9886\u53d6\u6210\u529f\u540e", "\u7b7e\u5230\u6210\u529f\u540e", "\u6253\u5361\u6210\u529f\u540e", "\u6210\u529f\u540e\u53ef", "\u6ee1\u8db3\u6761\u4ef6", "\u6761\u4ef6\u6ee1\u8db3", "\u5373\u53ef\u7b7e\u5230", "\u7b7e\u5230\u89c4\u5219", "\u9886\u53d6\u89c4\u5219", "\u9886\u53d6\u8bf4\u660e", "\u6d3b\u52a8\u8bf4\u660e", "\u4e0d\u53ef\u91cd\u590d\u7b7e\u5230", "\u7981\u6b62\u91cd\u590d\u7b7e\u5230", "\u8bf7\u52ff\u91cd\u590d\u7b7e\u5230", "\u5982\u679c", "\u82e5\u672c\u8f6e", "\u82e5\u60a8", "\u5982\u9700",
+		"if you", "if the", "when you", "after a successful", "after you claim", "check-in rules", "claim rules",
 	} {
-		if strings.Contains(msg, phrase) {
+		if strings.Contains(lower, phrase) {
 			return true
 		}
 	}
@@ -343,6 +391,7 @@ func hasAlreadyCheckedInPayload(payload map[string]any) bool {
 func isNegatedNetworkMessage(lower string) bool {
 	for _, neg := range []string{
 		"not checked in", "haven't checked in", "have not checked in", "not yet checked in",
+		"not claimed", "not yet claimed", "\u672a\u9886\u53d6", "\u5c1a\u672a\u9886\u53d6", "\u8fd8\u672a\u9886\u53d6", "\u672a\u80fd\u9886\u53d6",
 		"not signed in", "尚未签到", "还未签到", "未签到", "未完成签到", "未能签到", "签到失败",
 		"失败", "fail", "error", "expired", "revoked", "unauthorized", "forbidden", "invalid", "turnstile", "captcha",
 	} {
@@ -357,11 +406,15 @@ func hasNetworkFailureOrBlockedMessage(lower string) bool {
 	if lower == "" {
 		return false
 	}
+	if isInstructionalOrConditionalCheckInMessage(lower) && !hasExplicitCurrentAlreadyMessage(lower) {
+		return true
+	}
 	for _, bad := range []string{
-		"not checked in", "haven't checked in", "have not checked in", "not yet checked in",
+		"not checked in", "haven't checked in", "have not checked in", "not yet checked in", "not claimed", "not yet claimed",
 		"failed", "fail", "denied", "rejected", "disabled", "expired", "revoked",
 		"unauthorized", "forbidden", "invalid", "not enabled", "captcha", "turnstile",
 		"please login", "login required", "bind phone", "rate limit", "too many",
+		"\u672a\u9886\u53d6", "\u5c1a\u672a\u9886\u53d6", "\u8fd8\u672a\u9886\u53d6", "\u672a\u80fd\u9886\u53d6",
 		"失败", "错误", "拒绝", "未开启", "已关闭", "未满足", "无法", "无效", "过期", "失效",
 		"请先", "需要绑定", "未绑定", "权限不足", "未登录", "请登录", "验证码", "人机", "限流", "频繁",
 		"未签到", "尚未签到", "还未签到", "名额已满", "已抢光", "维护中",
@@ -780,12 +833,17 @@ var successTextPhrases = []string{
 
 var alreadyTextPhrases = []string{
 	"今日已签到", "今天已签到", "今日已完成签到", "您今日已签到", "今天已经签到",
+	"本轮已签到", "本轮已完成签到", "本轮已领取", "本周期已签到", "本期已签到",
 	"今日已领取", "今天已领取", "请勿重复签到", "重复签到",
 	"already checked in", "already signed in today", "already claimed today",
 }
 
 func isNegatedOrInstructionalCheckInLine(line string) bool {
+	if isInstructionalOrConditionalCheckInMessage(line) && !hasExplicitCurrentAlreadyMessage(line) {
+		return true
+	}
 	for _, neg := range []string{
+		"\u9886\u53d6\u89c4\u5219", "\u9886\u53d6\u8bf4\u660e", "\u6d3b\u52a8\u8bf4\u660e", "\u4e0d\u53ef\u91cd\u590d\u7b7e\u5230", "\u7981\u6b62\u91cd\u590d\u7b7e\u5230", "\u8fd8\u672a\u9886\u53d6", "not claimed", "not yet claimed",
 		"尚未签到", "还未签到", "未签到", "未完成签到", "未领取", "尚未领取",
 		"未能签到成功", "未能签到", "签到失败", "打卡失败", "领取失败", "无法领取", "无法签到",
 		"签到未成功", "领取未成功", "未能领取", "签到异常", "领取异常",
@@ -806,6 +864,7 @@ func isNegatedOrInstructionalCheckInLine(line string) bool {
 
 func isDoneButtonLabel(name string) bool {
 	for _, negative := range []string{
+		"\u9886\u53d6\u89c4\u5219", "\u9886\u53d6\u8bf4\u660e", "\u6d3b\u52a8\u8bf4\u660e", "\u4e0d\u53ef\u91cd\u590d\u7b7e\u5230", "\u7981\u6b62\u91cd\u590d\u7b7e\u5230", "\u8fd8\u672a\u9886\u53d6", "not claimed", "not yet claimed",
 		"未签到", "尚未", "失败", "名额已满",
 		"not checked in", "not yet checked in", "haven't checked in", "have not checked in",
 	} {
@@ -815,7 +874,7 @@ func isDoneButtonLabel(name string) bool {
 	}
 	for _, phrase := range []string{
 		"今日已签到", "今天已签到", "已签到", "已完成签到",
-		"今日已领取", "已领取今日", "已领取奖励",
+		"今日已领取", "本轮已领取", "已领取今日", "已领取奖励",
 		"checked in", "already checked in", "claimed today", "already claimed", "reward claimed",
 	} {
 		if strings.Contains(name, phrase) {

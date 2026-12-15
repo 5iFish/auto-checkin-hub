@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"net/http"
 	"net/url"
 	"os"
 	"sort"
@@ -76,15 +78,21 @@ type Options struct {
 const (
 	defaultTimeout            = 5 * time.Minute
 	defaultTurnstileWaitSteps = 12
+	browserActionSettleChecks = 3
+	postLoginWaitChecks       = 4
 	maxConsecutiveVLMFailures = 3
 	maxServerErrorReloads     = 2
 )
 
 // ClassifiedError represents a sanitized, categorized solver failure safe for logs and alerts.
 type ClassifiedError struct {
-	Category string
-	Message  string
+	Category  string
+	Message   string
+	permanent bool
 }
+
+// NonRetryable applies to both proxy rotation and the outer check-in job.
+func (e *ClassifiedError) NonRetryable() bool { return e != nil && e.permanent }
 
 func (e *ClassifiedError) Error() string {
 	if e == nil {
@@ -276,6 +284,10 @@ func (s *Solver) SolveDetailed(ctx context.Context, request provider.ChallengeRe
 			}
 			return result, nil
 		}
+		var failure *ClassifiedError
+		if errors.As(err, &failure) && failure.NonRetryable() {
+			return Result{}, err
+		}
 		last = err
 		var connection *connectionError
 		if errors.As(err, &connection) && s.options.Store != nil && p.ID != 0 {
@@ -390,8 +402,10 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		}
 	}
 	start := s.options.Now()
+	openStart := time.Now()
 	session, err := s.options.Browser.Open(ctx, opts)
 	if err != nil {
+		log.Printf("solver open_failed account=%d goal=%s round=%d duration_ms=%d", a.AccountID, visualCategory(a.Goal.Kind), round, time.Since(openStart).Milliseconds())
 		if e := s.trace(ctx, request, a, round, 0, "open", "failed", "", start, nil, nil, nil); e != nil {
 			return Result{}, e
 		}
@@ -401,17 +415,50 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	if err := session.SetCookies(ctx, a.Cookies); err != nil {
 		return Result{}, errors.New("无法注入授权 Cookie")
 	}
+	navStart := time.Now()
 	if err := session.Navigate(ctx, request.URL); err != nil {
+		log.Printf("solver navigate_failed account=%d goal=%s round=%d duration_ms=%d", a.AccountID, visualCategory(a.Goal.Kind), round, time.Since(navStart).Milliseconds())
 		if e := s.trace(ctx, request, a, round, 0, "navigate", "failed", "", start, nil, nil, nil); e != nil {
 			return Result{}, e
 		}
 		return Result{}, &connectionError{"浏览器导航失败"}
 	}
+	log.Printf("solver ready account=%d goal=%s round=%d requested_route=%s open_ms=%d nav_ms=%d", a.AccountID, visualCategory(a.Goal.Kind), round, documentRoute(request.URL, request.URL), navStart.Sub(openStart).Milliseconds(), time.Since(navStart).Milliseconds())
+	// DocumentStatus is the main frame only. Do not infer a missing page from
+	// API responses, text on the page or a stale success signal.
+	var lastRoute string
+	var lastStatus int
+	checkDocument := func(state browser.State, phase string, step int) error {
+		if state.URL == "" && state.DocumentStatus == 0 {
+			return nil // No observation, e.g. a transition wait that timed out.
+		}
+		route := documentRoute(state.URL, request.URL)
+		if route != lastRoute || state.DocumentStatus != lastStatus {
+			log.Printf("solver document account=%d goal=%s round=%d step=%d phase=%s route=%s http_status=%d", a.AccountID, visualCategory(a.Goal.Kind), round, step, phase, route, state.DocumentStatus)
+			lastRoute, lastStatus = route, state.DocumentStatus
+		}
+		if state.DocumentStatus != http.StatusNotFound {
+			return nil
+		}
+		failure := &ClassifiedError{Category: "origin_http_404", Message: "主页面返回 HTTP 404，请检查页面地址", permanent: true}
+		extra := map[string]any{"phase": phase, "route": route, "http_status": state.DocumentStatus, "error_category": failure.Category}
+		if err := s.trace(ctx, request, a, round, step, "document", "failed", "", start, nil, nil, extra); err != nil {
+			return errors.Join(failure, err)
+		}
+		return failure
+	}
 	// L2：只使用本地观测和等待，不调用视觉模型；检测到 Turnstile/Cloudflare 质询时适当延长被动等待。
+	// 对 browser_action 进行有界 SPA 稳定探测（最多 3 次，约 2-3s），等待前端路由从 /dashboard 跳到 /login 或挂载稳定，
+	// 避免第 0 轮即退入 Step 1 在过渡页白耗一轮 VLM 推理与失效点击。
 	passiveLimit := s.options.PassiveChecks
 	if a.Goal.Kind == "turnstile" && s.options.TurnstilePassiveChecks > passiveLimit {
 		passiveLimit = s.options.TurnstilePassiveChecks
 	}
+	if a.Goal.Kind == "browser_action" && passiveLimit > browserActionSettleChecks {
+		passiveLimit = browserActionSettleChecks
+	}
+	var prevBrowserActionURL string
+	browserActionStableCount := 0
 	for i := 0; i < passiveLimit; i++ {
 		state, err := session.Observe(ctx, a.Goal)
 		if err != nil {
@@ -419,6 +466,9 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				return Result{}, ctx.Err()
 			}
 			break
+		}
+		if err := checkDocument(state, "passive", 0); err != nil {
+			return Result{}, err
 		}
 		if state.Completed {
 			if err := s.trace(ctx, request, a, round, 0, "passive", "done", "", start, nil, nil, nil); err != nil {
@@ -429,14 +479,30 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		if state.DocumentStatus >= 500 {
 			break
 		}
-		if state.LoginRequired || state.TOTPRequired || a.Goal.Kind == "browser_action" {
+		if state.LoginRequired || state.TOTPRequired {
 			break
+		}
+		if a.Goal.Kind == "browser_action" {
+			if state.Challenge {
+				break
+			}
+			if state.Ready && i > 0 && state.URL != "" && state.URL == prevBrowserActionURL {
+				browserActionStableCount++
+				if browserActionStableCount >= 1 {
+					break
+				}
+			} else {
+				browserActionStableCount = 0
+			}
+			prevBrowserActionURL = state.URL
 		}
 		if state.Challenge && s.options.TurnstilePassiveChecks > passiveLimit {
 			passiveLimit = s.options.TurnstilePassiveChecks
 		}
-		if err := s.options.Sleep(ctx, s.options.PollInterval); err != nil {
-			return Result{}, err
+		if i+1 < passiveLimit {
+			if err := s.options.Sleep(ctx, s.options.PollInterval); err != nil {
+				return Result{}, err
+			}
 		}
 	}
 	if err := s.trace(ctx, request, a, round, 0, "passive", "pending", "", start, nil, nil, nil); err != nil {
@@ -466,6 +532,9 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				return Result{}, err
 			}
 			continue
+		}
+		if err := checkDocument(state, "observe", step); err != nil {
+			return Result{}, err
 		}
 		if state.Completed {
 			extra := evidenceTraceExtra(state, "")
@@ -521,6 +590,9 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			serverErrRetries = 0
 		}
 		if state.LoginRequired || state.TOTPRequired {
+			loginStart := time.Now()
+			wasTOTP := state.TOTPRequired
+			loginURL := state.URL
 			handled, err := s.localLogin(ctx, session, a, state, loginAttempts)
 			status := "pending"
 			if err != nil {
@@ -530,6 +602,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				status = "submitted"
 				loginOccurred = true
 			}
+			log.Printf("solver local_login account=%d round=%d step=%d totp=%v status=%s duration_ms=%d", a.AccountID, round, step, wasTOTP, status, time.Since(loginStart).Milliseconds())
 			if e := s.trace(ctx, request, a, round, step, "local_login", status, "", start, nil, nil, nil); e != nil {
 				return Result{}, e
 			}
@@ -537,7 +610,11 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				return Result{}, err
 			}
 			if handled {
-				if err := s.options.Sleep(ctx, s.options.PollInterval); err != nil {
+				next, waitErr := s.waitPostLoginTransition(ctx, session, a.Goal, loginURL, wasTOTP)
+				if waitErr != nil {
+					return Result{}, waitErr
+				}
+				if err := checkDocument(next, "post_login", step); err != nil {
 					return Result{}, err
 				}
 				continue
@@ -545,25 +622,40 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			return Result{}, errors.New("页面需要未配置的本地登录凭据")
 		}
 		if a.Goal.Kind == "browser_action" && loginOccurred && !loginRelocated && !sameURLPath(state.URL, request.URL) {
-			loginRelocated = true
-			if navErr := session.Navigate(ctx, request.URL); navErr == nil {
-				beforeDOM = nil
-				actionExecuted, domAction = false, false
-				continue
+			if navErr := session.Navigate(ctx, request.URL); navErr != nil {
+				if ctx.Err() != nil {
+					return Result{}, ctx.Err()
+				}
+				// A failed navigation may leave the previous document active.
+				// Stop this round before inspecting or acting on the wrong page.
+				failure := &ClassifiedError{Category: "checkin_navigation_failed", Message: "登录后返回签到页失败"}
+				extra := map[string]any{"phase": "post_login", "route": "target", "error_category": failure.Category}
+				if err := s.trace(ctx, request, a, round, step, "navigate", "failed", "", start, nil, nil, extra); err != nil {
+					return Result{}, err
+				}
+				return Result{}, failure
 			}
+			loginRelocated = true
+			beforeDOM = nil
+			actionExecuted, domAction = false, false
+			continue
 		}
 		if s.options.Vision == nil {
 			return Result{}, errors.New("页面需要视觉模型但未配置")
 		}
+		snapStart := time.Now()
 		snapshot, err := session.Snapshot(ctx)
+		snapDuration := time.Since(snapStart)
 		if err != nil {
 			if classified := classifyFatalAgentBrowserError(err); classified != nil {
+				log.Printf("solver snapshot_failed account=%d round=%d step=%d duration_ms=%d category=%s", a.AccountID, round, step, snapDuration.Milliseconds(), classified.Category)
 				extra := map[string]any{"engine": agentbrowser.EngineName, "error_category": classified.Category}
 				if e := s.trace(ctx, request, a, round, step, "snapshot", "failed", "", start, nil, nil, extra); e != nil {
 					return Result{}, e
 				}
 				return Result{}, classified
 			}
+			log.Printf("solver snapshot_failed account=%d round=%d step=%d duration_ms=%d category=snapshot_error", a.AccountID, round, step, snapDuration.Milliseconds())
 			if e := s.trace(ctx, request, a, round, step, "snapshot", "failed", "", start, nil, nil, map[string]any{"engine": agentbrowser.EngineName}); e != nil {
 				return Result{}, e
 			}
@@ -583,6 +675,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				verified.EvidenceLevel = provider.EvidenceDOMState
 				verified.EvidenceSummary = summary
 				extra := evidenceTraceExtra(verified, engineName)
+				log.Printf("solver verified_pre_action account=%d round=%d step=%d outcome=%s evidence=%s snap_ms=%d", a.AccountID, round, step, outcome, provider.EvidenceDOMState, snapDuration.Milliseconds())
 				if err := s.trace(ctx, request, a, round, step, "verify", string(outcome), "", start, nil, snapshot.Image, extra); err != nil {
 					return Result{}, err
 				}
@@ -603,7 +696,9 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			Attempt:       step,
 			StartProvider: modelOffset,
 		}
+		vlmStart := time.Now()
 		decision, model, err := s.options.Vision.Decide(ctx, visual)
+		vlmDuration := time.Since(vlmStart)
 		if err != nil {
 			if ctx.Err() != nil {
 				return Result{}, ctx.Err()
@@ -614,6 +709,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			if model == "" {
 				model = providerName
 			}
+			log.Printf("solver vlm_failed account=%d round=%d step=%d model=%s category=%s http_status=%d consecutive=%d snap_ms=%d vlm_ms=%d", a.AccountID, round, step, model, category, httpStatus, consecutiveVLMFailures, snapDuration.Milliseconds(), vlmDuration.Milliseconds())
 			extra := map[string]any{
 				"engine":               engineName,
 				"error_category":       category,
@@ -644,6 +740,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		consecutiveVLMFailures = 0
 		lastVLMError = nil
 		if err := validateAction(decision, snapshot); err != nil {
+			log.Printf("solver invalid_action account=%d round=%d step=%d model=%s action=%s snap_ms=%d vlm_ms=%d", a.AccountID, round, step, model, decision.Action, snapDuration.Milliseconds(), vlmDuration.Milliseconds())
 			if e := s.trace(ctx, request, a, round, step, "model", "invalid", model, start, nil, snapshot.Image, map[string]any{"engine": engineName, "error_category": string(llm.ErrCategoryInvalidAction)}); e != nil {
 				return Result{}, e
 			}
@@ -651,6 +748,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		}
 		status := "executed"
 		var fatalExecErr *ClassifiedError
+		execStart := time.Now()
 		switch decision.Action {
 		case llm.ActionFailed:
 			status = "failed"
@@ -670,6 +768,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 					(decision.Action == llm.ActionPress && (decision.Key == "Enter" || decision.Key == "Space"))
 			}
 		}
+		execDuration := time.Since(execStart)
 		if err != nil {
 			status = "failed"
 			modelOffset++
@@ -677,6 +776,20 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		if decision.Action == llm.ActionRetry || decision.Action == llm.ActionDone {
 			modelOffset++
 		}
+		execErrCategory := ""
+		if fatalExecErr != nil {
+			execErrCategory = fatalExecErr.Category
+		} else if err != nil {
+			var abErr *agentbrowser.Error
+			if errors.As(err, &abErr) && abErr.Category != "" {
+				execErrCategory = string(abErr.Category)
+			} else if errors.Is(err, context.DeadlineExceeded) {
+				execErrCategory = "exec_timeout"
+			} else {
+				execErrCategory = "exec_error"
+			}
+		}
+		log.Printf("solver step account=%d round=%d step=%d model=%s action=%s status=%s snap_ms=%d vlm_ms=%d exec_ms=%d category=%s", a.AccountID, round, step, model, decision.Action, status, snapDuration.Milliseconds(), vlmDuration.Milliseconds(), execDuration.Milliseconds(), execErrCategory)
 		stepExtra := map[string]any{"engine": engineName}
 		if fatalExecErr != nil {
 			stepExtra["error_category"] = fatalExecErr.Category
@@ -695,6 +808,9 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		}
 		if a.Goal.Kind == "browser_action" && (domAction || decision.Action == llm.ActionDone) {
 			verified, matched, verifyErr := s.verifyPageCheckIn(ctx, session, a, beforeDOM, domAction)
+			if err := checkDocument(verified, "verify", step); err != nil {
+				return Result{}, err
+			}
 			if verifyErr != nil {
 				if classified := classifyFatalAgentBrowserError(verifyErr); classified != nil {
 					return Result{}, classified
@@ -726,6 +842,9 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	// 最后一步触发的动作仍需一次本地检查，不再消耗模型 Token。
 	if a.Goal.Kind == "browser_action" {
 		verified, matched, verifyErr := s.verifyPageCheckIn(ctx, session, a, beforeDOM, domAction)
+		if err := checkDocument(verified, "final_verify", s.options.MaxSteps); err != nil {
+			return Result{}, err
+		}
 		if verifyErr != nil {
 			if classified := classifyFatalAgentBrowserError(verifyErr); classified != nil {
 				return Result{}, classified
@@ -752,6 +871,11 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		}
 	}
 	state, err := session.Observe(ctx, a.Goal)
+	if err == nil {
+		if err := checkDocument(state, "final", s.options.MaxSteps); err != nil {
+			return Result{}, err
+		}
+	}
 	if err == nil && state.Completed {
 		extra := evidenceTraceExtra(state, agentbrowser.EngineName)
 		if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "verify", "done", "", s.options.Now(), nil, nil, extra); err != nil {
@@ -766,6 +890,37 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		return Result{}, lastVLMError
 	}
 	return Result{}, errors.New("交互步数已达到上限，未获得可信成功证据")
+}
+
+func (s *Solver) waitPostLoginTransition(ctx context.Context, session browser.Session, goal browser.Goal, loginURL string, wasTOTP bool) (browser.State, error) {
+	for i := 0; i < postLoginWaitChecks; i++ {
+		if err := s.options.Sleep(ctx, s.options.PollInterval); err != nil {
+			return browser.State{}, err
+		}
+		state, err := session.Observe(ctx, goal)
+		if err != nil {
+			if ctx.Err() != nil {
+				return browser.State{}, ctx.Err()
+			}
+			continue
+		}
+		if state.Completed || state.DocumentStatus == http.StatusNotFound || state.DocumentStatus >= 500 || state.Challenge {
+			return state, nil
+		}
+		if wasTOTP {
+			if !state.TOTPRequired {
+				return state, nil
+			}
+		} else {
+			if state.TOTPRequired {
+				return state, nil
+			}
+			if !state.LoginRequired && (loginURL == "" || !sameURLPath(state.URL, loginURL) || state.Ready) {
+				return state, nil
+			}
+		}
+	}
+	return browser.State{}, nil
 }
 
 func (s *Solver) localLogin(ctx context.Context, session browser.Session, a Access, state browser.State, attempts map[string]int) (bool, error) {
@@ -858,6 +1013,10 @@ func (s *Solver) verifyPageCheckIn(ctx context.Context, session browser.Session,
 	state, err := session.Observe(ctx, a.Goal)
 	if err != nil {
 		return browser.State{}, false, err
+	}
+	if state.DocumentStatus == http.StatusNotFound {
+		// Let the caller record the navigation failure before evaluating DOM evidence.
+		return state, false, nil
 	}
 	if state.Completed {
 		if state.Outcome == "" {
@@ -981,6 +1140,24 @@ func evidenceTraceExtra(state browser.State, engine string) map[string]any {
 		return nil
 	}
 	return extra
+}
+
+// documentRoute emits fixed diagnostic labels only. Do not log arbitrary paths,
+// query strings, fragments or hostnames supplied by a site.
+func documentRoute(current, target string) string {
+	if u, err := url.Parse(current); err == nil {
+		path := strings.TrimRight(u.Path, "/")
+		switch {
+		case strings.HasSuffix(path, "/api/v1/auth/login"), strings.HasSuffix(path, "/api/v1/auth/login/2fa"):
+			return "login_api"
+		case strings.HasSuffix(path, "/login"):
+			return "login"
+		}
+	}
+	if current != "" && sameURLPath(current, target) {
+		return "target"
+	}
+	return "other"
 }
 
 func sameURLPath(a, b string) bool {

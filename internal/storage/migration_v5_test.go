@@ -205,3 +205,119 @@ func TestP1_3_And_P1_4_SmoothV4ToV5MigrationAndCheckInRecordSemantics(t *testing
 		t.Fatalf("rich checkin_log columns not persisted: %+v", latest)
 	}
 }
+func TestV6MigrationSchedulesOnlyLegacyBrowserFalseSuccessForRecheck(t *testing.T) {
+	dir := t.TempDir()
+	dbFile := filepath.Join(dir, "hub.db")
+	abs, err := filepath.Abs(dbFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.ToSlash(abs)
+	if runtime.GOOS == "windows" {
+		dbPath = "/" + dbPath
+	}
+	dsn := (&url.URL{Scheme: "file", Path: dbPath}).String() + "?_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, mig := range []struct {
+		v     int
+		stmts []string
+	}{{1, schemaV1}, {2, schemaV2}, {3, schemaV3}, {4, schemaV4}, {5, schemaV5}} {
+		for _, stmt := range mig.stmts {
+			if _, err := db.ExecContext(ctx, stmt); err != nil {
+				t.Fatalf("v%d: %v", mig.v, err)
+			}
+		}
+		if _, err := db.ExecContext(ctx, "INSERT INTO schema_migrations(version) VALUES (?)", mig.v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := []struct {
+		id                   int
+		site, mode, evidence string
+		at                   time.Time
+	}{
+		{1, "sub2api", "browser_action", "", time.Date(2026, 12, 15, 12, 32, 39, 0, time.UTC)},
+		{5, "sub2api", "browser_action", "", time.Date(2026, 12, 15, 12, 32, 39, 0, time.UTC)},
+		{6, "sub2api", "browser_action", "", time.Date(2026, 12, 15, 17, 51, 13, 0, time.UTC)},
+		{2, "newapi", "browser_action", "", time.Date(2026, 12, 15, 12, 32, 39, 0, time.UTC)},
+		{3, "sub2api", "api", "", time.Date(2026, 12, 15, 12, 32, 39, 0, time.UTC)},
+		{4, "sub2api", "browser_action", "network", time.Date(2026, 12, 15, 12, 32, 39, 0, time.UTC)},
+		{7, "sub2api", "browser_action", "dom_state", time.Date(2026, 12, 15, 12, 32, 39, 0, time.UTC)},
+		{8, "sub2api", "browser_action", "dom", time.Date(2026, 12, 15, 12, 32, 39, 0, time.UTC)},
+		{9, "sub2api", "browser_action", "", time.Date(2026, 12, 15, 0, 30, 0, 0, time.UTC)},
+		{10, "sub2api", "browser_action", "", time.Date(2026, 12, 15, 0, 30, 0, 0, time.UTC)},
+	}
+	for _, row := range rows {
+		loc := time.FixedZone("CST", 8*60*60)
+		row.at = time.Date(2026, 12, 15, row.at.Hour(), row.at.Minute(), row.at.Second(), 0, loc).UTC()
+		minute := 30
+		if row.id == 6 {
+			minute = 20
+		}
+		plannedDay := 16
+		plannedHour, plannedMinute := 12, minute
+		if row.id == 9 {
+			plannedDay, plannedHour, plannedMinute = 15, 9, 0
+		}
+		if row.id == 10 {
+			plannedDay, plannedHour, plannedMinute = 16, 9, 0
+		}
+		planned := time.Date(2026, 12, plannedDay, plannedHour, plannedMinute, 0, 0, loc).UTC()
+		message := "already checked in today"
+		if row.id == 1 {
+			message = "browser action check-in succeeded [network]"
+		}
+		_, err := db.ExecContext(ctx, `INSERT INTO accounts(id,name,site_type,base_url,enabled,auth_mode,checkin_mode,checkin_at,jitter_minutes,timezone,status,last_checkin_at,planned_at) VALUES(?, 'acct' || ?,'' || ?, 'https://legacy.test',1,'token',?, '12:30',0,'Asia/Shanghai','succeeded',?,?)`, row.id, row.id, row.site, row.mode, row.at.Format(time.RFC3339Nano), planned.Format(time.RFC3339Nano))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.ExecContext(ctx, `INSERT INTO checkin_logs(account_id,status,message,checked_in_at,outcome,evidence_level) VALUES(?,'succeeded',?,?,'',?)`, row.id, message, row.at.Format(time.RFC3339Nano), row.evidence)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	vault, err := NewVault(bytes.Repeat([]byte{0x44}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(dir, vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for id := int64(1); id <= 10; id++ {
+		a, err := store.GetAccount(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id == 5 || id == 6 || id == 8 || id == 10 {
+			wantAttempt := time.Date(2026, 12, 15, 4, 32, 39, 0, time.UTC)
+			if id == 6 {
+				wantAttempt = time.Date(2026, 12, 15, 9, 51, 13, 0, time.UTC)
+			}
+			if id == 10 {
+				wantAttempt = time.Date(2026, 12, 14, 16, 30, 0, 0, time.UTC)
+			}
+			if a.Status != "unknown" || a.LastCheckInAt != nil || a.LastAttemptAt == nil || !a.LastAttemptAt.Equal(wantAttempt) || a.PlannedAt != nil {
+				t.Fatalf("expected narrowly matched legacy false-success to become recheckable only: %+v", a)
+			}
+			logs, err := store.ListCheckInLogs(ctx, id, time.Time{})
+			wantMessage := "already checked in today"
+			if err != nil || len(logs) != 1 || logs[0].Message != wantMessage {
+				t.Fatalf("historical log changed: %+v %v", logs, err)
+			}
+		} else if a.Status != "succeeded" || a.LastCheckInAt == nil || a.LastAttemptAt != nil || a.PlannedAt == nil {
+			t.Fatalf("unrelated/trusted result was modified: %+v", a)
+		}
+	}
+}
