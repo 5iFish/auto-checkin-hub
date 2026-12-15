@@ -26,7 +26,7 @@ func TestOAuthCookieLoginChecksLiveAllowanceAndReusesSession(t *testing.T) {
 			site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/api/status":
-					fmt.Fprint(w, envelopeJSON(map[string]any{"github_oauth": true, "github_client_id": "client"}))
+					fmt.Fprint(w, envelopeJSON(map[string]any{"github_oauth": true, "github_client_id": "client", "quota_per_unit": 500000}))
 				case "/api/oauth/github":
 					calls++
 					if r.URL.Query().Get("state") != "saved" || r.URL.Query().Get("code") != "once" || r.Header.Get("Cookie") != "session=pending" {
@@ -55,20 +55,20 @@ func TestOAuthCookieLoginChecksLiveAllowanceAndReusesSession(t *testing.T) {
 			p := New(site.Client())
 			ctx, s := oauthBrowserSession(site.URL)
 			result, err := p.CheckIn(ctx, s)
-			if err != nil || result.Succeeded != today || calls != 1 || self != 1 {
-				t.Fatalf("login should rely on live allowance only, callbacks=%d self=%d err=%v", calls, self, err)
+			if err != nil || result.Succeeded || result.Outcome != provider.CheckInOutcomeUnknown || calls != 1 || self != 1 {
+				t.Fatalf("first login without baseline must return unknown instead of claiming success, result=%+v callbacks=%d self=%d err=%v", result, calls, self, err)
 			}
 			if string(s.Credentials["user_id"]) != "31" || len(s.Credentials["access_token"]) != 0 {
 				t.Fatal("missing verified cookie identity")
 			}
 			profile, err := New(site.Client()).GetProfile(context.Background(), s)
 			if err != nil || profile.UserID != "31" || profile.Balance != "0.00" || self != 2 || calls != 1 {
-				t.Fatalf("session reuse failed, callbacks=%d self=%d err=%v", calls, self, err)
+				t.Fatalf("session reuse failed, profile=%+v callbacks=%d self=%d err=%v", profile, calls, self, err)
 			}
 			if today {
 				result, err = p.CheckIn(context.Background(), s)
-				if err != nil || !result.Succeeded || result.Message != "already checked in today" || self != 3 || calls != 1 {
-					t.Fatal("must not repeat same-day OAuth")
+				if err != nil || !result.Succeeded || result.Outcome != provider.CheckInOutcomeAlreadyCheckedIn || result.Message != "already checked in today" || self != 3 || calls != 1 {
+					t.Fatalf("must not repeat same-day OAuth, result=%+v self=%d calls=%d err=%v", result, self, calls, err)
 				}
 			}
 		})
@@ -99,7 +99,7 @@ func TestOAuthCookieLoginRejectsUnverifiedSession(t *testing.T) {
 			site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/api/status":
-					fmt.Fprint(w, envelopeJSON(map[string]any{"github_oauth": true, "github_client_id": "client"}))
+					fmt.Fprint(w, envelopeJSON(map[string]any{"github_oauth": true, "github_client_id": "client", "quota_per_unit": 500000}))
 				case "/api/oauth/github":
 					if tc.cookie != "" {
 						w.Header().Set("Set-Cookie", tc.cookie)
@@ -179,7 +179,7 @@ func TestOAuthLoginCallbackRequiresTrustedRedirect(t *testing.T) {
 			site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/api/status":
-					fmt.Fprint(w, envelopeJSON(map[string]any{"github_oauth": true, "github_client_id": "client"}))
+					fmt.Fprint(w, envelopeJSON(map[string]any{"github_oauth": true, "github_client_id": "client", "quota_per_unit": 500000}))
 				case "/api/oauth/state":
 					fmt.Fprint(w, envelopeJSON(map[string]string{"flow_token": "saved"}))
 				default:
@@ -233,7 +233,7 @@ func TestOAuthCookieLoginChecksBoundDailySystemRecord(t *testing.T) {
 			site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/api/status":
-					fmt.Fprint(w, envelopeJSON(map[string]any{"github_oauth": true, "github_client_id": "client"}))
+					fmt.Fprint(w, envelopeJSON(map[string]any{"github_oauth": true, "github_client_id": "client", "quota_per_unit": 500000}))
 				case "/api/oauth/github":
 					callbacks++
 					http.SetCookie(w, &http.Cookie{Name: "session", Value: "site", Path: "/"})
@@ -370,10 +370,17 @@ func TestNewDayRenewsCookieOnlyOnceAndChecksTheNewCredit(t *testing.T) {
 	s.Credentials["user_id"] = []byte("31")
 	s.Credentials["oauth_cookie"] = []byte("provider=first")
 	s.Credentials["oauth_session"], _ = json.Marshal(oauthSession{AccountID: s.Account.ID, BaseURL: site.URL, Provider: "github", UserID: "31", Username: "first", Cookie: "session=old"})
-	for _, message := range []string{"login check-in succeeded", "already checked in today"} {
+	expectedCalls := []struct {
+		prefix  string
+		outcome provider.CheckInOutcome
+	}{
+		{prefix: "login check-in succeeded", outcome: provider.CheckInOutcomeSucceeded},
+		{prefix: "already checked in today", outcome: provider.CheckInOutcomeAlreadyCheckedIn},
+	}
+	for _, want := range expectedCalls {
 		result, err := p.CheckIn(context.Background(), s)
-		if err != nil || !result.Succeeded || result.Message != message || logins.Load() != 1 {
-			t.Fatalf("expected %s, logins=%d err=%v", message, logins.Load(), err)
+		if err != nil || !result.Succeeded || result.Outcome != want.outcome || !strings.HasPrefix(result.Message, want.prefix) || !strings.Contains(result.Message, "credited at ") || !strings.Contains(result.Message, "+$1.50") || result.Reward != "$1.50" || logins.Load() != 1 {
+			t.Fatalf("expected %s with credited timestamp and reward, got result=%+v logins=%d err=%v", want.prefix, result, logins.Load(), err)
 		}
 	}
 }

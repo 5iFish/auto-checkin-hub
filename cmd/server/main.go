@@ -122,8 +122,14 @@ func run(configPath string) error {
 			}
 			lines := []string{header}
 			for _, job := range summary.Jobs {
-				if job.Reward != "" {
-					lines = append(lines, fmt.Sprintf("账号 #%d 奖励增量：%s", job.AccountID, job.Reward))
+				if job.Reward == "" {
+					continue
+				}
+				reward := formatNotificationReward(job.Reward)
+				if job.Already || job.Status == engine.JobAlreadyCheckedIn {
+					lines = append(lines, fmt.Sprintf("账号 #%d 今日已签（已入账：%s）", job.AccountID, reward))
+				} else {
+					lines = append(lines, fmt.Sprintf("账号 #%d 奖励增量：%s", job.AccountID, reward))
 				}
 			}
 			if err := notifications.Send(ctx, strings.Join(lines, "\n")); err != nil {
@@ -198,6 +204,17 @@ func run(configPath string) error {
 		log.Printf("HTTP server stopped gracefully")
 		return nil
 	}
+}
+
+func formatNotificationReward(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "$") || strings.Contains(strings.ToLower(trimmed), "quota") || strings.Contains(strings.ToLower(trimmed), "usd") {
+		return trimmed
+	}
+	return "$" + trimmed
 }
 
 func envBoolDefault(key string, fallback bool) bool {

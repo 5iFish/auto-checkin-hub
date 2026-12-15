@@ -293,3 +293,40 @@ func TestPageCheckInRelocatesAfterLocalLogin(t *testing.T) {
 		t.Fatalf("expected relocation back to /checkin after login, navHistory=%v", sess.navHistory)
 	}
 }
+
+func TestPageCheckInDismissClickDoesNotMarkActionExecuted(t *testing.T) {
+	sess := &pageCheckInSession{
+		fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console"}},
+		initialDOM: &browser.DOMSnapshot{
+			URL: "https://site.test/console",
+			Refs: []agentbrowser.Ref{
+				{ID: "e1", Role: "button", Name: "关闭"},
+				{ID: "e2", Role: "button", Name: "立即签到"},
+			},
+			BodyText: "公告弹窗\n关闭\n立即签到",
+		},
+		afterDOM: &browser.DOMSnapshot{
+			URL: "https://site.test/console",
+			Refs: []agentbrowser.Ref{
+				{ID: "e2", Role: "button", Name: "立即签到"},
+			},
+			BodyText: "立即签到",
+		},
+	}
+	step := 0
+	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+		step++
+		if step == 1 {
+			return llm.Decision{Action: llm.ActionClickRef, Ref: "@e1"}, "deepseek", nil
+		}
+		return llm.Decision{Action: llm.ActionDone}, "deepseek", nil
+	}}
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return sess, nil }}, vision, nil, baseAccess(0, "browser_action"), func(o *Options) { o.MaxSteps = 3 })
+	res, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{URL: "https://site.test/console"})
+	if err == nil {
+		t.Fatalf("clicking only a dismiss/close button must fail instead of returning ActionExecuted=true for Tier 3 promotion: %+v", res.Solution)
+	}
+	if res.Solution.ActionExecuted || res.Solution.ActionCompleted {
+		t.Fatalf("dismiss click must never set ActionExecuted or ActionCompleted: %+v", res.Solution)
+	}
+}

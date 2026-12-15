@@ -27,6 +27,7 @@ type Account struct {
 	Status        string     `json:"status"`
 	LastError     string     `json:"last_error,omitempty"`
 	LastCheckInAt *time.Time `json:"last_checkin_at,omitempty"`
+	LastAttemptAt *time.Time `json:"last_attempt_at,omitempty"`
 	PlannedAt     *time.Time `json:"planned_at,omitempty"`
 	CreatedAt     time.Time  `json:"created_at"`
 	UpdatedAt     time.Time  `json:"updated_at"`
@@ -95,7 +96,7 @@ func (s *Store) DeleteAccount(ctx context.Context, id int64) error {
 	return nil
 }
 
-const accountSelect = `SELECT a.id,a.name,a.site_type,a.base_url,a.enabled,a.auth_mode,a.checkin_mode,a.checkin_at,a.jitter_minutes,a.timezone,a.status,a.last_error,a.last_checkin_at,a.planned_at,a.proxy_id,COALESCE(p.name,''),a.created_at,a.updated_at FROM accounts a LEFT JOIN proxies p ON p.id=a.proxy_id`
+const accountSelect = `SELECT a.id,a.name,a.site_type,a.base_url,a.enabled,a.auth_mode,a.checkin_mode,a.checkin_at,a.jitter_minutes,a.timezone,a.status,a.last_error,a.last_checkin_at,a.last_attempt_at,a.planned_at,a.proxy_id,COALESCE(p.name,''),a.created_at,a.updated_at FROM accounts a LEFT JOIN proxies p ON p.id=a.proxy_id`
 
 func (s *Store) GetAccount(ctx context.Context, id int64) (Account, error) {
 	return scanAccount(s.db.QueryRowContext(ctx, accountSelect+` WHERE a.id=?`, id))
@@ -126,10 +127,10 @@ type rowScanner interface{ Scan(...any) error }
 func scanAccount(row rowScanner) (Account, error) {
 	var a Account
 	var enabled int
-	var last, planned sql.NullString
+	var last, lastAttempt, planned sql.NullString
 	var proxyID sql.NullInt64
 	var created, updated string
-	err := row.Scan(&a.ID, &a.Name, &a.SiteType, &a.BaseURL, &enabled, &a.AuthMode, &a.CheckInMode, &a.CheckInAt, &a.JitterMinutes, &a.Timezone, &a.Status, &a.LastError, &last, &planned, &proxyID, &a.ProxyName, &created, &updated)
+	err := row.Scan(&a.ID, &a.Name, &a.SiteType, &a.BaseURL, &enabled, &a.AuthMode, &a.CheckInMode, &a.CheckInAt, &a.JitterMinutes, &a.Timezone, &a.Status, &a.LastError, &last, &lastAttempt, &planned, &proxyID, &a.ProxyName, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Account{}, ErrAccountNotFound
 	}
@@ -151,6 +152,9 @@ func scanAccount(row rowScanner) (Account, error) {
 		return &t, nil
 	}
 	if a.LastCheckInAt, err = parse(last); err != nil {
+		return Account{}, err
+	}
+	if a.LastAttemptAt, err = parse(lastAttempt); err != nil {
 		return Account{}, err
 	}
 	if a.PlannedAt, err = parse(planned); err != nil {
@@ -204,31 +208,85 @@ func (s *Store) SetAccountPlannedAt(ctx context.Context, id int64, planned time.
 	return nil
 }
 
+type CheckInRecord struct {
+	Status        string
+	Outcome       string
+	Message       string
+	Reward        string
+	QuotaBefore   *int64
+	QuotaAfter    *int64
+	EvidenceLevel string
+	CheckedInAt   time.Time
+}
+
+func nullableInt64(v *int64) any {
+	if v == nil {
+		return nil
+	}
+	return *v
+}
+
 func (s *Store) SaveCheckIn(ctx context.Context, id int64, status, message string, checkedAt time.Time) error {
+	return s.SaveCheckInRecord(ctx, id, CheckInRecord{
+		Status:      status,
+		Outcome:     status,
+		Message:     message,
+		CheckedInAt: checkedAt,
+	})
+}
+
+func (s *Store) SaveCheckInRecord(ctx context.Context, id int64, record CheckInRecord) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err = tx.ExecContext(ctx, `INSERT INTO checkin_logs(account_id,status,message,checked_in_at) VALUES(?,?,?,?) ON CONFLICT(account_id,checked_in_at) DO UPDATE SET status=excluded.status,message=excluded.message`, id, status, message, checkedAt.UTC().Format(time.RFC3339Nano)); err != nil {
+	outcome := record.Outcome
+	if outcome == "" {
+		outcome = record.Status
+	}
+	ts := record.CheckedInAt.UTC().Format(time.RFC3339Nano)
+	if _, err = tx.ExecContext(ctx, `INSERT INTO checkin_logs(account_id,status,outcome,message,reward,quota_before,quota_after,evidence_level,checked_in_at)
+		VALUES(?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(account_id,checked_in_at) DO UPDATE SET
+			status=excluded.status,
+			outcome=excluded.outcome,
+			message=excluded.message,
+			reward=excluded.reward,
+			quota_before=excluded.quota_before,
+			quota_after=excluded.quota_after,
+			evidence_level=excluded.evidence_level`,
+		id, record.Status, outcome, record.Message, record.Reward, nullableInt64(record.QuotaBefore), nullableInt64(record.QuotaAfter), record.EvidenceLevel, ts); err != nil {
 		return fmt.Errorf("save check-in log: %w", err)
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE accounts SET status=?,last_error=CASE WHEN ?='succeeded' THEN '' ELSE ? END,last_checkin_at=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`, status, status, message, checkedAt.UTC().Format(time.RFC3339Nano), id); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE accounts
+		SET status=?,
+			last_error=CASE WHEN ? IN ('succeeded','already_checked_in') THEN '' ELSE ? END,
+			last_attempt_at=?,
+			last_checkin_at=CASE WHEN ? IN ('succeeded','already_checked_in') THEN ? ELSE last_checkin_at END,
+			updated_at=CURRENT_TIMESTAMP
+		WHERE id=?`,
+		record.Status, record.Status, record.Message, ts, record.Status, ts, id); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
 type CheckInLog struct {
-	ID          int64     `json:"id"`
-	AccountID   int64     `json:"account_id"`
-	Status      string    `json:"status"`
-	Message     string    `json:"message"`
-	CheckedInAt time.Time `json:"checked_in_at"`
+	ID            int64     `json:"id"`
+	AccountID     int64     `json:"account_id"`
+	Status        string    `json:"status"`
+	Outcome       string    `json:"outcome,omitempty"`
+	Message       string    `json:"message"`
+	Reward        string    `json:"reward,omitempty"`
+	QuotaBefore   *int64    `json:"quota_before,omitempty"`
+	QuotaAfter    *int64    `json:"quota_after,omitempty"`
+	EvidenceLevel string    `json:"evidence_level,omitempty"`
+	CheckedInAt   time.Time `json:"checked_in_at"`
 }
 
 func (s *Store) ListCheckInLogs(ctx context.Context, accountID int64, since time.Time) ([]CheckInLog, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,account_id,status,message,checked_in_at FROM checkin_logs WHERE account_id=? AND datetime(checked_in_at)>=datetime(?) ORDER BY datetime(checked_in_at) DESC`, accountID, since.UTC().Format(time.RFC3339Nano))
+	rows, err := s.db.QueryContext(ctx, `SELECT id,account_id,status,outcome,message,reward,quota_before,quota_after,evidence_level,checked_in_at FROM checkin_logs WHERE account_id=? AND datetime(checked_in_at)>=datetime(?) ORDER BY datetime(checked_in_at) DESC`, accountID, since.UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return nil, err
 	}
@@ -237,8 +295,17 @@ func (s *Store) ListCheckInLogs(ctx context.Context, accountID int64, since time
 	for rows.Next() {
 		var x CheckInLog
 		var raw string
-		if err := rows.Scan(&x.ID, &x.AccountID, &x.Status, &x.Message, &raw); err != nil {
+		var qBefore, qAfter sql.NullInt64
+		if err := rows.Scan(&x.ID, &x.AccountID, &x.Status, &x.Outcome, &x.Message, &x.Reward, &qBefore, &qAfter, &x.EvidenceLevel, &raw); err != nil {
 			return nil, err
+		}
+		if qBefore.Valid {
+			v := qBefore.Int64
+			x.QuotaBefore = &v
+		}
+		if qAfter.Valid {
+			v := qAfter.Int64
+			x.QuotaAfter = &v
 		}
 		var e error
 		x.CheckedInAt, e = parseDBTime(raw)

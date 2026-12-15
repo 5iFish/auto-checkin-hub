@@ -12,6 +12,16 @@ import (
 var ErrChallengeRequired = errors.New("provider requires an interactive challenge")
 
 type challengeContextKey struct{}
+type manualCheckInContextKey struct{}
+
+func ContextWithManualCheckIn(ctx context.Context) context.Context {
+	return context.WithValue(ctx, manualCheckInContextKey{}, true)
+}
+
+func IsManualCheckIn(ctx context.Context) bool {
+	v, _ := ctx.Value(manualCheckInContextKey{}).(bool)
+	return v
+}
 
 func ContextWithChallenge(ctx context.Context, solution ChallengeSolution) context.Context {
 	return context.WithValue(ctx, challengeContextKey{}, solution)
@@ -127,6 +137,8 @@ type CheckInResult struct {
 	EvidenceSummary string         `json:"evidence_summary,omitempty"`
 	Message         string         `json:"message,omitempty"`
 	Reward          string         `json:"reward,omitempty"`
+	QuotaBefore     *int64         `json:"quota_before,omitempty"`
+	QuotaAfter      *int64         `json:"quota_after,omitempty"`
 	CheckedAt       time.Time      `json:"checked_at"`
 }
 

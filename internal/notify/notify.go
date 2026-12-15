@@ -205,18 +205,109 @@ func (e *Engine) postBytes(ctx context.Context, endpoint string, body []byte, he
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return fmt.Errorf("notification endpoint returned HTTP %d", response.StatusCode)
 	}
+	trimmed := bytes.TrimSpace(data)
+	if looksLikeHTMLResponse(trimmed) {
+		return errors.New("notification endpoint returned unexpected HTML page")
+	}
 	var result map[string]any
-	if json.Unmarshal(data, &result) == nil {
-		if ok, exists := result["ok"].(bool); exists && !ok {
-			return errors.New("notification service rejected delivery")
+	if len(trimmed) > 0 && json.Unmarshal(trimmed, &result) == nil {
+		for _, key := range []string{"ok", "success", "succeeded"} {
+			if value, exists := result[key]; exists && isExplicitFalse(value) {
+				return errors.New("notification service rejected delivery")
+			}
+		}
+		if status, exists := result["status"].(string); exists {
+			switch strings.ToLower(strings.TrimSpace(status)) {
+			case "error", "fail", "failed", "rejected", "denied":
+				return errors.New("notification service rejected delivery")
+			}
+		}
+		for _, key := range []string{"error", "err"} {
+			if value, exists := result[key]; exists && isNonEmptyErrorValue(value) {
+				return errors.New("notification service rejected delivery")
+			}
 		}
 		for _, key := range []string{"errcode", "code", "StatusCode"} {
-			if code, exists := result[key].(float64); exists && code != 0 {
+			if value, exists := result[key]; exists && isNonZeroCode(key, value) {
 				return errors.New("notification service rejected delivery")
 			}
 		}
 	}
 	return nil
+}
+
+func looksLikeHTMLResponse(trimmed []byte) bool {
+	if len(trimmed) == 0 {
+		return false
+	}
+	limit := len(trimmed)
+	if limit > 512 {
+		limit = 512
+	}
+	lower := strings.ToLower(string(trimmed[:limit]))
+	return strings.HasPrefix(lower, "<!doctype") ||
+		strings.HasPrefix(lower, "<html") ||
+		strings.Contains(lower, "<html") ||
+		strings.Contains(lower, "<head") ||
+		strings.Contains(lower, "<body")
+}
+
+func isExplicitFalse(value any) bool {
+	switch v := value.(type) {
+	case bool:
+		return !v
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "false", "0", "no", "fail", "failed", "error":
+			return true
+		}
+	}
+	return false
+}
+
+func isNonEmptyErrorValue(value any) bool {
+	if value == nil {
+		return false
+	}
+	switch v := value.(type) {
+	case bool:
+		return v
+	case string:
+		trimmed := strings.ToLower(strings.TrimSpace(v))
+		return trimmed != "" && trimmed != "0" && trimmed != "false" && trimmed != "ok" && trimmed != "none" && trimmed != "null"
+	case float64:
+		return v != 0
+	case []any:
+		return len(v) > 0
+	case map[string]any:
+		return len(v) > 0
+	default:
+		return true
+	}
+}
+
+func isNonZeroCode(key string, value any) bool {
+	switch v := value.(type) {
+	case float64:
+		if v == 0 {
+			return false
+		}
+		if key == "code" && v == 200 {
+			return false
+		}
+		return true
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" || trimmed == "0" {
+			return false
+		}
+		if key == "code" && trimmed == "200" {
+			return false
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 func validateEndpoint(raw string) (string, error) {

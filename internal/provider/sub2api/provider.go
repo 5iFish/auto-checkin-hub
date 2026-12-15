@@ -118,7 +118,7 @@ func oauthProviders(settings map[string]any) []string {
 
 func (p *Provider) probeLegacy(ctx context.Context, base string) (provider.SiteCapabilities, error) {
 	for _, path := range []string{"/health", "/setup/status", "/"} {
-		_, res, err := p.client.request(ctx, base, http.MethodGet, path, "", "", nil)
+		raw, res, err := p.client.request(ctx, base, http.MethodGet, path, "", "", nil)
 		if isChallengeError(err) {
 			return provider.SiteCapabilities{}, err
 		}
@@ -129,21 +129,43 @@ func (p *Provider) probeLegacy(ctx context.Context, base string) (provider.SiteC
 		if status/100 == 3 {
 			return provider.SiteCapabilities{}, newChallenge(base, provider.ChallengeUnknown, nil, "Site probe redirected; browser verification required")
 		}
-		if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
+		if status < 200 || status >= 400 {
 			continue
 		}
-		if status >= 500 {
-			continue
+		if err == nil {
+			obj := decodeMap(raw)
+			if len(obj) == 0 {
+				continue
+			}
+			caps := p.Capabilities()
+			caps.Legacy = true
+			caps.Version = "legacy"
+			return caps, nil
 		}
-		if status >= 400 {
-			continue
+		// Reject arbitrary HTTP 200 HTML pages; only accept "/" HTML when it explicitly identifies Sub2API.
+		if path == "/" && errors.Is(err, errUnsupportedResponse) && looksLikeSub2APIHTML(raw) {
+			caps := p.Capabilities()
+			caps.Legacy = true
+			caps.Version = "legacy"
+			return caps, nil
 		}
-		caps := p.Capabilities()
-		caps.Legacy = true
-		caps.Version = "legacy"
-		return caps, nil
 	}
 	return provider.SiteCapabilities{}, errors.New("unable to identify a Sub2API site")
+}
+
+func looksLikeSub2APIHTML(raw []byte) bool {
+	if !looksLikeHTML(raw) {
+		return false
+	}
+	snippet := strings.ToLower(string(raw[:min(len(raw), 16<<10)]))
+	return strings.Contains(snippet, "sub2api")
+}
+
+func unwrapProfileObject(raw map[string]any) map[string]any {
+	if nested, ok := lookupShallow(raw, "user", "profile", "account").(map[string]any); ok && len(nested) > 0 {
+		return nested
+	}
+	return raw
 }
 
 func (p *Provider) TestConnection(ctx context.Context, session provider.Session) (provider.ConnectionInfo, error) {
@@ -177,20 +199,21 @@ func (p *Provider) GetProfile(ctx context.Context, session provider.Session) (pr
 	if err != nil {
 		return provider.AccountProfile{}, err
 	}
-	user := decodeMap(data)
-	id := valueString(lookup(user, "id", "user_id", "uid"))
-	username := valueString(lookup(user, "username", "user_name", "name", "nickname"))
-	if id == "" && username == "" && lookup(user, "balance", "quota", "email") == nil {
+	user := unwrapProfileObject(decodeMap(data))
+	id := valueString(lookupShallow(user, "id", "user_id", "uid"))
+	username := valueString(lookupShallow(user, "username", "user_name", "name", "nickname"))
+	email := valueString(lookupShallow(user, "email", "mail"))
+	balanceValue := lookupShallow(user, "balance", "quota", "credits", "amount")
+	if id == "" && username == "" && email == "" && balanceValue == nil {
 		return provider.AccountProfile{}, errors.New("invalid Sub2API user profile")
 	}
-	balanceValue := lookup(user, "balance", "quota", "credits", "amount")
 	profile := provider.AccountProfile{
-		UserID: id, Username: username, Email: valueString(lookup(user, "email", "mail")),
+		UserID: id, Username: username, Email: email,
 		Balance: formatBalance(balanceValue), Quota: moneyUnits(balanceValue),
-		UsedQuota: moneyUnits(lookup(user, "used_quota", "used", "consumed", "total_used")),
+		UsedQuota: moneyUnits(lookupShallow(user, "used_quota", "used", "consumed", "total_used")),
 		Metadata:  map[string]string{"quota_unit": "micro_usd"}, CheckedAt: time.Now().UTC(),
 	}
-	if mark := lookup(user, "last_checkin_at", "allowance_date", "checkin_date"); mark != nil {
+	if mark := lookupShallow(user, "last_checkin_at", "allowance_date", "checkin_date"); mark != nil {
 		profile.Metadata["last_checkin_at"] = valueString(mark)
 	}
 	if err := p.loadSubscriptions(ctx, session, profile.Metadata); err != nil {

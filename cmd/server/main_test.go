@@ -20,3 +20,18 @@ func TestEnvBoolDefaultStealth(t *testing.T) {
 		t.Fatal("ACH_BROWSER_STEALTH=true should enable stealth")
 	}
 }
+
+func TestFormatNotificationRewardPreservesUnit(t *testing.T) {
+	cases := map[string]string{
+		"":             "",
+		"$5.00":        "$5.00",
+		"5.00":         "$5.00",
+		"500000 quota": "500000 quota",
+		"0.125 USD":    "0.125 USD",
+	}
+	for in, want := range cases {
+		if got := formatNotificationReward(in); got != want {
+			t.Fatalf("formatNotificationReward(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

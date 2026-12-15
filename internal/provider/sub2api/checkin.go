@@ -18,9 +18,6 @@ func (p *Provider) CheckIn(ctx context.Context, session provider.Session) (provi
 	if session.Credentials == nil {
 		return provider.CheckInResult{}, errors.New("Sub2API credentials are missing")
 	}
-	if sameLocalDay(credentialsValue(session, "last_checkin_date"), time.Now(), session.Account.Timezone) {
-		return alreadyCheckedIn(), nil
-	}
 	var result provider.CheckInResult
 	var err error
 	switch credentialsValue(session, "checkin_mode") {
@@ -33,7 +30,7 @@ func (p *Provider) CheckIn(ctx context.Context, session provider.Session) (provi
 	default:
 		return result, errors.New("unsupported check-in mode")
 	}
-	if err == nil && result.Succeeded {
+	if err == nil && result.Succeeded && (result.Outcome == "" || result.Outcome == provider.CheckInOutcomeSucceeded || result.Outcome == provider.CheckInOutcomeAlreadyCheckedIn) {
 		session.Credentials["last_checkin_date"] = []byte(time.Now().UTC().Format(time.RFC3339))
 	}
 	var challenge *ChallengeError
@@ -54,6 +51,13 @@ func (p *Provider) checkInByAPI(ctx context.Context, session provider.Session) (
 	if err := p.ensureSession(ctx, session); err != nil {
 		return provider.CheckInResult{}, err
 	}
+	var quotaBefore *int64
+	if rawProfile, _, profErr := p.client.request(siteChallengeContext(ctx, session), session.Account.BaseURL, http.MethodGet, "/api/v1/auth/me", credentialsValue(session, "access_token"), credentialsValue(session, "cookie"), nil); profErr == nil {
+		if bal := lookupShallow(unwrapProfileObject(decodeMap(rawProfile)), "balance", "quota", "credits", "amount"); bal != nil {
+			q := moneyUnits(bal)
+			quotaBefore = &q
+		}
+	}
 	paths := defaultCheckinPaths
 	if custom := credentialsValue(session, "checkin_path"); custom != "" {
 		if !validCheckinPath(custom) {
@@ -63,18 +67,35 @@ func (p *Provider) checkInByAPI(ctx context.Context, session provider.Session) (
 	}
 	var lastTransportErr error
 	for _, path := range paths {
+		hasStatusEndpoint := false
+		statusPath := path
 		before, response, err := p.authorizedRequest(ctx, session, http.MethodGet, path, nil)
-		if err != nil {
+		if err == nil {
+			hasStatusEndpoint = true
+		} else {
 			if alreadyCheckedError(err) {
-				return alreadyCheckedIn(), nil
+				res := alreadyCheckedIn()
+				res.QuotaBefore = quotaBefore
+				res.QuotaAfter = quotaBefore
+				return res, nil
 			}
 			if isChallengeError(err) {
 				return provider.CheckInResult{}, err
 			}
 			if statusCode(err, response) == http.StatusMethodNotAllowed || statusCode(err, response) == http.StatusNotFound {
-				// Gin 的 POST-only 路由可能对 GET 返回 404；先尝试独立状态接口，再使用本地日期防重。
-				before, response, err = p.authorizedRequest(ctx, session, http.MethodGet, path+"/status", nil)
-				if unsupportedStatus(statusCode(err, response)) {
+				// Gin 的 POST-only 路由可能对 GET 返回 404/405；先尝试独立状态接口，确认无状态接口后才允许受控 POST-only 降级。
+				statusPath = path + "/status"
+				before, response, err = p.authorizedRequest(ctx, session, http.MethodGet, statusPath, nil)
+				if err == nil {
+					hasStatusEndpoint = true
+				} else if alreadyCheckedError(err) {
+					res := alreadyCheckedIn()
+					res.QuotaBefore = quotaBefore
+					res.QuotaAfter = quotaBefore
+					return res, nil
+				} else if isChallengeError(err) {
+					return provider.CheckInResult{}, err
+				} else if unsupportedStatus(statusCode(err, response)) {
 					err = nil
 				}
 			} else if unsupportedStatus(statusCode(err, response)) {
@@ -90,19 +111,40 @@ func (p *Provider) checkInByAPI(ctx context.Context, session provider.Session) (
 				return provider.CheckInResult{}, err
 			}
 		}
-		state := decodeMap(before)
-		if checkedIn(state) {
-			return alreadyCheckedIn(), nil
-		}
-		if enabled := lookup(state, "enabled", "checkin_enabled", "check_in_enabled"); enabled != nil && !valueBool(enabled) {
-			return provider.CheckInResult{}, errors.New("check-in is not enabled")
+		if hasStatusEndpoint {
+			state := decodeMap(before)
+			if checkedIn(state) {
+				res := alreadyCheckedIn()
+				res.QuotaBefore = quotaBefore
+				res.QuotaAfter = quotaBefore
+				return res, nil
+			}
+			if enabled := shallowEnabled(state); enabled != nil && !valueBool(enabled) {
+				return provider.CheckInResult{}, errors.New("check-in is not enabled")
+			}
+		} else if !provider.IsManualCheckIn(ctx) &&
+			sameLocalDay(credentialsValue(session, "last_checkin_date"), time.Now(), session.Account.Timezone) &&
+			credentialsValue(session, "last_checkin_path") == path {
+			res := alreadyCheckedIn()
+			res.QuotaBefore = quotaBefore
+			res.QuotaAfter = quotaBefore
+			return res, nil
 		}
 		body := map[string]string{}
 		addChallengeToken(ctx, body)
 		data, response, err := p.authorizedRequest(ctx, session, http.MethodPost, path, body)
 		if err != nil {
 			if alreadyCheckedError(err) {
-				return alreadyCheckedIn(), nil
+				if hasStatusEndpoint {
+					if verifyRaw, _, verifyErr := p.authorizedRequest(ctx, session, http.MethodGet, statusPath, nil); verifyErr != nil || !checkedIn(decodeMap(verifyRaw)) {
+						return provider.CheckInResult{}, errors.New("Sub2API reported already checked in but status endpoint did not confirm checked_in_today")
+					}
+				}
+				session.Credentials["last_checkin_path"] = []byte(path)
+				res := alreadyCheckedIn()
+				res.QuotaBefore = quotaBefore
+				res.QuotaAfter = quotaBefore
+				return res, nil
 			}
 			if unsupportedStatus(statusCode(err, response)) {
 				continue
@@ -110,20 +152,106 @@ func (p *Provider) checkInByAPI(ctx context.Context, session provider.Session) (
 			return provider.CheckInResult{}, err
 		}
 		result := decodeMap(data)
-		if success := lookup(result, "success", "succeeded"); success != nil && !valueBool(success) {
+		if err := validateSub2APICheckInRejection(result); err != nil {
+			return provider.CheckInResult{}, err
+		}
+		message := valueString(lookupShallow(result, "message", "msg", "detail"))
+		if hasCheckInFailureMessage(message) {
 			return provider.CheckInResult{}, errors.New("Sub2API check-in rejected")
 		}
-		message := strings.ToLower(valueString(lookup(result, "message", "detail")))
-		if strings.Contains(message, "already") || strings.Contains(message, "已签到") {
-			return alreadyCheckedIn(), nil
+		reward := lookupShallow(result, "reward", "reward_amount", "quota_awarded", "amount", "credits", "bonus", "points")
+		hasPositiveReward := reward != nil && valueFloat(reward) > 0
+		if isAlreadyCheckedInMessage(message) && !hasPositiveReward {
+			if hasStatusEndpoint {
+				if verifyRaw, _, verifyErr := p.authorizedRequest(ctx, session, http.MethodGet, statusPath, nil); verifyErr != nil || !checkedIn(decodeMap(verifyRaw)) {
+					return provider.CheckInResult{}, errors.New("Sub2API reported already checked in but status endpoint did not confirm checked_in_today")
+				}
+			}
+			session.Credentials["last_checkin_path"] = []byte(path)
+			res := alreadyCheckedIn()
+			res.QuotaBefore = quotaBefore
+			res.QuotaAfter = quotaBefore
+			return res, nil
 		}
-		reward := lookup(result, "reward", "reward_amount", "quota_awarded", "amount", "credits")
-		return provider.CheckInResult{Succeeded: true, Message: "check-in succeeded", Reward: formatBalance(reward), CheckedAt: time.Now().UTC()}, nil
+		if !hasPositiveSub2APICheckInProof(result, hasPositiveReward, message) {
+			return provider.CheckInResult{}, errors.New("Sub2API check-in response lacked positive confirmation")
+		}
+		session.Credentials["last_checkin_path"] = []byte(path)
+		rewardStr := ""
+		if hasPositiveReward {
+			rewardStr = formatBalance(reward)
+		}
+		return provider.CheckInResult{
+			Succeeded:   true,
+			Outcome:     provider.CheckInOutcomeSucceeded,
+			Message:     "check-in succeeded",
+			Reward:      rewardStr,
+			QuotaBefore: quotaBefore,
+			CheckedAt:   time.Now().UTC(),
+		}, nil
 	}
 	if lastTransportErr != nil {
 		return provider.CheckInResult{}, lastTransportErr
 	}
 	return provider.CheckInResult{}, errors.New("no supported Sub2API check-in endpoint; configure checkin_path, login or browser_action")
+}
+
+func validateSub2APICheckInRejection(result map[string]any) error {
+	for _, key := range []string{"success", "succeeded", "ok"} {
+		if val := lookupShallow(result, key); val != nil && !valueBool(val) {
+			return errors.New("Sub2API check-in rejected")
+		}
+	}
+	for _, key := range []string{"checked_in", "checked_in_today", "is_checked_in", "signed_today"} {
+		if val := lookupShallow(result, key); val != nil && !valueBool(val) {
+			return errors.New("Sub2API check-in did not confirm checked-in status")
+		}
+	}
+	return nil
+}
+
+func hasPositiveSub2APICheckInProof(result map[string]any, hasPositiveReward bool, message string) bool {
+	if hasPositiveReward {
+		return true
+	}
+	for _, key := range []string{"success", "succeeded", "ok", "checked_in", "checked_in_today", "is_checked_in", "signed_today"} {
+		if val := lookupShallow(result, key); val != nil && isExplicitTrue(val) {
+			return true
+		}
+	}
+	if dateVal := valueString(lookupShallow(result, "checkin_date", "check_in_date", "date")); dateVal != "" {
+		if _, err := time.Parse("2006-01-02", dateVal); err == nil {
+			return true
+		}
+	}
+	return hasCheckInSuccessMessage(message)
+}
+
+func isExplicitTrue(val any) bool {
+	switch v := val.(type) {
+	case bool:
+		return v
+	case string:
+		lower := strings.ToLower(strings.TrimSpace(v))
+		return lower == "true" || lower == "1"
+	default:
+		return false
+	}
+}
+
+func shallowEnabled(object map[string]any) any {
+	keys := []string{"enabled", "checkin_enabled", "check_in_enabled"}
+	if val := lookupShallow(object, keys...); val != nil {
+		return val
+	}
+	for _, container := range []string{"stats", "checkin", "status"} {
+		if nested, ok := object[container].(map[string]any); ok {
+			if val := lookupShallow(nested, keys...); val != nil {
+				return val
+			}
+		}
+	}
+	return nil
 }
 
 func validCheckinPath(path string) bool {
@@ -137,14 +265,30 @@ func validCheckinPath(path string) bool {
 	return !strings.Contains(parsed.Path, "..") && !strings.Contains(parsed.Path, "\\") && !strings.HasPrefix(parsed.Path, "//")
 }
 func checkedIn(object map[string]any) bool {
-	return valueBool(lookup(object, "checked_in_today", "already_checked_in", "checked_in", "is_checked_in", "signed_today"))
+	keys := []string{"checked_in_today", "already_checked_in", "checked_in", "is_checked_in", "signed_today"}
+	if val := lookupShallow(object, keys...); val != nil {
+		return valueBool(val)
+	}
+	for _, container := range []string{"stats", "today", "checkin", "status"} {
+		if nested, ok := object[container].(map[string]any); ok {
+			if val := lookupShallow(nested, keys...); val != nil {
+				return valueBool(val)
+			}
+		}
+	}
+	return false
 }
 func alreadyCheckedError(err error) bool {
 	var httpErr *HTTPError
 	return errors.As(err, &httpErr) && httpErr.Message == "already checked in today"
 }
 func alreadyCheckedIn() provider.CheckInResult {
-	return provider.CheckInResult{Succeeded: true, Message: "already checked in today", CheckedAt: time.Now().UTC()}
+	return provider.CheckInResult{
+		Succeeded: true,
+		Outcome:   provider.CheckInOutcomeAlreadyCheckedIn,
+		Message:   "already checked in today",
+		CheckedAt: time.Now().UTC(),
+	}
 }
 
 func (p *Provider) checkInByLogin(ctx context.Context, session provider.Session) (provider.CheckInResult, error) {
@@ -153,7 +297,11 @@ func (p *Provider) checkInByLogin(ctx context.Context, session provider.Session)
 		return provider.CheckInResult{}, err
 	}
 	if sameLocalDay(before.Metadata["last_checkin_at"], time.Now(), session.Account.Timezone) {
-		return alreadyCheckedIn(), nil
+		res := alreadyCheckedIn()
+		qb := before.Quota
+		res.QuotaBefore = &qb
+		res.QuotaAfter = &qb
+		return res, nil
 	}
 	// OAuth/密码模式必须真正重新登录，普通 token 刷新不一定会触发站点的登录赠额。
 	var updated provider.Credentials
@@ -175,12 +323,19 @@ func (p *Provider) checkInByLogin(ctx context.Context, session provider.Session)
 
 func verifiedAllowance(before, after provider.AccountProfile, mode string) provider.CheckInResult {
 	delta := profileTotal(after) - profileTotal(before)
-	result := provider.CheckInResult{CheckedAt: time.Now().UTC()}
+	qb, qa := before.Quota, after.Quota
+	result := provider.CheckInResult{
+		QuotaBefore: &qb,
+		QuotaAfter:  &qa,
+		CheckedAt:   time.Now().UTC(),
+	}
 	if delta > 0 {
 		result.Succeeded = true
+		result.Outcome = provider.CheckInOutcomeSucceeded
 		result.Message = mode + " check-in succeeded"
 		result.Reward = moneyString(delta)
 	} else {
+		result.Outcome = provider.CheckInOutcomeUnknown
 		result.Message = mode + " completed but no daily allowance increase was observed"
 	}
 	return result
@@ -190,6 +345,7 @@ func profileTotal(profile provider.AccountProfile) int64 {
 	return profile.Quota + profile.UsedQuota + moneyUnits(profile.Metadata["subscription_quota"]) - moneyUnits(profile.Metadata["subscription_used_quota"])
 }
 func sameLocalDay(value string, now time.Time, timezone string) bool {
+	value = strings.TrimSpace(value)
 	if value == "" {
 		return false
 	}
@@ -197,11 +353,15 @@ func sameLocalDay(value string, now time.Time, timezone string) bool {
 	if parsed, err := time.LoadLocation(timezone); timezone != "" && err == nil {
 		location = parsed
 	}
-	if len(value) == 10 {
-		return value == now.In(location).Format("2006-01-02")
+	today := now.In(location).Format("2006-01-02")
+	if _, err := time.Parse("2006-01-02", value); err == nil {
+		return value == today
 	}
 	if parsed, err := time.Parse(time.RFC3339, value); err == nil {
-		return parsed.In(location).Format("2006-01-02") == now.In(location).Format("2006-01-02")
+		return parsed.In(location).Format("2006-01-02") == today
+	}
+	if parsed, err := time.ParseInLocation("2006-01-02 15:04:05", value, location); err == nil {
+		return parsed.Format("2006-01-02") == today
 	}
 	return false
 }
@@ -226,6 +386,7 @@ func (p *Provider) checkInByBrowserAction(ctx context.Context, session provider.
 		}
 		delete(session.Credentials, "browser_action_baseline")
 		delete(session.Credentials, "browser_action_baseline_at")
+		delete(session.Credentials, "browser_action_quota_before")
 	} else {
 		before, err := p.GetProfile(ctx, session)
 		if err != nil {
@@ -234,9 +395,11 @@ func (p *Provider) checkInByBrowserAction(ctx context.Context, session provider.
 			}
 			delete(session.Credentials, "browser_action_baseline")
 			delete(session.Credentials, "browser_action_baseline_at")
+			delete(session.Credentials, "browser_action_quota_before")
 		} else {
 			session.Credentials["browser_action_baseline"] = []byte(strconv.FormatInt(profileTotal(before), 10))
 			session.Credentials["browser_action_baseline_at"] = []byte(time.Now().UTC().Format(time.RFC3339))
+			session.Credentials["browser_action_quota_before"] = []byte(strconv.FormatInt(before.Quota, 10))
 		}
 	}
 
@@ -262,10 +425,16 @@ func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.
 	now := time.Now().UTC()
 	var delta int64
 	var deltaKnown bool
+	var quotaBefore, quotaAfter *int64
 	if hasBaseline {
+		if qb, err := strconv.ParseInt(credentialsValue(session, "browser_action_quota_before"), 10, 64); err == nil {
+			quotaBefore = &qb
+		}
 		if after, err := p.GetProfile(ctx, session); err == nil {
 			delta = profileTotal(after) - baseline
 			deltaKnown = true
+			qa := after.Quota
+			quotaAfter = &qa
 		}
 	}
 
@@ -281,6 +450,8 @@ func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.
 			EvidenceLevel:   level,
 			EvidenceSummary: solution.EvidenceSummary,
 			Message:         "already checked in today",
+			QuotaBefore:     quotaBefore,
+			QuotaAfter:      quotaAfter,
 			CheckedAt:       now,
 		}, nil
 	}
@@ -300,6 +471,8 @@ func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.
 			EvidenceSummary: solution.EvidenceSummary,
 			Message:         "browser action check-in succeeded",
 			Reward:          reward,
+			QuotaBefore:     quotaBefore,
+			QuotaAfter:      quotaAfter,
 			CheckedAt:       now,
 		}, nil
 	}
@@ -311,12 +484,15 @@ func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.
 			EvidenceLevel:   provider.EvidenceNone,
 			EvidenceSummary: solution.EvidenceSummary,
 			Message:         "browser action check-in failed",
+			QuotaBefore:     quotaBefore,
+			QuotaAfter:      quotaAfter,
 			CheckedAt:       now,
 		}, nil
 	}
 
-	// Tier 3 (auxiliary quota/subscription allowance delta).
-	if deltaKnown && delta > 0 {
+	// Tier 3 (auxiliary quota/subscription allowance delta): requires an actual
+	// check-in action executed in the browser AND a positive allowance delta.
+	if (solution.ActionExecuted || solution.ActionCompleted) && deltaKnown && delta > 0 {
 		return provider.CheckInResult{
 			Succeeded:       true,
 			Outcome:         provider.CheckInOutcomeSucceeded,
@@ -324,6 +500,8 @@ func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.
 			EvidenceSummary: "allowance increased after browser check-in action",
 			Message:         "browser action check-in succeeded",
 			Reward:          moneyString(delta),
+			QuotaBefore:     quotaBefore,
+			QuotaAfter:      quotaAfter,
 			CheckedAt:       now,
 		}, nil
 	}
@@ -338,6 +516,8 @@ func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.
 		EvidenceLevel:   provider.EvidenceNone,
 		EvidenceSummary: summary,
 		Message:         "browser action completed but no verified check-in evidence was observed",
+		QuotaBefore:     quotaBefore,
+		QuotaAfter:      quotaAfter,
 		CheckedAt:       now,
 	}, nil
 }

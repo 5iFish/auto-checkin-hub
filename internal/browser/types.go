@@ -54,8 +54,10 @@ type Goal struct {
 	SessionTokenKey   string
 	// ResponseURL 与 ResponseSuccessKey 均为 browser_action 的可选高级配置；
 	// 配置时优先匹配，未配置时回落至同源非 GET 签到响应自动识别 + Tier 2/3 分层证据。
+	// AllowGETResponse 默认为 false，显式开启时仍强制要求 checked_in_today == true 且先过失败检测。
 	ResponseURL        string
 	ResponseSuccessKey string
+	AllowGETResponse   bool
 }
 
 // NetworkEvidence records a verified Tier 1 passive network observation.
@@ -76,6 +78,8 @@ type DOMSnapshot struct {
 	BodyText               string
 	SuccessSelectorMatched bool
 	AlreadySelectorMatched bool
+	Timezone               string
+	CapturedAt             time.Time
 }
 
 type State struct {

@@ -62,7 +62,7 @@ func TestNewAPIBrowserActionMinimalPathStratifiedEvidence(t *testing.T) {
 			wantSucceeded: true,
 			wantOutcome:   provider.CheckInOutcomeSucceeded,
 			wantEvidence:  provider.EvidenceDOMState,
-			wantReward:    "0.50",
+			wantReward:    "$1.00",
 		},
 		{
 			name:       "Tier 2 already checked in",
@@ -89,7 +89,20 @@ func TestNewAPIBrowserActionMinimalPathStratifiedEvidence(t *testing.T) {
 			wantSucceeded: true,
 			wantOutcome:   provider.CheckInOutcomeSucceeded,
 			wantEvidence:  provider.EvidenceQuotaDelta,
-			wantReward:    "0.25",
+			wantReward:    "$0.50",
+		},
+		{
+			name:       "Tier 3 rejects positive quota delta when no check-in action executed",
+			quotaAfter: 251000,
+			solution: provider.ChallengeSolution{
+				ActionCompleted: false,
+				ActionExecuted:  false,
+				ActionOutcome:   provider.CheckInOutcomeUnknown,
+				EvidenceLevel:   provider.EvidenceNone,
+			},
+			wantSucceeded: false,
+			wantOutcome:   provider.CheckInOutcomeUnknown,
+			wantEvidence:  provider.EvidenceNone,
 		},
 		{
 			name:       "no Tier 1/2/3 evidence returns unknown and never succeeds",
@@ -110,15 +123,21 @@ func TestNewAPIBrowserActionMinimalPathStratifiedEvidence(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			afterPhase := false
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/api/user/self" {
+				switch r.URL.Path {
+				case "/api/status":
+					fmt.Fprint(w, envelopeJSON(map[string]any{"quota_per_unit": 500000}))
+					return
+				case "/api/user/self":
+					quota := int64(1000)
+					if afterPhase {
+						quota = tc.quotaAfter
+					}
+					fmt.Fprint(w, envelopeJSON(map[string]any{"id": 7, "username": "u", "quota": quota, "used_quota": 0}))
+					return
+				default:
 					http.NotFound(w, r)
 					return
 				}
-				quota := int64(1000)
-				if afterPhase {
-					quota = tc.quotaAfter
-				}
-				fmt.Fprint(w, envelopeJSON(map[string]any{"id": 7, "username": "u", "quota": quota, "used_quota": 0}))
 			}))
 			defer server.Close()
 

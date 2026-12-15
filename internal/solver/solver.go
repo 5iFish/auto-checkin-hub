@@ -660,7 +660,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			err = session.Execute(ctx, decision)
 			if err != nil {
 				fatalExecErr = classifyFatalAgentBrowserError(err)
-			} else if isInteractiveAction(decision.Action) {
+			} else if isCheckInAction(a.Goal.Kind, decision, snapshot) {
 				actionExecuted = true
 			}
 		}
@@ -923,6 +923,53 @@ func isInteractiveAction(action llm.Action) bool {
 	default:
 		return false
 	}
+}
+
+func isCheckInAction(goalKind string, decision llm.Decision, snapshot browser.Snapshot) bool {
+	if goalKind != "browser_action" {
+		return isInteractiveAction(decision.Action)
+	}
+	switch decision.Action {
+	case llm.ActionClickRef:
+		want, ok := agentbrowser.NormalizeRef(decision.Ref)
+		if ok {
+			for _, ref := range snapshot.Refs {
+				if id, ok := agentbrowser.NormalizeRef(ref.ID); ok && id == want {
+					if isDismissOrNonCheckInControl(ref.Name) {
+						return false
+					}
+					break
+				}
+			}
+		}
+		return true
+	case llm.ActionClick, llm.ActionPress, llm.ActionClickMark:
+		return true
+	default:
+		// Typing, filling forms, scrolling, waiting, or dragging are not check-in click actions.
+		return false
+	}
+}
+
+func isDismissOrNonCheckInControl(raw string) bool {
+	name := strings.ToLower(strings.TrimSpace(raw))
+	if name == "" {
+		return false
+	}
+	for _, keep := range []string{"签到", "打卡", "领取", "check in", "check-in", "claim", "reward", "bonus", "sign in"} {
+		if strings.Contains(name, keep) {
+			return false
+		}
+	}
+	for _, dismiss := range []string{
+		"关闭", "取消", "跳过", "稍后再说", "知道了", "我知道了", "不再提示", "暂不",
+		"close", "cancel", "dismiss", "skip", "got it", "later", "no thanks", "accept cookies", "reject",
+	} {
+		if name == dismiss || strings.Contains(name, dismiss) {
+			return true
+		}
+	}
+	return false
 }
 
 func classifyFatalAgentBrowserError(err error) *ClassifiedError {

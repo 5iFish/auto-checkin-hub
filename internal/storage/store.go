@@ -13,7 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 4
+const schemaVersion = 5
 
 var ErrVersionConflict = errors.New("stale credential version")
 
@@ -78,6 +78,7 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		{2, schemaV2},
 		{3, schemaV3},
 		{4, schemaV4},
+		{5, schemaV5},
 	}
 	if len(migrations) == 0 || migrations[len(migrations)-1].version != schemaVersion {
 		return errors.New("schema migration list does not match schemaVersion")
@@ -133,6 +134,15 @@ var schemaV4 = []string{
 		value_json TEXT NOT NULL,
 		synced_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 	)`,
+}
+
+var schemaV5 = []string{
+	`ALTER TABLE accounts ADD COLUMN last_attempt_at TEXT`,
+	`ALTER TABLE checkin_logs ADD COLUMN outcome TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE checkin_logs ADD COLUMN reward TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE checkin_logs ADD COLUMN quota_before INTEGER`,
+	`ALTER TABLE checkin_logs ADD COLUMN quota_after INTEGER`,
+	`ALTER TABLE checkin_logs ADD COLUMN evidence_level TEXT NOT NULL DEFAULT ''`,
 }
 
 var schemaV1 = []string{

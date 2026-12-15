@@ -35,14 +35,15 @@ func (p *Provider) QuotaPerUnit(ctx context.Context, base string) int64 {
 func (p *Provider) fetchQuotaPerUnit(ctx context.Context, base string) int64 {
 	data, _, err := p.client.request(ctx, base, http.MethodGet, "/api/status", "", "", nil, "", nil)
 	if err != nil {
-		return 0
+		return p.cachedQuotaPerUnit(base)
 	}
 	var status struct {
 		QuotaPerUnit int64 `json:"quota_per_unit"`
 	}
 	if json.Unmarshal(data, &status) != nil || status.QuotaPerUnit <= 0 {
-		return 0
+		return p.cachedQuotaPerUnit(base)
 	}
+	p.rememberQuotaPerUnit(base, status.QuotaPerUnit)
 	return status.QuotaPerUnit
 }
 

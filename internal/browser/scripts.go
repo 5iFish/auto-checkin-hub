@@ -37,11 +37,12 @@ const inspectScript = `(goal) => {
  const all=s=>roots.flatMap(r=>Array.from(r.querySelectorAll(s)));
  const visible=e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'};
  const has=s=>s&&all(s).some(visible);
- const challenge=has(goal.ChallengeSelector||'[data-ach-challenge],#challenge-running,#challenge-stage,[id^="cf-chl"],.cf-turnstile,iframe[src*="challenges.cloudflare.com"]');
+ const challenge=has(goal.ChallengeSelector||'[data-ach-challenge],#challenge-running,#challenge-stage,[id^="cf-chl"],.cf-turnstile,iframe[src*="challenges.cloudflare.com"],iframe[src*="hcaptcha.com"],iframe[src*="recaptcha"],.h-captcha,.g-recaptcha,.geetest_widget,#nc_1_wrapper,.aliyun-captcha,#aliyunCaptcha-window-popup');
  const login=has('input[type="password"]');
  const otp=has('input[autocomplete="one-time-code"],input[name="otp"],input[name="totp"]');
  let token='';if(goal.TokenSelector){const e=all(goal.TokenSelector)[0];if(e)token=e.value||e.textContent||'';}
- return {URL:location.href,Ready:document.readyState!=='loading',Challenge:!!challenge,LoginRequired:!!login,TOTPRequired:!!otp,Completed:!!has(goal.SuccessSelector),Token:token};
+ const bodyText=((document.body&&document.body.innerText)||'').trim().slice(0,1500);
+ return {URL:location.href,Ready:document.readyState!=='loading',Challenge:!!challenge,LoginRequired:!!login,TOTPRequired:!!otp,Completed:!!has(goal.SuccessSelector),Token:token,Title:document.title||'',BodySnippet:bodyText};
 }`
 
 const fillScript = `(login) => {

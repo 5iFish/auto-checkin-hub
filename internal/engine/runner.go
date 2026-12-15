@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"math/rand"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,12 +21,13 @@ const maxRetries = 3
 type JobStatus string
 
 const (
-	JobQueued         JobStatus = "queued"
-	JobRunning        JobStatus = "running"
-	JobSucceeded      JobStatus = "succeeded"
-	JobUnknown        JobStatus = "unknown"
-	JobFailed         JobStatus = "failed"
-	JobNeedsChallenge JobStatus = "challenge_required"
+	JobQueued           JobStatus = "queued"
+	JobRunning          JobStatus = "running"
+	JobSucceeded        JobStatus = "succeeded"
+	JobAlreadyCheckedIn JobStatus = "already_checked_in"
+	JobUnknown          JobStatus = "unknown"
+	JobFailed           JobStatus = "failed"
+	JobNeedsChallenge   JobStatus = "challenge_required"
 )
 
 type Job struct {
@@ -115,7 +118,7 @@ func (r *Runner) Enqueue(ctx context.Context, accountID int64) (Job, error) {
 	if !account.Enabled {
 		return Job{}, errors.New("account is disabled")
 	}
-	jobs := r.EnqueueBatch(ctx, []storage.Account{account})
+	jobs := r.enqueueBatch(ctx, []storage.Account{account}, true)
 	if len(jobs) == 0 {
 		return Job{}, errors.New("unable to enqueue account")
 	}
@@ -123,10 +126,15 @@ func (r *Runner) Enqueue(ctx context.Context, accountID int64) (Job, error) {
 }
 
 // EnqueueBatch starts all eligible accounts as one completion-tracked batch.
-func (r *Runner) EnqueueBatch(_ context.Context, accounts []storage.Account) []Job {
+func (r *Runner) EnqueueBatch(ctx context.Context, accounts []storage.Account) []Job {
+	return r.enqueueBatch(ctx, accounts, false)
+}
+
+func (r *Runner) enqueueBatch(_ context.Context, accounts []storage.Account, manual bool) []Job {
 	type pendingJob struct {
 		id      string
 		account storage.Account
+		manual  bool
 	}
 	pending := make([]pendingJob, 0, len(accounts))
 	jobs := make([]Job, 0, len(accounts))
@@ -159,7 +167,7 @@ func (r *Runner) EnqueueBatch(_ context.Context, accounts []storage.Account) []J
 		job := &Job{ID: id, AccountID: account.ID, Status: JobQueued, CreatedAt: started, batchID: batchID}
 		r.jobs[id] = job
 		r.active[account.ID] = id
-		pending = append(pending, pendingJob{id: id, account: account})
+		pending = append(pending, pendingJob{id: id, account: account, manual: manual})
 		jobs = append(jobs, cloneJob(job))
 	}
 	if len(pending) > 0 {
@@ -168,7 +176,7 @@ func (r *Runner) EnqueueBatch(_ context.Context, accounts []storage.Account) []J
 	r.workers.Add(len(pending))
 	r.mu.Unlock()
 	for _, item := range pending {
-		go func() { defer r.workers.Done(); r.execute(item.id, item.account) }()
+		go func() { defer r.workers.Done(); r.execute(item.id, item.account, item.manual) }()
 	}
 	return jobs
 }
@@ -178,7 +186,7 @@ func (r *Runner) RunAll(ctx context.Context) ([]Job, error) {
 	if err != nil {
 		return nil, err
 	}
-	return r.EnqueueBatch(ctx, accounts), nil
+	return r.enqueueBatch(ctx, accounts, true), nil
 }
 
 func (r *Runner) GetJob(id string) (Job, bool) {
@@ -210,9 +218,12 @@ func (r *Runner) Close() {
 	r.workers.Wait()
 }
 
-func (r *Runner) execute(jobID string, account storage.Account) {
+func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 	ctx, cancel := context.WithTimeout(r.life, 20*time.Minute)
 	defer cancel()
+	if manual {
+		ctx = provider.ContextWithManualCheckIn(ctx)
+	}
 	r.updateJob(jobID, func(j *Job) { j.Status = JobRunning; now := time.Now().UTC(); j.StartedAt = &now })
 	_ = r.store.SetAccountStatus(ctx, account.ID, "running", "")
 	if err := r.waitGlobalSpacing(ctx); err != nil {
@@ -279,12 +290,30 @@ func (r *Runner) execute(jobID string, account storage.Account) {
 			already := outcome == provider.CheckInOutcomeAlreadyCheckedIn
 			status, jobStatus := "failed", JobFailed
 			switch outcome {
-			case provider.CheckInOutcomeSucceeded, provider.CheckInOutcomeAlreadyCheckedIn:
+			case provider.CheckInOutcomeSucceeded:
 				status, jobStatus = "succeeded", JobSucceeded
+			case provider.CheckInOutcomeAlreadyCheckedIn:
+				status, jobStatus = "already_checked_in", JobAlreadyCheckedIn
 			case provider.CheckInOutcomeUnknown:
 				status, jobStatus = "unknown", JobUnknown
 			default:
 				status, jobStatus = "failed", JobFailed
+			}
+			quotaBefore := result.QuotaBefore
+			quotaAfter := result.QuotaAfter
+			if outcome == provider.CheckInOutcomeSucceeded || outcome == provider.CheckInOutcomeAlreadyCheckedIn {
+				refreshedProfile, refreshErr := r.refreshUsageCacheAfterCheckIn(ctx, account, p, session)
+				if refreshErr != nil {
+					log.Printf("post-checkin usage refresh failed for account %d (%s): %v", account.ID, account.Name, redactMessage(refreshErr.Error(), creds))
+				} else if refreshedProfile != nil {
+					if quotaAfter == nil {
+						q := refreshedProfile.Quota
+						quotaAfter = &q
+					}
+					if flushErr := snapshot.Flush(ctx); flushErr != nil {
+						log.Printf("post-checkin credential flush warning for account %d: %v", account.ID, flushErr)
+					}
+				}
 			}
 			logMessage := result.Message
 			if result.EvidenceLevel != "" && result.EvidenceLevel != provider.EvidenceNone && !strings.Contains(logMessage, "["+string(result.EvidenceLevel)+"]") {
@@ -298,7 +327,17 @@ func (r *Runner) execute(jobID string, account storage.Account) {
 			if checked.IsZero() {
 				checked = time.Now().UTC()
 			}
-			if err := r.store.SaveCheckIn(ctx, account.ID, status, logMessage, checked); err != nil {
+			record := storage.CheckInRecord{
+				Status:        status,
+				Outcome:       string(outcome),
+				Message:       logMessage,
+				Reward:        result.Reward,
+				QuotaBefore:   quotaBefore,
+				QuotaAfter:    quotaAfter,
+				EvidenceLevel: string(result.EvidenceLevel),
+				CheckedInAt:   checked,
+			}
+			if err := r.store.SaveCheckInRecord(ctx, account.ID, record); err != nil {
 				r.finish(jobID, JobFailed, "", "failed to store check-in result")
 				return
 			}
@@ -322,8 +361,12 @@ func (r *Runner) execute(jobID string, account storage.Account) {
 		lastErr = runErr
 		if errors.Is(runErr, provider.ErrChallengeRequired) {
 			if r.solver == nil {
-				_ = r.store.SetAccountStatus(ctx, account.ID, "challenge_required", "interactive challenge required")
-				_ = r.store.SaveCheckIn(ctx, account.ID, "challenge_required", "interactive challenge required", time.Now().UTC())
+				_ = r.store.SaveCheckInRecord(ctx, account.ID, storage.CheckInRecord{
+					Status:      "challenge_required",
+					Outcome:     "challenge_required",
+					Message:     "interactive challenge required",
+					CheckedInAt: time.Now().UTC(),
+				})
 				r.notifyAlert(ctx, account, "interactive challenge required")
 				r.finish(jobID, JobNeedsChallenge, "", "interactive challenge required")
 				return
@@ -366,9 +409,60 @@ func (r *Runner) execute(jobID string, account storage.Account) {
 			message = message[:300]
 		}
 	}
-	_ = r.store.SaveCheckIn(ctx, account.ID, "failed", message, time.Now().UTC())
+	_ = r.store.SaveCheckInRecord(ctx, account.ID, storage.CheckInRecord{
+		Status:      "failed",
+		Outcome:     "failed",
+		Message:     message,
+		CheckedInAt: time.Now().UTC(),
+	})
 	r.notifyAlert(ctx, account, message)
 	r.finish(jobID, JobFailed, "", message)
+}
+
+// refreshUsageCacheAfterCheckIn performs a lightweight Profile + Usage refresh
+// over the account's bound proxy context and merges the updated balance/usage
+// into usage_cache without erasing existing usage_stats or models.
+func (r *Runner) refreshUsageCacheAfterCheckIn(ctx context.Context, account storage.Account, p provider.SiteProvider, session provider.Session) (*provider.AccountProfile, error) {
+	refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	profile, err := p.GetProfile(refreshCtx, session)
+	if err != nil {
+		return nil, err
+	}
+	if profile.UserID == "" && profile.Username == "" && profile.Email == "" && profile.Balance == "" && profile.Quota == 0 && profile.UsedQuota == 0 && profile.CheckedAt.IsZero() {
+		return nil, nil
+	}
+	if ratioProvider, ok := p.(interface {
+		QuotaPerUnit(context.Context, string) int64
+	}); ok {
+		if perUnit := ratioProvider.QuotaPerUnit(refreshCtx, account.BaseURL); perUnit > 0 {
+			if profile.Metadata == nil {
+				profile.Metadata = map[string]string{}
+			}
+			profile.Metadata["quota_per_unit"] = strconv.FormatInt(perUnit, 10)
+			if profile.Quota == 0 {
+				profile.Balance = "0.00"
+			} else {
+				profile.Balance = strconv.FormatFloat(float64(profile.Quota)/float64(perUnit), 'f', 2, 64)
+			}
+		}
+	}
+	usage, err := p.GetUsage(refreshCtx, session)
+	if err != nil {
+		usage = provider.UsageSnapshot{Quota: profile.Quota, UsedQuota: profile.UsedQuota, FetchedAt: time.Now().UTC()}
+	}
+	merged := map[string]any{}
+	if _, ok, readErr := r.store.GetUsageCache(refreshCtx, account.ID, &merged); readErr != nil || !ok || merged == nil {
+		merged = map[string]any{}
+	}
+	now := time.Now().UTC()
+	merged["profile"] = &profile
+	merged["usage"] = &usage
+	merged["refreshed_at"] = now
+	if err := r.store.SaveUsageCache(refreshCtx, account.ID, merged, now); err != nil {
+		return &profile, err
+	}
+	return &profile, nil
 }
 
 func (r *Runner) persistRotations(ctx context.Context, id int64, current, original map[string][]byte, versions map[string]uint64) error {
@@ -454,7 +548,7 @@ func (r *Runner) finish(id string, status JobStatus, message, errText string) {
 		if batch := r.batches[j.batchID]; batch != nil {
 			finished := cloneJob(j)
 			batch.summary.Jobs = append(batch.summary.Jobs, finished)
-			if finished.Already {
+			if finished.Already || finished.Status == JobAlreadyCheckedIn {
 				batch.summary.Already++
 			} else if finished.Status == JobSucceeded {
 				batch.summary.Succeeded++
@@ -525,6 +619,7 @@ var nonSecretCredentialKeys = map[string]bool{
 	"upstream_user_id":             true,
 	"access_expires_at":            true,
 	"last_checkin_date":            true,
+	"last_checkin_path":            true,
 	"checkin_path":                 true,
 	"checkin_page_path":            true,
 	"checkin_response_url":         true,
@@ -538,19 +633,23 @@ var nonSecretCredentialKeys = map[string]bool{
 	"challenge_origin":             true,
 	"browser_action_baseline":      true,
 	"browser_action_baseline_at":   true,
+	"browser_action_quota_before":  true,
 }
 
 func resolveCheckInOutcome(result provider.CheckInResult) provider.CheckInOutcome {
+	if !result.Succeeded {
+		if result.Outcome == provider.CheckInOutcomeUnknown {
+			return provider.CheckInOutcomeUnknown
+		}
+		return provider.CheckInOutcomeFailed
+	}
 	if result.Outcome != "" {
 		return result.Outcome
 	}
 	if strings.Contains(strings.ToLower(result.Message), "already checked") {
 		return provider.CheckInOutcomeAlreadyCheckedIn
 	}
-	if result.Succeeded {
-		return provider.CheckInOutcomeSucceeded
-	}
-	return provider.CheckInOutcomeFailed
+	return provider.CheckInOutcomeSucceeded
 }
 
 func redactMessage(message string, credentials provider.Credentials) string {
