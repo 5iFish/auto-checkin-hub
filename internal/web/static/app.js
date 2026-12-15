@@ -140,7 +140,7 @@
         link.href = parsed.href;
         link.target = "_blank";
         link.rel = "noopener noreferrer";
-        link.textContent = `${parsed.href} ↗`;
+        link.textContent = `${parsed.href}\u00A0↗`;
       }
     } catch {
       // Ignore malformed URLs and render as plain text.
@@ -834,16 +834,27 @@
     result.type = "button";
     result.className = className;
     result.textContent = label;
-    result.addEventListener("click", onClick);
+    result.addEventListener("click", () => {
+      const pending = onClick();
+      if (pending && typeof pending.then === "function") {
+        result.disabled = true;
+        pending.finally(() => { result.disabled = false; });
+      }
+    });
     return result;
   }
 
   function renderAccount(account) {
     const card = document.createElement("article");
-    card.className = "account-card";
+    card.className = "account-card account-card--split";
+
+    const main = document.createElement("div");
+    main.className = "account-main";
+
     const header = document.createElement("div");
     header.className = "account-card-heading";
     const title = document.createElement("div");
+    title.className = "account-title-group";
     const name = document.createElement("h3");
     name.textContent = account.name;
     const siteLink = renderSiteLink(account.base_url);
@@ -856,7 +867,7 @@
     status.className = `account-status ${statusClass}`;
     status.textContent = account.status || "pending";
     header.append(title, status);
-    card.append(header);
+    main.append(header);
 
     const facts = document.createElement("div");
     facts.className = "account-facts";
@@ -876,26 +887,29 @@
     const subscription = account.profile?.metadata || {};
     const allowance = subscription.subscription_quota !== undefined ? `　·　订阅每日额度 ${subscription.subscription_quota} USD（已用 ${subscription.subscription_used_quota || "0"}）${subscription.subscription_expires_at ? `，到期 ${subscription.subscription_expires_at}` : ""}` : "";
     facts.textContent = `${user}　·　余额 ${balance}${allowance}　·　最近签到 ${checkin}`;
-    card.append(facts);
+    main.append(facts);
 
-    card.append(renderAccountHealth(account));
+    main.append(renderAccountHealth(account));
+
+    if (account.last_error) {
+      const error = document.createElement("p");
+      error.className = "account-error";
+      error.textContent = account.last_error;
+      main.append(error);
+    }
 
     const actions = document.createElement("div");
-    actions.className = "account-actions";
+    actions.className = "account-actions account-actions--grid";
+    actions.setAttribute("role", "group");
+    actions.setAttribute("aria-label", `${account.name} 操作`);
     actions.append(
-      button("立即签到", "button button-primary", () => runCheckin(account.id)),
+      button("立即签到", "button button-primary account-action-primary", () => runCheckin(account.id)),
       button("刷新数据", "button button-quiet", () => refreshAccount(account.id)),
       button("签到历史", "button button-quiet", () => showLogs(account)),
       button("编辑", "button button-quiet", () => editAccount(account)),
       button("删除", "button button-quiet danger-button", () => deleteAccount(account)),
     );
-    card.append(actions);
-    if (account.last_error) {
-      const error = document.createElement("p");
-      error.className = "account-error";
-      error.textContent = account.last_error;
-      card.append(error);
-    }
+    card.append(main, actions);
     return card;
   }
 
