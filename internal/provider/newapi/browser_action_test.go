@@ -92,6 +92,13 @@ func TestNewAPIBrowserActionMinimalPathStratifiedEvidence(t *testing.T) {
 			wantReward:    "$0.50",
 		},
 		{
+			name:         "completion flag without a relevant action cannot promote an unrelated increase",
+			quotaAfter:   251000,
+			solution:     provider.ChallengeSolution{ActionCompleted: true, ActionOutcome: provider.CheckInOutcomeUnknown},
+			wantOutcome:  provider.CheckInOutcomeUnknown,
+			wantEvidence: provider.EvidenceNone,
+		},
+		{
 			name:       "Tier 3 rejects positive quota delta when no check-in action executed",
 			quotaAfter: 251000,
 			solution: provider.ChallengeSolution{

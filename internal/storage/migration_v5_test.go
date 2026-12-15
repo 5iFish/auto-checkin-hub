@@ -63,6 +63,36 @@ func TestP1_3_And_P1_4_SmoothV4ToV5MigrationAndCheckInRecordSemantics(t *testing
 	`, legacyCheckedAt.Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
+	// v4 stored a failed 09:05 attempt in last_checkin_at; one account has no
+	// prior success, while the other retains a known prior-day successful log.
+	failedAt := legacyCheckedAt.Add(24*time.Hour + 5*time.Minute)
+	plannedAt := failedAt.Add(-5 * time.Minute)
+	for _, account := range []struct {
+		id                      int64
+		name, status, logStatus string
+	}{
+		{2, "v4-failed-only", "failed", "failed"},
+		{3, "v4-failed-after-success", "failed", "failed"},
+		{4, "v4-running-after-failure", "running", "failed"},
+		{5, "v4-status-only", "challenge_required", ""},
+		{6, "v4-success-before-status-change", "failed", "succeeded"},
+	} {
+		if _, err := rawDB.ExecContext(ctx, `
+			INSERT INTO accounts(id,name,site_type,base_url,enabled,auth_mode,checkin_mode,checkin_at,jitter_minutes,timezone,status,last_error,last_checkin_at,planned_at)
+			VALUES(?,?, 'newapi','https://legacy.test',1,'token','api','09:00',0,'Asia/Shanghai',?,?,?,?)`,
+			account.id, account.name, account.status, account.status, failedAt.Format(time.RFC3339Nano), plannedAt.Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+		if account.logStatus != "" {
+			if _, err := rawDB.ExecContext(ctx, `INSERT INTO checkin_logs(account_id,status,message,checked_in_at) VALUES(?,?,?,?)`,
+				account.id, account.logStatus, account.logStatus, failedAt.Format(time.RFC3339Nano)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO checkin_logs(account_id,status,message,checked_in_at) VALUES(3,'succeeded','prior success',?)`, legacyCheckedAt.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
 	if err := rawDB.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -85,6 +115,31 @@ func TestP1_3_And_P1_4_SmoothV4ToV5MigrationAndCheckInRecordSemantics(t *testing
 	if acct.Name != "legacy-acct" || acct.LastCheckInAt == nil || !acct.LastCheckInAt.Equal(legacyCheckedAt) || acct.LastAttemptAt != nil {
 		t.Fatalf("unexpected migrated account: %+v", acct)
 	}
+	for _, id := range []int64{2, 4, 5} {
+		failedOnly, err := store.GetAccount(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if failedOnly.LastCheckInAt != nil || failedOnly.LastAttemptAt == nil || !failedOnly.LastAttemptAt.Equal(failedAt) || failedOnly.PlannedAt == nil || !failedOnly.PlannedAt.Equal(plannedAt) {
+			t.Fatalf("v4 failed attempt masqueraded as success or lost its plan: %+v", failedOnly)
+		}
+	}
+	knownSuccess, err := store.GetAccount(ctx, 6)
+	if err != nil || knownSuccess.LastCheckInAt == nil || !knownSuccess.LastCheckInAt.Equal(failedAt) {
+		t.Fatalf("matching success log was lost: %+v err=%v", knownSuccess, err)
+	}
+	priorSuccess, err := store.GetAccount(ctx, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if priorSuccess.LastCheckInAt == nil || !priorSuccess.LastCheckInAt.Equal(legacyCheckedAt) || priorSuccess.LastAttemptAt == nil || !priorSuccess.LastAttemptAt.Equal(failedAt) {
+		t.Fatalf("migration failed to preserve known prior success and failed attempt: %+v", priorSuccess)
+	}
+	var integrity string
+	if err := store.DB().QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
+		t.Fatalf("SQLite integrity_check=%q err=%v", integrity, err)
+	}
+
 	oldLogs, err := store.RecentCheckInLogs(ctx, 1, legacyCheckedAt.Add(time.Hour))
 	if err != nil || len(oldLogs) != 1 || oldLogs[0].Message != "legacy check-in ok" || oldLogs[0].Status != "succeeded" {
 		t.Fatalf("legacy checkin_logs damaged: %+v err=%v", oldLogs, err)

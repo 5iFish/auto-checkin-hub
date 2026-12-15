@@ -2,6 +2,7 @@ package browser
 
 import (
 	"testing"
+	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
@@ -150,6 +151,7 @@ func TestEvaluateNetworkResponseMatrix(t *testing.T) {
 
 func TestEvaluateDOMTransitionMatrix(t *testing.T) {
 	origins := []string{"https://site.test"}
+	now := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
 
 	t.Run("configured already_selector wins before click", func(t *testing.T) {
 		after := &DOMSnapshot{URL: "https://site.test/console", AlreadySelectorMatched: true}
@@ -159,12 +161,13 @@ func TestEvaluateDOMTransitionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("configured success_selector requires actionExecuted", func(t *testing.T) {
-		after := &DOMSnapshot{URL: "https://site.test/console", SuccessSelectorMatched: true}
-		if _, _, ok := EvaluateDOMTransition(nil, after, false, origins); ok {
+	t.Run("configured success_selector requires a timed transition", func(t *testing.T) {
+		before := &DOMSnapshot{URL: "https://site.test/console", CapturedAt: now}
+		after := &DOMSnapshot{URL: before.URL, SuccessSelectorMatched: true, CapturedAt: now.Add(time.Second)}
+		if _, _, ok := EvaluateDOMTransition(before, after, false, origins); ok {
 			t.Fatal("success_selector matched without action")
 		}
-		outcome, _, ok := EvaluateDOMTransition(nil, after, true, origins)
+		outcome, _, ok := EvaluateDOMTransition(before, after, true, origins)
 		if !ok || outcome != provider.CheckInOutcomeSucceeded {
 			t.Fatalf("got %q %v", outcome, ok)
 		}
@@ -198,14 +201,16 @@ func TestEvaluateDOMTransitionMatrix(t *testing.T) {
 
 	t.Run("active button transitioning to disabled checked-in confirms success", func(t *testing.T) {
 		before := &DOMSnapshot{
-			URL:      "https://site.test/console",
-			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到", Disabled: false}},
-			BodyText: "每日福利\n立即签到",
+			URL:        "https://site.test/console",
+			Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到", Disabled: false}},
+			BodyText:   "每日福利\n立即签到",
+			CapturedAt: now,
 		}
 		after := &DOMSnapshot{
-			URL:      "https://site.test/console",
-			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
-			BodyText: "每日福利\n今日已签到",
+			URL:        "https://site.test/console",
+			Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
+			BodyText:   "每日福利\n今日已签到",
+			CapturedAt: now.Add(time.Second),
 		}
 		outcome, _, ok := EvaluateDOMTransition(before, after, true, origins)
 		if !ok || outcome != provider.CheckInOutcomeSucceeded {
@@ -215,14 +220,16 @@ func TestEvaluateDOMTransitionMatrix(t *testing.T) {
 
 	t.Run("post-action toast confirms success", func(t *testing.T) {
 		before := &DOMSnapshot{
-			URL:      "https://site.test/console",
-			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "Check in"}},
-			BodyText: "Dashboard",
+			URL:        "https://site.test/console",
+			Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "Check in"}},
+			BodyText:   "Dashboard",
+			CapturedAt: now,
 		}
 		after := &DOMSnapshot{
-			URL:      "https://site.test/console",
-			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "Check in"}},
-			BodyText: "Dashboard\n签到成功，获得 100 配额",
+			URL:        "https://site.test/console",
+			Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "Check in"}},
+			BodyText:   "Dashboard\n签到成功，获得 100 配额",
+			CapturedAt: now.Add(time.Second),
 		}
 		outcome, _, ok := EvaluateDOMTransition(before, after, true, origins)
 		if !ok || outcome != provider.CheckInOutcomeSucceeded {
@@ -232,14 +239,16 @@ func TestEvaluateDOMTransitionMatrix(t *testing.T) {
 
 	t.Run("post-action duplicate toast confirms already checked in", func(t *testing.T) {
 		before := &DOMSnapshot{
-			URL:      "https://site.test/console",
-			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
-			BodyText: "欢迎回来",
+			URL:        "https://site.test/console",
+			Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+			BodyText:   "欢迎回来",
+			CapturedAt: now,
 		}
 		after := &DOMSnapshot{
-			URL:      "https://site.test/console",
-			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
-			BodyText: "欢迎回来\n今日已签到，请勿重复签到",
+			URL:        "https://site.test/console",
+			Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+			BodyText:   "欢迎回来\n今日已签到，请勿重复签到",
+			CapturedAt: now.Add(time.Second),
 		}
 		outcome, _, ok := EvaluateDOMTransition(before, after, true, origins)
 		if !ok || outcome != provider.CheckInOutcomeAlreadyCheckedIn {
@@ -258,6 +267,7 @@ func TestEvaluateDOMTransitionMatrix(t *testing.T) {
 			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
 			BodyText: "欢迎回来",
 		}
+		before.CapturedAt, after.CapturedAt = now, now.Add(time.Second)
 		if outcome, summary, ok := EvaluateDOMTransition(before, after, true, origins); ok {
 			t.Fatalf("unchanged DOM falsely matched %q (%s)", outcome, summary)
 		}

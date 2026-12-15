@@ -51,7 +51,9 @@ type Goal struct {
 	CallbackURL       string
 	OAuthState        string
 	SessionOrigin     string
-	SessionTokenKey   string
+	// Timezone binds live DOM date interpretation to the account's local day.
+	Timezone        string
+	SessionTokenKey string
 	// ResponseURL 与 ResponseSuccessKey 均为 browser_action 的可选高级配置；
 	// 配置时优先匹配，未配置时回落至同源非 GET 签到响应自动识别 + Tier 2/3 分层证据。
 	// AllowGETResponse 默认为 false，显式开启时仍强制要求 checked_in_today == true 且先过失败检测。

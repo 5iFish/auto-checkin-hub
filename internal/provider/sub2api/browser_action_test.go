@@ -74,6 +74,13 @@ func TestSub2APIBrowserActionMinimalPathStratifiedEvidence(t *testing.T) {
 			wantEvidence:  provider.EvidenceQuotaDelta,
 		},
 		{
+			name:         "completion flag without a relevant action cannot promote an unrelated increase",
+			balanceAfter: 2.5,
+			solution:     provider.ChallengeSolution{ActionCompleted: true, ActionOutcome: provider.CheckInOutcomeUnknown},
+			wantOutcome:  provider.CheckInOutcomeUnknown,
+			wantEvidence: provider.EvidenceNone,
+		},
+		{
 			name:         "no Tier 1/2/3 evidence yields unknown",
 			balanceAfter: 1.0,
 			solution: provider.ChallengeSolution{

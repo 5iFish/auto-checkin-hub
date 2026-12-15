@@ -134,14 +134,16 @@ func TestPageCheckInTier2DOMTransitionAndPreActionAlreadyCheckedIn(t *testing.T)
 		sess := &pageCheckInSession{
 			fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console"}},
 			initialDOM: &browser.DOMSnapshot{
-				URL:      "https://site.test/console",
-				Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到", Disabled: false}},
-				BodyText: "每日签到",
+				CapturedAt: time.Unix(100, 0),
+				URL:        "https://site.test/console",
+				Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到", Disabled: false}},
+				BodyText:   "每日签到",
 			},
 			afterDOM: &browser.DOMSnapshot{
-				URL:      "https://site.test/console",
-				Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
-				BodyText: "每日签到\n今日已签到",
+				CapturedAt: time.Unix(101, 0),
+				URL:        "https://site.test/console",
+				Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
+				BodyText:   "每日签到\n今日已签到",
 			},
 		}
 		vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
@@ -177,7 +179,7 @@ func TestPageCheckInTier2DOMTransitionAndPreActionAlreadyCheckedIn(t *testing.T)
 		if err != nil {
 			t.Fatalf("SolveDetailed failed: %v", err)
 		}
-		if res.Solution.ActionOutcome != provider.CheckInOutcomeAlreadyCheckedIn || res.Solution.EvidenceLevel != provider.EvidenceDOMState || vlmCalls.Load() != 0 {
+		if res.Solution.ActionOutcome != provider.CheckInOutcomeAlreadyCheckedIn || res.Solution.EvidenceLevel != provider.EvidenceDOMState || res.Solution.ActionExecuted || vlmCalls.Load() != 0 {
 			t.Fatalf("expected pre-action already_checked_in with 0 VLM calls, got %+v calls=%d", res.Solution, vlmCalls.Load())
 		}
 	})
@@ -328,5 +330,50 @@ func TestPageCheckInDismissClickDoesNotMarkActionExecuted(t *testing.T) {
 	}
 	if res.Solution.ActionExecuted || res.Solution.ActionCompleted {
 		t.Fatalf("dismiss click must never set ActionExecuted or ActionCompleted: %+v", res.Solution)
+	}
+}
+
+func TestBrowserActionEscapeAndTabAreNotCheckInActions(t *testing.T) {
+	for _, key := range []string{"Escape", "Tab", "ArrowDown"} {
+		t.Run(key, func(t *testing.T) {
+			sess := &pageCheckInSession{fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console"}}}
+			vision := &scriptedVision{fn: func(step int) (llm.Decision, string, error) {
+				if step == 1 {
+					return llm.Decision{Action: llm.ActionPress, Key: key}, "deepseek", nil
+				}
+				return llm.Decision{Action: llm.ActionDone}, "deepseek", nil
+			}}
+			s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return sess, nil }}, vision, nil, baseAccess(0, "browser_action"), func(o *Options) { o.MaxSteps = 2 })
+			res, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{URL: "https://site.test/console"})
+			if len(sess.actions) == 0 || sess.actions[0].Key != key || err == nil || res.Solution.ActionExecuted || res.Solution.ActionCompleted {
+				t.Fatalf("%s permitted Tier 3 promotion or was not exercised: actions=%v solution=%+v err=%v", key, sess.actions, res.Solution, err)
+			}
+		})
+	}
+}
+
+func TestOnlyIdentifiableCheckInControlsQualifyForQuotaDelta(t *testing.T) {
+	snap := browser.Snapshot{Refs: []llm.SnapshotRef{
+		{ID: "e1", Role: "button", Name: "Check in"},
+		{ID: "e2", Role: "button", Name: "Show profile"},
+		{ID: "e3", Role: "button", Name: "立即签到", Disabled: true},
+		{ID: "e4", Role: "button", Name: "今日已签到"},
+		{ID: "e5", Role: "tab", Name: "Daily check-in"},
+	}}
+	for _, tc := range []struct {
+		decision llm.Decision
+		want     bool
+	}{
+		{llm.Decision{Action: llm.ActionClickRef, Ref: "@e1"}, true},
+		{llm.Decision{Action: llm.ActionClickRef, Ref: "@e2"}, false},
+		{llm.Decision{Action: llm.ActionClickRef, Ref: "@e3"}, false},
+		{llm.Decision{Action: llm.ActionClickRef, Ref: "@e4"}, false},
+		{llm.Decision{Action: llm.ActionClickRef, Ref: "@e5"}, false},
+		{llm.Decision{Action: llm.ActionPress, Key: "Enter"}, false},
+		{llm.Decision{Action: llm.ActionClick, X: 12, Y: 8}, false},
+	} {
+		if got := isCheckInAction("browser_action", tc.decision, snap); got != tc.want {
+			t.Errorf("%+v: got %v", tc.decision, got)
+		}
 	}
 }

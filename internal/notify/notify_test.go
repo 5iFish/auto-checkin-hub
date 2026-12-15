@@ -88,6 +88,10 @@ func TestDeliveryFailureAndRedirect(t *testing.T) {
 		`{"error":"invalid webhook token"}`,
 		`<!doctype html><html><body>502 Bad Gateway</body></html>`,
 		`<html><head><title>Blocked</title></head><body>Denied</body></html>`,
+		`<h1>Bad Gateway</h1>`,
+		`{"ok":`,
+		`Bad Gateway`,
+		`null`,
 		"redirect",
 	} {
 		t.Run(body, func(t *testing.T) {
@@ -118,6 +122,29 @@ func TestDeliveryFailureAndRedirect(t *testing.T) {
 			defer server.Close()
 			if err := New(nil, server.Client()).sendChannel(context.Background(), storage.NotifyChannel{Type: "webhook", Enabled: true, Secrets: map[string]string{"webhook_url": server.URL}}, "test"); err != nil {
 				t.Fatalf("unexpected delivery failure for %q: %v", okBody, err)
+			}
+		})
+	}
+}
+
+func TestNotificationResponseContracts(t *testing.T) {
+	for _, tc := range []struct{ kind, contentType, body string }{
+		{"webhook", "application/json", "ok"},
+		{"webhook", "text/html", "success"},
+		{"webhook", "text/plain", "<h1>Bad Gateway</h1>"},
+		{"feishu", "text/plain", "ok"},
+		{"wecom", "application/json", ""},
+		{"telegram", "application/json", `{"ok":`},
+	} {
+		t.Run(tc.kind+"/"+tc.contentType, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+			channel := storage.NotifyChannel{Type: tc.kind, Enabled: true, Config: map[string]any{"chat_id": "123", "api_base_url": server.URL}, Secrets: map[string]string{"bot_token": "secret", "webhook_url": server.URL}}
+			if err := New(nil, server.Client()).sendChannel(context.Background(), channel, "test"); err == nil {
+				t.Fatalf("accepted %q", tc.body)
 			}
 		})
 	}

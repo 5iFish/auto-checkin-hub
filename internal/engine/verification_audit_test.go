@@ -2,10 +2,14 @@ package engine
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -101,6 +105,56 @@ func TestP1_3_FailedAttemptDoesNotSkipRestartCatchup(t *testing.T) {
 	// Must schedule today's catch-up within 2-5 minutes, NOT tomorrow!
 	if updated.PlannedAt == nil || updated.PlannedAt.Before(now.Add(2*time.Minute)) || updated.PlannedAt.After(now.Add(5*time.Minute)) {
 		t.Fatalf("expected restart catch-up within 2-5m after failed attempt, got planned_at=%v", updated.PlannedAt)
+	}
+}
+
+func TestV4FailedAttemptDoesNotSuppressScheduledCatchupAfterUpgrade(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "hub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The v4 scheduler reads accounts, proxies and the check-in log. Seed the
+	// exact 09:00 plan and 09:05 failed SaveCheckIn timestamp before opening v5.
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY);
+		INSERT INTO schema_migrations VALUES(1),(2),(3),(4);
+		CREATE TABLE proxies(id INTEGER PRIMARY KEY, name TEXT);
+		CREATE TABLE accounts(id INTEGER PRIMARY KEY, name TEXT, site_type TEXT, base_url TEXT, enabled INTEGER,
+			auth_mode TEXT, checkin_mode TEXT, checkin_at TEXT, jitter_minutes INTEGER, timezone TEXT, status TEXT,
+			last_error TEXT, last_checkin_at TEXT, planned_at TEXT, proxy_id INTEGER, created_at TEXT, updated_at TEXT);
+		CREATE TABLE checkin_logs(id INTEGER PRIMARY KEY, account_id INTEGER, status TEXT, message TEXT, checked_in_at TEXT, UNIQUE(account_id,checked_in_at));
+		INSERT INTO accounts VALUES(1,'legacy','newapi','https://legacy.test',1,'token','api','09:00',0,'UTC','failed','timeout',
+			'2026-12-15T09:05:00Z','2026-12-15T09:00:00Z',NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+		INSERT INTO checkin_logs VALUES(1,1,'failed','timeout','2026-12-15T09:05:00Z');
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	vault, err := storage.NewVault(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(dir, vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	scheduler := NewScheduler(store, nil, config.ScheduleConfig{}, SchedulerOptions{Now: func() time.Time { return now }, Random: noRandom})
+	if err := scheduler.initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	account, err := store.GetAccount(ctx, 1)
+	if err != nil || account.LastCheckInAt != nil || account.LastAttemptAt == nil || !account.LastAttemptAt.Equal(now.Add(-55*time.Minute)) || account.PlannedAt == nil || !account.PlannedAt.Equal(now.Add(2*time.Minute)) {
+		t.Fatalf("missed v4 catch-up: %+v err=%v", account, err)
+	}
+	var integrity string
+	if err := store.DB().QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
+		t.Fatalf("integrity_check=%q err=%v", integrity, err)
 	}
 }
 
@@ -264,3 +318,100 @@ func awaitJobAnyTerminal(t *testing.T, r *Runner, id string) Job {
 	t.Fatalf("job did not finish: %+v", job)
 	return Job{}
 }
+
+type mutatingRefreshErrorProvider struct{ fakeProvider }
+
+func (p mutatingRefreshErrorProvider) GetProfile(ctx context.Context, session provider.Session) (provider.AccountProfile, error) {
+	if solution, ok := provider.ChallengeFromContext(ctx); ok && solution.Code != "" {
+		return provider.AccountProfile{}, errors.New("consumed OAuth code replayed")
+	}
+	session.Credentials["rotated_during_failed_refresh"] = []byte("durable")
+	return provider.AccountProfile{}, errors.New("simulated profile refresh failure")
+}
+
+func TestRefreshErrorStillFlushesRotatedSnapshot(t *testing.T) {
+	store := testEngineStore(t)
+	ctx := context.Background()
+	id := addTestAccount(t, store)
+	if _, err := store.PutCredential(ctx, id, "access_token", []byte("original"), 0); err != nil {
+		t.Fatal(err)
+	}
+	p := mutatingRefreshErrorProvider{fakeProvider{run: func(ctx context.Context, session provider.Session) (provider.CheckInResult, error) {
+		if solution, ok := provider.ChallengeFromContext(ctx); !ok || solution.Code == "" {
+			return provider.CheckInResult{}, wrappedChallengeForRunner{}
+		}
+		session.Credentials["oauth_state"] = nil
+		return provider.CheckInResult{Succeeded: true, Outcome: provider.CheckInOutcomeSucceeded, Message: "check-in succeeded", CheckedAt: time.Now()}, nil
+	}}}
+	r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{ChallengeSolver: oneUseSolver{}, Sleeper: noSleep, Random: noRandom})
+	defer r.Close()
+	job, err := r.Enqueue(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := awaitJobAnyTerminal(t, r, job.ID)
+	if result.Status != JobSucceeded {
+		t.Fatalf("check-in should survive profile refresh error: %+v", result)
+	}
+	credential, err := store.GetCredential(ctx, id, "rotated_during_failed_refresh")
+	if err != nil || string(credential.Value) != "durable" {
+		t.Fatalf("refresh-error credential rotation was not durably flushed: %+v err=%v", credential, err)
+	}
+}
+
+type oneUseSolver struct{}
+
+func (oneUseSolver) Solve(_ context.Context, req provider.ChallengeRequest) (provider.ChallengeSolution, error) {
+	if req.AccountID == 0 || req.Metadata["state"] != "pending" {
+		return provider.ChallengeSolution{}, errors.New("wrapped challenge metadata missing")
+	}
+	return provider.ChallengeSolution{Code: "one-use"}, nil
+}
+
+type wrappedChallengeForRunner struct{}
+
+func (wrappedChallengeForRunner) RotatedCredentials() provider.Credentials {
+	return provider.Credentials{"rotated": []byte("saved")}
+}
+
+func (wrappedChallengeForRunner) Error() string { return "wrapped interactive challenge" }
+func (wrappedChallengeForRunner) Unwrap() error { return testChallenge{} }
+func (wrappedChallengeForRunner) ChallengeRequest() provider.ChallengeRequest {
+	return provider.ChallengeRequest{Site: provider.SiteNewAPI, Type: provider.ChallengeOAuth, Metadata: map[string]string{"state": "pending"}}
+}
+
+func TestRunnerFindsWrappedChallengeAndRetryAfter(t *testing.T) {
+	store := testEngineStore(t)
+	ctx := context.Background()
+	id := addTestAccount(t, store)
+	var calls atomic.Int32
+	p := fakeProvider{run: func(ctx context.Context, session provider.Session) (provider.CheckInResult, error) {
+		if calls.Add(1) == 1 {
+			return provider.CheckInResult{}, fmt.Errorf("provider wrapper: %w", wrappedChallengeForRunner{})
+		}
+		solution, solved := provider.ChallengeFromContext(ctx)
+		if !solved || solution.Code != "one-use" || string(session.Credentials["oauth_state"]) != "pending" || string(session.Credentials["rotated"]) != "saved" {
+			return provider.CheckInResult{}, errors.New("wrapped challenge not solved or rotation lost")
+		}
+		return provider.CheckInResult{Succeeded: true, Outcome: provider.CheckInOutcomeSucceeded, Message: "ok", CheckedAt: time.Now()}, nil
+	}}
+	r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{ChallengeSolver: oneUseSolver{}, Sleeper: noSleep, Random: noRandom})
+	defer r.Close()
+	job, err := r.Enqueue(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := awaitJobAnyTerminal(t, r, job.ID)
+	if result.Status != JobSucceeded || calls.Load() != 2 {
+		t.Fatalf("errors.As did not find wrapped challenge: %+v calls=%d", result, calls.Load())
+	}
+	wrapped := fmt.Errorf("provider wrapper: %w", retryAfterTestError{delay: 180 * time.Second})
+	if got := retryDelay(1, wrapped, noRandom); got != 180*time.Second {
+		t.Fatalf("errors.As lost wrapped Retry-After: got %s", got)
+	}
+}
+
+type retryAfterTestError struct{ delay time.Duration }
+
+func (e retryAfterTestError) Error() string                     { return "rate limited" }
+func (e retryAfterTestError) RetryAfterDuration() time.Duration { return e.delay }

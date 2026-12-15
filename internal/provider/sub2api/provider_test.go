@@ -291,7 +291,7 @@ func TestLoginAndBrowserActionVerifyAllowance(t *testing.T) {
 						t.Fatalf("expected browser action: %v", err)
 					}
 					credited = true
-					ctx = provider.ContextWithChallenge(ctx, provider.ChallengeSolution{ActionCompleted: true})
+					ctx = provider.ContextWithChallenge(ctx, provider.ChallengeSolution{ActionExecuted: true, ActionOutcome: provider.CheckInOutcomeUnknown})
 				}
 				result, err := p.CheckIn(ctx, session)
 				if err != nil || result.Succeeded != (kind != "no_change") {

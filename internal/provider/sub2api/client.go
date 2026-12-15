@@ -154,6 +154,14 @@ func (c *Client) request(ctx context.Context, base, method, path, token, cookie 
 }
 
 func hasSub2APIFailureEnvelope(env map[string]json.RawMessage) bool {
+	if hasSub2APIFailureFields(env) {
+		return true
+	}
+	var data map[string]json.RawMessage
+	return json.Unmarshal(env["data"], &data) == nil && hasSub2APIFailureFields(data)
+}
+
+func hasSub2APIFailureFields(env map[string]json.RawMessage) bool {
 	if len(env) == 0 {
 		return false
 	}
@@ -179,30 +187,6 @@ func hasSub2APIFailureEnvelope(env map[string]json.RawMessage) bool {
 	for _, key := range []string{"code", "errcode"} {
 		if raw, exists := env[key]; exists && isFailureCodeJSON(raw) {
 			return true
-		}
-	}
-	if dataRaw, exists := env["data"]; exists {
-		var dataObj map[string]json.RawMessage
-		if json.Unmarshal(dataRaw, &dataObj) == nil && len(dataObj) > 0 {
-			for _, key := range []string{"success", "ok", "succeeded"} {
-				if raw, ok := dataObj[key]; ok && isExplicitFalseJSON(raw) {
-					return true
-				}
-			}
-			for _, key := range []string{"error", "err"} {
-				if raw, ok := dataObj[key]; ok && hasNonEmptyErrorJSON(raw) {
-					return true
-				}
-			}
-			if raw, ok := dataObj["status"]; ok {
-				var s string
-				if json.Unmarshal(raw, &s) == nil {
-					switch strings.ToLower(strings.TrimSpace(s)) {
-					case "error", "fail", "failed", "rejected", "denied":
-						return true
-					}
-				}
-			}
 		}
 	}
 	return false
@@ -318,7 +302,7 @@ func containsAny(text string, needles ...string) bool {
 
 func isAlreadyCheckedInMessage(text string) bool {
 	lower := strings.ToLower(strings.TrimSpace(text))
-	if lower == "" {
+	if lower == "" || hasCheckInFailureMessage(lower) {
 		return false
 	}
 	if containsAny(lower,

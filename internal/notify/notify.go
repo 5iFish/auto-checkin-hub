@@ -167,7 +167,7 @@ func (e *Engine) webhook(ctx context.Context, channel storage.NotifyChannel, mes
 		}
 		headers[http.CanonicalHeaderKey(name)] = "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	}
-	return e.postBytes(ctx, endpoint, body, headers)
+	return e.postBytes(ctx, endpoint, body, headers, true)
 }
 
 func (e *Engine) postJSON(ctx context.Context, endpoint string, payload any, headers map[string]string) error {
@@ -179,10 +179,10 @@ func (e *Engine) postJSON(ctx context.Context, endpoint string, payload any, hea
 		headers = map[string]string{}
 	}
 	headers["Content-Type"] = "application/json"
-	return e.postBytes(ctx, endpoint, body, headers)
+	return e.postBytes(ctx, endpoint, body, headers, false)
 }
 
-func (e *Engine) postBytes(ctx context.Context, endpoint string, body []byte, headers map[string]string) error {
+func (e *Engine) postBytes(ctx context.Context, endpoint string, body []byte, headers map[string]string, allowPlainAck bool) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return errors.New("invalid notification request")
@@ -206,50 +206,43 @@ func (e *Engine) postBytes(ctx context.Context, endpoint string, body []byte, he
 		return fmt.Errorf("notification endpoint returned HTTP %d", response.StatusCode)
 	}
 	trimmed := bytes.TrimSpace(data)
-	if looksLikeHTMLResponse(trimmed) {
+	contentType := strings.ToLower(response.Header.Get("Content-Type"))
+	if strings.Contains(contentType, "text/html") || bytes.HasPrefix(trimmed, []byte("<")) {
 		return errors.New("notification endpoint returned unexpected HTML page")
 	}
+	// Only the generic webhook supports empty or plain-text acknowledgements.
+	if allowPlainAck && !strings.Contains(contentType, "json") {
+		switch strings.ToLower(string(trimmed)) {
+		case "", "ok", "success":
+			return nil
+		}
+	}
 	var result map[string]any
-	if len(trimmed) > 0 && json.Unmarshal(trimmed, &result) == nil {
-		for _, key := range []string{"ok", "success", "succeeded"} {
-			if value, exists := result[key]; exists && isExplicitFalse(value) {
-				return errors.New("notification service rejected delivery")
-			}
+	if err := json.Unmarshal(trimmed, &result); err != nil || result == nil {
+		return errors.New("invalid notification response")
+	}
+	for _, key := range []string{"ok", "success", "succeeded"} {
+		if value, exists := result[key]; exists && isExplicitFalse(value) {
+			return errors.New("notification service rejected delivery")
 		}
-		if status, exists := result["status"].(string); exists {
-			switch strings.ToLower(strings.TrimSpace(status)) {
-			case "error", "fail", "failed", "rejected", "denied":
-				return errors.New("notification service rejected delivery")
-			}
+	}
+	if status, exists := result["status"].(string); exists {
+		switch strings.ToLower(strings.TrimSpace(status)) {
+		case "error", "fail", "failed", "rejected", "denied":
+			return errors.New("notification service rejected delivery")
 		}
-		for _, key := range []string{"error", "err"} {
-			if value, exists := result[key]; exists && isNonEmptyErrorValue(value) {
-				return errors.New("notification service rejected delivery")
-			}
+	}
+	for _, key := range []string{"error", "err"} {
+		if value, exists := result[key]; exists && isNonEmptyErrorValue(value) {
+			return errors.New("notification service rejected delivery")
 		}
-		for _, key := range []string{"errcode", "code", "StatusCode"} {
-			if value, exists := result[key]; exists && isNonZeroCode(key, value) {
-				return errors.New("notification service rejected delivery")
-			}
+	}
+	for _, key := range []string{"errcode", "code", "StatusCode"} {
+		if value, exists := result[key]; exists && isNonZeroCode(key, value) {
+			return errors.New("notification service rejected delivery")
 		}
 	}
 	return nil
-}
-
-func looksLikeHTMLResponse(trimmed []byte) bool {
-	if len(trimmed) == 0 {
-		return false
-	}
-	limit := len(trimmed)
-	if limit > 512 {
-		limit = 512
-	}
-	lower := strings.ToLower(string(trimmed[:limit]))
-	return strings.HasPrefix(lower, "<!doctype") ||
-		strings.HasPrefix(lower, "<html") ||
-		strings.Contains(lower, "<html") ||
-		strings.Contains(lower, "<head") ||
-		strings.Contains(lower, "<body")
 }
 
 func isExplicitFalse(value any) bool {

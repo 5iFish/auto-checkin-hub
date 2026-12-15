@@ -26,6 +26,9 @@ func TestP0_1_And_P0_2_Sub2APIFailurePayloadsNeverSucceedOrLock(t *testing.T) {
 		{"500 already failed", http.StatusInternalServerError, `{"message":"already failed"}`},
 
 		// P0-2: HTTP 200 failure/empty/null/scalar payloads
+		{"nested failure code with outer success", http.StatusOK, `{"code":0,"data":{"code":"500","success":true,"reward":10}}`},
+		{"nested nonzero errcode", http.StatusOK, `{"code":0,"data":{"errcode":400,"checked_in_today":true}}`},
+		{"stale date only", http.StatusOK, `{"code":0,"data":{"checkin_date":"2001-01-01"}}`},
 		{"200 empty object", http.StatusOK, `{}`},
 		{"200 null", http.StatusOK, `null`},
 		{"200 string scalar", http.StatusOK, `"ok"`},
@@ -256,4 +259,92 @@ func TestP1_5_Sub2APIProbeLegacyGetProfileAndGetModelsHardening(t *testing.T) {
 			t.Fatal("GetModels should return an error instead of silently returning empty slice when all endpoints 404")
 		}
 	})
+}
+
+func TestSub2APIAlreadyCheckInErrorsCannotBecomeSuccess(t *testing.T) {
+	t.Run("failed verification text does not short circuit GET", func(t *testing.T) {
+		gets, posts := 0, 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/custom/checkin" {
+				http.NotFound(w, r)
+				return
+			}
+			if r.Method == http.MethodPost {
+				posts++
+				fmt.Fprint(w, `{"success":true,"reward":1}`)
+				return
+			}
+			gets++
+			fmt.Fprint(w, `{"success":false,"message":"failed to verify whether already checked in today"}`)
+		}))
+		defer server.Close()
+		s := testSession(server.URL, provider.Credentials{"access_token": []byte("token"), "checkin_path": []byte("/custom/checkin")})
+		res, err := New(server.Client()).CheckIn(context.Background(), s)
+		if err == nil || res.Succeeded || res.Outcome == provider.CheckInOutcomeAlreadyCheckedIn || gets != 1 || posts != 0 || len(s.Credentials["last_checkin_date"]) > 0 {
+			t.Fatalf("failed GET cannot imply prior success: %+v gets=%d posts=%d err=%v", res, gets, posts, err)
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		status int
+		header string
+	}{{"rate limit", http.StatusTooManyRequests, "180"}, {"challenge", http.StatusForbidden, "180"}} {
+		t.Run("verification preserves "+tc.name, func(t *testing.T) {
+			statusGets, posts := 0, 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/custom/checkin" && r.Method == http.MethodPost {
+					posts++
+					if tc.name == "challenge" {
+						fmt.Fprint(w, `{"code":0,"data":{"message":"already checked in today","reward":123}}`)
+					} else {
+						w.WriteHeader(http.StatusConflict)
+						fmt.Fprint(w, `{"message":"already checked in today"}`)
+					}
+					return
+				}
+				if r.URL.Path == "/custom/checkin" && r.Method == http.MethodGet {
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				if r.URL.Path != "/custom/checkin/status" {
+					http.NotFound(w, r)
+					return
+				}
+				if r.Method == http.MethodGet {
+					statusGets++
+					if statusGets == 1 {
+						fmt.Fprint(w, `{"enabled":true,"checked_in_today":false}`)
+						return
+					}
+					w.Header().Set("Retry-After", tc.header)
+					if tc.name == "challenge" {
+						w.Header().Set("Cf-Mitigated", "challenge")
+						w.WriteHeader(tc.status)
+						fmt.Fprint(w, `<html>captcha challenge</html>`)
+					} else {
+						w.WriteHeader(tc.status)
+						fmt.Fprint(w, `{"success":false,"message":"rate limited"}`)
+					}
+					return
+				}
+			}))
+			defer server.Close()
+			s := testSession(server.URL, provider.Credentials{"access_token": []byte("token"), "checkin_path": []byte("/custom/checkin")})
+			res, err := New(server.Client()).CheckIn(context.Background(), s)
+			if err == nil || res.Succeeded || posts != 1 || statusGets != 2 {
+				t.Fatalf("verification failure lost: %+v statusGET=%d post=%d err=%v", res, statusGets, posts, err)
+			}
+			if tc.name == "challenge" {
+				var got *ChallengeError
+				if !errors.As(err, &got) || got.RetryAfter != 180*time.Second || !errors.Is(err, provider.ErrChallengeRequired) {
+					t.Fatalf("wrapped challenge/Retry-After lost: %T %v", err, err)
+				}
+			} else {
+				var got interface{ RetryAfterDuration() time.Duration }
+				if !errors.As(err, &got) || got.RetryAfterDuration() != 180*time.Second {
+					t.Fatalf("Retry-After lost: %T %v", err, err)
+				}
+			}
+		})
+	}
 }

@@ -143,6 +143,19 @@ var schemaV5 = []string{
 	`ALTER TABLE checkin_logs ADD COLUMN quota_before INTEGER`,
 	`ALTER TABLE checkin_logs ADD COLUMN quota_after INTEGER`,
 	`ALTER TABLE checkin_logs ADD COLUMN evidence_level TEXT NOT NULL DEFAULT ''`,
+	// v4 wrote every attempt into last_checkin_at. A matching log outranks
+	// the mutable account status (which may since have changed to running).
+	`UPDATE accounts
+	 SET last_attempt_at = last_checkin_at,
+	     last_checkin_at = (
+	         SELECT l.checked_in_at FROM checkin_logs AS l
+	         WHERE l.account_id = accounts.id AND l.status IN ('succeeded','already_checked_in')
+	         ORDER BY julianday(l.checked_in_at) DESC, l.id DESC LIMIT 1
+	     )
+	 WHERE last_checkin_at IS NOT NULL AND COALESCE((
+	     SELECT l.status FROM checkin_logs AS l
+	     WHERE l.account_id = accounts.id AND l.checked_in_at = accounts.last_checkin_at
+	 ), status) IN ('failed','unknown','challenge_required')`,
 }
 
 var schemaV1 = []string{

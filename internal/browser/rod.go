@@ -835,8 +835,21 @@ func (s *rodSession) buildDOMSnapshotLocked(ctx context.Context, ab *agentbrowse
 		URL:                    snap.URL,
 		Refs:                   ConvertAgentRefs(snap.OrderedRefs),
 		BodyText:               bodyText,
+		Timezone:               goal.Timezone,
+		CapturedAt:             time.Now().UTC(),
 		SuccessSelectorMatched: successMatched,
 		AlreadySelectorMatched: alreadyMatched,
+	}
+}
+
+func shouldArmNetworkCapture(d llm.Decision) bool {
+	switch d.Action {
+	case llm.ActionClickRef, llm.ActionClick, llm.ActionDrag:
+		return true
+	case llm.ActionPress:
+		return d.Key == "Enter" || d.Key == "Space"
+	default:
+		return false
 	}
 }
 
@@ -857,7 +870,7 @@ func (s *rodSession) Execute(ctx context.Context, d llm.Decision) error {
 	if err != nil {
 		return err
 	}
-	if d.Action == llm.ActionClickRef || d.Action == llm.ActionClick || d.Action == llm.ActionDrag || d.Action == llm.ActionPress {
+	if shouldArmNetworkCapture(d) {
 		s.mu.Lock()
 		s.actionArmed = true
 		s.mu.Unlock()

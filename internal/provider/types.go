@@ -106,7 +106,7 @@ type AccountProfile struct {
 	Username  string            `json:"username,omitempty"`
 	Email     string            `json:"email,omitempty"`
 	Balance   string            `json:"balance,omitempty"`
-	Quota     int64             `json:"quota,omitempty"`
+	Quota     int64             `json:"quota"`
 	UsedQuota int64             `json:"used_quota,omitempty"`
 	Metadata  map[string]string `json:"metadata,omitempty"`
 	CheckedAt time.Time         `json:"checked_at"`

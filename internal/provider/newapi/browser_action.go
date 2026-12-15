@@ -131,7 +131,7 @@ func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.
 
 	// Tier 3 (auxiliary quota delta): requires an actual check-in click/action
 	// executed during the browser session AND an observed positive allowance increase.
-	if (solution.ActionExecuted || solution.ActionCompleted) && deltaKnown && delta > 0 {
+	if solution.ActionExecuted && deltaKnown && delta > 0 {
 		return provider.CheckInResult{
 			Succeeded:       true,
 			Outcome:         provider.CheckInOutcomeSucceeded,

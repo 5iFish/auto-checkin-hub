@@ -908,18 +908,7 @@
     const facts = document.createElement("div");
     facts.className = "account-facts";
     const user = account.profile ? (account.profile.username || account.profile.email || "用户信息未知") : "尚未刷新";
-    let balance = "—";
-    if (account.profile) {
-      const perUnit = Number(account.profile.metadata?.quota_per_unit || 0);
-      if (account.site_type === "sub2api" && account.profile.balance) {
-        balance = `$${account.profile.balance} USD`;
-      } else if (perUnit > 0 && Number.isFinite(account.profile.quota)) {
-        balance = `$${(account.profile.quota / perUnit).toFixed(2)}`;
-      } else if (account.profile.balance) {
-        const rawBal = String(account.profile.balance);
-        balance = (rawBal.startsWith("$") || rawBal.includes("quota") || rawBal.includes("配额")) ? rawBal : `${rawBal} 配额`;
-      }
-    }
+    const balance = formatAccountBalance(account.profile, account.site_type);
     const checkin = account.last_checkin_at ? fmtDateTime(account.last_checkin_at) : "尚无记录";
     const showAttempt = Boolean(
       account.last_attempt_at

@@ -240,7 +240,10 @@ func (p *Provider) CheckIn(ctx context.Context, session provider.Session) (provi
 	if hasCheckInFailureMessage(result.Message) {
 		return provider.CheckInResult{}, errors.New("NewAPI check-in rejected")
 	}
-	if isAlreadyCheckedInMessage(result.Message) && (result.Quota == nil || *result.Quota <= 0) {
+	if isAlreadyCheckedInMessage(result.Message) {
+		// A duplicate notice is authoritative even when a broken fork includes a
+		// positive quota field.  Never turn an already-consumed reward into a new
+		// reward; verify the current-day state with the status endpoint.
 		return p.confirmAlreadyCheckedIn(ctx, session, userID, quotaBefore)
 	}
 	if result.Quota != nil && *result.Quota < 0 {
@@ -401,11 +404,20 @@ func (p *Provider) checkInByLogin(ctx context.Context, session provider.Session)
 				CheckedAt:   checked,
 			}, nil
 		}
-		outcome := provider.CheckInOutcomeSucceeded
-		prefix := "login check-in succeeded"
-		if signed.Unix() < at.Unix() {
-			outcome = provider.CheckInOutcomeAlreadyCheckedIn
-			prefix = "already checked in today"
+		// An exact same-user daily ledger row proves a credit even after it
+		// has been spent. Attributing it to this login also requires a known
+		// baseline, a positive allowance delta and a newly dated row.
+		outcome := provider.CheckInOutcomeAlreadyCheckedIn
+		prefix := "already checked in today"
+		if before != nil {
+			if before.ID != after.ID {
+				return provider.CheckInResult{}, errors.New("New-Api-User identity mismatch")
+			}
+			delta := (*after.Quota + after.UsedQuota) - (*before.Quota + before.UsedQuota)
+			if signed.Unix() >= at.Unix() && delta > 0 {
+				outcome = provider.CheckInOutcomeSucceeded
+				prefix = "login check-in succeeded"
+			}
 		}
 		return provider.CheckInResult{
 			Succeeded:   true,
@@ -719,8 +731,10 @@ func (p *Provider) identity(ctx context.Context, session provider.Session) (stri
 func (p *Provider) self(ctx context.Context, session provider.Session) (wireUser, error) {
 	ctx = withCredentials(ctx, session.Credentials)
 	if usesOAuthCookie(session) {
+		// The callback clears oauth_state after exchanging the one-time code.
+		// A refresh sharing that context must use the verified site session.
 		solution, _ := provider.ChallengeFromContext(ctx)
-		if _, ok := savedOAuthSession(session); solution.Code != "" || !ok {
+		if _, ok := savedOAuthSession(session); !ok || (solution.Code != "" && len(session.Credentials["oauth_state"]) > 0) {
 			return p.oauthProfile(ctx, session)
 		}
 		return p.readSelf(ctx, session)

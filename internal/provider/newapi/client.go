@@ -180,7 +180,62 @@ func (c *Client) request(ctx context.Context, base, method, path, token string, 
 	if env.Success == nil || env.Data == nil || string(env.Data) == "null" {
 		return nil, res, errors.New("unsupported NewAPI response envelope")
 	}
+	if method == http.MethodPost && path == "/api/user/checkin" {
+		// Check both layers before discarding the envelope. A refusal takes
+		// precedence even if another field describes a duplicate or a reward.
+		var data map[string]any
+		if json.Unmarshal(env.Data, &data) != nil || hasCheckInFailureMessage(env.Message) || hasNestedCheckInFailure(data) {
+			return nil, res, errors.New("NewAPI check-in rejected")
+		}
+		if isAlreadyCheckedInMessage(env.Message) {
+			return nil, res, errAlreadyCheckedIn
+		}
+	}
 	return env.Data, res, nil
+}
+
+func hasNestedCheckInFailure(data map[string]any) bool {
+	for _, key := range []string{"success", "succeeded", "ok"} {
+		switch strings.ToLower(strings.TrimSpace(fmt.Sprint(data[key]))) {
+		case "false", "0", "no", "fail", "failed", "error":
+			return true
+		}
+	}
+	for _, key := range []string{"code", "errcode"} {
+		if v := data[key]; v != nil {
+			code := strings.TrimSpace(fmt.Sprint(v))
+			if code != "" && code != "0" && code != "200" {
+				return true
+			}
+		}
+	}
+	for _, key := range []string{"error", "err"} {
+		switch v := data[key].(type) {
+		case nil:
+		case bool:
+			if v {
+				return true
+			}
+		case string:
+			if strings.TrimSpace(v) != "" {
+				return true
+			}
+		case map[string]any:
+			if len(v) > 0 {
+				return true
+			}
+		case []any:
+			if len(v) > 0 {
+				return true
+			}
+		default:
+			if v != float64(0) {
+				return true
+			}
+		}
+	}
+	message, _ := data["message"].(string)
+	return hasCheckInFailureMessage(message)
 }
 
 func isChallengePage(raw []byte) bool {
@@ -240,7 +295,7 @@ func containsAny(text string, needles ...string) bool {
 
 func isAlreadyCheckedInMessage(text string) bool {
 	lower := strings.ToLower(strings.TrimSpace(text))
-	if lower == "" {
+	if lower == "" || hasCheckInFailureMessage(lower) {
 		return false
 	}
 	if containsAny(lower,

@@ -258,28 +258,39 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 	creds["auth_mode"] = []byte(account.AuthMode)
 	creds["checkin_mode"] = []byte(account.CheckInMode)
 	session := provider.Session{Account: provider.SiteAccount{ID: account.ID, Name: account.Name, SiteType: provider.SiteType(account.SiteType), BaseURL: account.BaseURL, Timezone: account.Timezone}, Credentials: creds}
+	// Keep the proxy/manual context separate from one-use browser callbacks.
+	baseCtx := ctx
+	flush := func() error {
+		// A cancelled network call may still have rotated credentials.
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
+		defer cancel()
+		return snapshot.Flush(saveCtx)
+	}
 	var lastErr error
 	for retry := 0; retry <= maxRetries; retry++ {
 		r.updateJob(jobID, func(j *Job) { j.Attempts = retry + 1 })
 		result, runErr := p.CheckIn(ctx, session)
-		if rotated, ok := runErr.(interface{ RotatedCredentials() provider.Credentials }); ok {
+		if solution, ok := provider.ChallengeFromContext(ctx); ok && solution.Code != "" && len(creds["oauth_state"]) == 0 {
+			ctx = baseCtx // the provider consumed the OAuth code and state
+		}
+		var rotated interface{ RotatedCredentials() provider.Credentials }
+		if errors.As(runErr, &rotated) {
 			for name, value := range rotated.RotatedCredentials() {
 				session.Credentials[name] = append([]byte(nil), value...)
 			}
 		}
 		var challenge provider.ChallengeRequest
-		if errors.Is(runErr, provider.ErrChallengeRequired) {
-			if value, ok := runErr.(interface {
-				ChallengeRequest() provider.ChallengeRequest
-			}); ok {
-				challenge = value.ChallengeRequest()
-				challenge.AccountID = account.ID
-				if state := challenge.Metadata["state"]; state != "" {
-					session.Credentials["oauth_state"] = []byte(state)
-				}
+		var challengeErr interface {
+			ChallengeRequest() provider.ChallengeRequest
+		}
+		if errors.Is(runErr, provider.ErrChallengeRequired) && errors.As(runErr, &challengeErr) {
+			challenge = challengeErr.ChallengeRequest()
+			challenge.AccountID = account.ID
+			if state := challenge.Metadata["state"]; state != "" {
+				session.Credentials["oauth_state"] = []byte(state)
 			}
 		}
-		if saveErr := snapshot.Flush(ctx); saveErr != nil {
+		if saveErr := flush(); saveErr != nil {
 			r.fail(jobID, account.ID, errors.New("failed to save rotated credentials (CAS conflict)"))
 			return
 		}
@@ -305,14 +316,14 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 				refreshedProfile, refreshErr := r.refreshUsageCacheAfterCheckIn(ctx, account, p, session)
 				if refreshErr != nil {
 					log.Printf("post-checkin usage refresh failed for account %d (%s): %v", account.ID, account.Name, redactMessage(refreshErr.Error(), creds))
-				} else if refreshedProfile != nil {
-					if quotaAfter == nil {
-						q := refreshedProfile.Quota
-						quotaAfter = &q
-					}
-					if flushErr := snapshot.Flush(ctx); flushErr != nil {
-						log.Printf("post-checkin credential flush warning for account %d: %v", account.ID, flushErr)
-					}
+				} else if refreshedProfile != nil && quotaAfter == nil {
+					q := refreshedProfile.Quota
+					quotaAfter = &q
+				}
+				// Refresh may rotate a cookie/token before a later profile request fails;
+				// flush on every terminal refresh outcome, not only successful profiles.
+				if flushErr := flush(); flushErr != nil {
+					log.Printf("post-checkin credential flush warning for account %d: %v", account.ID, flushErr)
 				}
 			}
 			logMessage := result.Message
@@ -371,12 +382,8 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 				r.finish(jobID, JobNeedsChallenge, "", "interactive challenge required")
 				return
 			}
-			if challenge, ok := runErr.(interface {
-				ChallengeRequest() provider.ChallengeRequest
-			}); ok {
-				challengeRequest := challenge.ChallengeRequest()
-				challengeRequest.AccountID = account.ID
-				solution, solveErr := r.solver.Solve(ctx, challengeRequest)
+			if challengeErr != nil {
+				solution, solveErr := r.solver.Solve(ctx, challenge)
 				if solveErr != nil {
 					lastErr = errors.New(summarizeSolveError(solveErr))
 				} else {
@@ -592,7 +599,8 @@ func retryDelay(retry int, err error, random func(time.Duration, time.Duration) 
 	if retry >= 2 {
 		base = 120 * time.Second
 	}
-	if value, ok := err.(interface{ RetryAfterDuration() time.Duration }); ok && value.RetryAfterDuration() > base {
+	var value interface{ RetryAfterDuration() time.Duration }
+	if errors.As(err, &value) && value.RetryAfterDuration() > base {
 		base = value.RetryAfterDuration()
 	}
 	return base + random(0, 10*time.Second)

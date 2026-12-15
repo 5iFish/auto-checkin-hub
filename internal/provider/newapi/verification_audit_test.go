@@ -3,6 +3,7 @@ package newapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,8 @@ func TestP0_1_ErrorClassificationAndSecondaryAlreadyVerify(t *testing.T) {
 			{"429 already rate limited", http.StatusTooManyRequests, `{"success":false,"message":"already rate limited"}`},
 			{"500 already failed", http.StatusInternalServerError, `{"success":false,"message":"already failed internally"}`},
 			{"200 negated checked in today", http.StatusOK, `{"success":false,"message":"You have not checked in today"}`},
+			{"200 refusal with quota", http.StatusOK, `{"success":true,"message":"签到失败","data":{"quota_awarded":0}}`},
+			{"200 nested refusal", http.StatusOK, `{"success":true,"data":{"success":false,"quota_awarded":100}}`},
 			{"200 generic already", http.StatusOK, `{"success":false,"message":"request already processed"}`},
 		}
 		for _, tc := range cases {
@@ -272,12 +275,41 @@ func TestP0_4_LoginModeInvariants(t *testing.T) {
 	}
 }
 
+func TestNewAPIAlreadyMessageWithPositiveQuotaIsVerifiedAsPriorCredit(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"outer", `{"success":true,"message":"already checked in today","data":{"quota_awarded":999999}}`},
+		{"inner", `{"success":true,"data":{"message":"今日已签到","quota_awarded":999999}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gets := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/user/checkin" {
+					http.NotFound(w, r)
+					return
+				}
+				if r.Method == http.MethodPost {
+					fmt.Fprint(w, tc.body)
+					return
+				}
+				gets++
+				fmt.Fprintf(w, `{"success":true,"data":{"enabled":true,"stats":{"checked_in_today":%t}}}`, gets >= 2)
+			}))
+			defer server.Close()
+			s := testSession(server.URL, provider.Credentials{"user_id": []byte("5"), "access_token": []byte("token")})
+			res, err := New(server.Client()).CheckIn(context.Background(), s)
+			if err != nil || !res.Succeeded || res.Outcome != provider.CheckInOutcomeAlreadyCheckedIn || res.Reward != "" || gets != 2 {
+				t.Fatalf("duplicate positive quota must be verified, not credited: %+v gets=%d err=%v", res, gets, err)
+			}
+		})
+	}
+}
+
 func TestP0_4_And_P2_3_DailyCheckInLogMillisecondTimestampAndAmount(t *testing.T) {
 	loc := mustTimezone(t, "Asia/Shanghai")
 	now := time.Now().In(loc)
 	creditedAt := time.Date(now.Year(), now.Month(), now.Day(), 0, 12, 53, 0, loc)
 	if creditedAt.After(now) {
-		creditedAt = now.Add(-time.Minute)
+		creditedAt = now.Truncate(time.Second)
 	}
 	wantClock := creditedAt.Format("15:04:05")
 
@@ -289,7 +321,7 @@ func TestP0_4_And_P2_3_DailyCheckInLogMillisecondTimestampAndAmount(t *testing.T
 			fmt.Fprint(w, envelopeJSON(map[string]any{
 				"items": []any{
 					map[string]any{
-						"id":         101,
+						"id":         560,
 						"type":       4,
 						"user_id":    4,
 						"username":   "acct4",
@@ -441,6 +473,43 @@ func TestP2_3_FetchLogsRejectsUnfilteredTypeZeroAndOutOfWindow(t *testing.T) {
 			_, _, err := p.fetchLogs(context.Background(), session, "1", 2, now.Add(-time.Hour), now, 5)
 			if err == nil {
 				t.Fatalf("expected fetchLogs to reject %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestNewAPIDuplicateVerificationPreservesRetryAndChallenge(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusTooManyRequests} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			gets := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/user/checkin" {
+					http.NotFound(w, r)
+					return
+				}
+				if r.Method == http.MethodPost {
+					fmt.Fprint(w, `{"success":true,"message":"今日已签到","data":{"quota_awarded":123}}`)
+					return
+				}
+				gets++
+				if gets == 1 {
+					fmt.Fprint(w, `{"success":true,"data":{"enabled":true,"stats":{"checked_in_today":false}}}`)
+					return
+				}
+				w.Header().Set("Retry-After", "180")
+				w.WriteHeader(status)
+				if status == http.StatusForbidden {
+					fmt.Fprint(w, `{"success":false,"message":"turnstile challenge"}`)
+				} else {
+					fmt.Fprint(w, `{"success":false,"message":"rate limited"}`)
+				}
+			}))
+			defer server.Close()
+			s := testSession(server.URL, provider.Credentials{"user_id": []byte("5"), "access_token": []byte("token")})
+			res, err := New(server.Client()).CheckIn(context.Background(), s)
+			var retry interface{ RetryAfterDuration() time.Duration }
+			if res.Succeeded || gets != 2 || !errors.As(err, &retry) || retry.RetryAfterDuration() != 180*time.Second || errors.Is(err, provider.ErrChallengeRequired) != (status == http.StatusForbidden) {
+				t.Fatalf("lost verification error: result=%+v gets=%d err=%v", res, gets, err)
 			}
 		})
 	}

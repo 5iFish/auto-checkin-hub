@@ -170,6 +170,19 @@ func responseURLMatches(actual, configured string) bool {
 	return strings.TrimRight(a.Path, "/") == strings.TrimRight(c.Path, "/")
 }
 
+func payloadValues(payload map[string]any, key string) []any {
+	values := make([]any, 0, 2)
+	if value, ok := payload[key]; ok {
+		values = append(values, value)
+	}
+	if data, ok := payload["data"].(map[string]any); ok {
+		if value, ok := data[key]; ok {
+			values = append(values, value)
+		}
+	}
+	return values
+}
+
 func matchedConfiguredSuccess(payload map[string]any, key string) bool {
 	if val, ok := lookupNested(payload, key); ok {
 		if b, ok := val.(bool); ok {
@@ -253,7 +266,7 @@ func hasCheckInPayloadSemantics(payload map[string]any) bool {
 func hasExplicitCheckedInFalse(payload map[string]any) bool {
 	keys := []string{"checked_in_today", "checked_in", "is_checked_in", "signed_today"}
 	for _, k := range keys {
-		if v, ok := lookupNestedWithStats(payload, k); ok {
+		for _, v := range append(payloadValues(payload, k), statsValues(payload, k)...) {
 			if isExplicitFalseValue(v) {
 				return true
 			}
@@ -274,21 +287,24 @@ func hasExplicitCheckedInTodayTrue(payload map[string]any) bool {
 	return false
 }
 
+func statsValues(payload map[string]any, key string) []any {
+	var values []any
+	for _, raw := range payloadValues(payload, "stats") {
+		if stats, ok := raw.(map[string]any); ok {
+			if value, ok := stats[key]; ok {
+				values = append(values, value)
+			}
+		}
+	}
+	return values
+}
+
 func lookupNestedWithStats(obj map[string]any, key string) (any, bool) {
 	if v, ok := lookupNested(obj, key); ok {
 		return v, true
 	}
-	if stats, ok := obj["stats"].(map[string]any); ok {
-		if v, ok := stats[key]; ok {
-			return v, true
-		}
-	}
-	if data, ok := obj["data"].(map[string]any); ok {
-		if stats, ok := data["stats"].(map[string]any); ok {
-			if v, ok := stats[key]; ok {
-				return v, true
-			}
-		}
+	if values := statsValues(obj, key); len(values) > 0 {
+		return values[0], true
 	}
 	return nil, false
 }
@@ -395,41 +411,42 @@ func hasNonEmptyErrorValue(v any) bool {
 }
 
 func hasExplicitFailurePayload(payload map[string]any) bool {
-	for _, k := range []string{"success", "succeeded", "ok"} {
-		if v, ok := lookupNested(payload, k); ok && isExplicitFalseValue(v) {
-			return true
-		}
-	}
-	for _, k := range []string{"code", "errcode"} {
-		if v, ok := lookupNested(payload, k); ok && v != nil {
-			if n, ok := asInt(v); ok && n != 0 && n != 200 {
+	for _, key := range []string{"success", "succeeded", "ok"} {
+		for _, value := range payloadValues(payload, key) {
+			if isExplicitFalseValue(value) {
 				return true
 			}
-			if s, ok := v.(string); ok {
-				trimmed := strings.TrimSpace(s)
-				if trimmed != "" && trimmed != "0" && trimmed != "200" {
+		}
+	}
+	for _, key := range []string{"code", "errcode"} {
+		for _, value := range payloadValues(payload, key) {
+			if n, ok := asInt(value); ok && n != 0 && n != 200 {
+				return true
+			}
+			if text, ok := value.(string); ok {
+				text = strings.TrimSpace(text)
+				if text != "" && text != "0" && text != "200" {
 					return true
 				}
 			}
 		}
 	}
-	for _, k := range []string{"error", "err"} {
-		if v, ok := lookupNested(payload, k); ok && hasNonEmptyErrorValue(v) {
-			return true
-		}
-	}
-	if v, ok := lookupNested(payload, "status"); ok {
-		if s, ok := v.(string); ok {
-			lower := strings.ToLower(strings.TrimSpace(s))
-			if lower == "error" || lower == "fail" || lower == "failed" || lower == "rejected" || lower == "denied" {
+	for _, key := range []string{"error", "err"} {
+		for _, value := range payloadValues(payload, key) {
+			if hasNonEmptyErrorValue(value) {
 				return true
 			}
 		}
 	}
-	if hasNetworkFailureOrBlockedMessage(strings.ToLower(extractPayloadMessage(payload))) {
-		return true
+	for _, value := range payloadValues(payload, "status") {
+		if text, ok := value.(string); ok {
+			switch strings.ToLower(strings.TrimSpace(text)) {
+			case "error", "fail", "failed", "rejected", "denied":
+				return true
+			}
+		}
 	}
-	return false
+	return hasNetworkFailureOrBlockedMessage(strings.ToLower(extractPayloadMessage(payload)))
 }
 
 func hasExplicitSuccessPayload(payload map[string]any, pathRelevant bool) bool {
@@ -513,7 +530,7 @@ func hasPositiveReward(payload map[string]any) bool {
 func extractPayloadMessage(payload map[string]any) string {
 	var parts []string
 	for _, k := range []string{"message", "msg", "detail"} {
-		if v, ok := lookupNested(payload, k); ok {
+		for _, v := range payloadValues(payload, k) {
 			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
 				parts = append(parts, strings.TrimSpace(s))
 			}
@@ -564,16 +581,25 @@ func EvaluateDOMTransition(before, after *DOMSnapshot, actionExecuted bool, allo
 		}
 	}
 
-	// Mode 2A: Explicitly configured optional CSS selectors take priority.
-	if after.AlreadySelectorMatched {
-		return provider.CheckInOutcomeAlreadyCheckedIn, "matched configured already_selector on authorized page", true
+	// Failure text in this capture always outranks selectors and disabled buttons.
+	if domHasFailureState(after) {
+		return "", "", false
 	}
-	beforeSuccessMatched := before != nil && before.SuccessSelectorMatched
-	if actionExecuted && !beforeSuccessMatched && after.SuccessSelectorMatched {
-		return provider.CheckInOutcomeSucceeded, "matched configured success_selector after check-in action", true
-	}
-	if !actionExecuted && before != nil && before.AlreadySelectorMatched {
+	// Mode 2A: selector evidence needs the expected transition. An already
+	// visible selector cannot prove a post-action check-in.
+	if !actionExecuted && after.AlreadySelectorMatched {
 		return provider.CheckInOutcomeAlreadyCheckedIn, "matched configured already_selector on initial page", true
+	}
+	if actionExecuted {
+		if !isLaterDOMSnapshot(before, after) {
+			return "", "", false
+		}
+		if after.AlreadySelectorMatched && !before.AlreadySelectorMatched {
+			return provider.CheckInOutcomeAlreadyCheckedIn, "configured already_selector appeared after check-in action", true
+		}
+		if !before.SuccessSelectorMatched && after.SuccessSelectorMatched {
+			return provider.CheckInOutcomeSucceeded, "matched configured success_selector after check-in action", true
+		}
 	}
 
 	// Mode 2B: Strict before/after DOM state transition analysis.
@@ -589,10 +615,7 @@ func EvaluateDOMTransition(before, after *DOMSnapshot, actionExecuted bool, allo
 		return "", "", false
 	}
 
-	var beforeState domCheckInAnalysis
-	if before != nil {
-		beforeState = analyzeDOMCheckInState(before)
-	}
+	beforeState := analyzeDOMCheckInState(before)
 
 	newSuccess := diffStringSet(afterState.successSignals, beforeState.successSignals)
 	if len(newSuccess) > 0 {
@@ -604,7 +627,7 @@ func EvaluateDOMTransition(before, after *DOMSnapshot, actionExecuted bool, allo
 	// checked-in/disabled button or already-checked-in status appeared after click.
 	newDoneButtons := diffStringSet(afterState.doneButtonKeys, beforeState.doneButtonKeys)
 	newAlready := diffStringSet(afterState.alreadySignals, beforeState.alreadySignals)
-	samePage := before == nil || before.URL == "" || sameDOMPath(before.URL, after.URL)
+	samePage := sameDOMPath(before.URL, after.URL)
 	if samePage && len(beforeState.actionableButtons) > 0 && len(beforeState.doneButtons) == 0 && len(beforeState.alreadySignals) == 0 &&
 		len(afterState.actionableButtons) == 0 && (len(newDoneButtons) > 0 || len(newAlready) > 0) {
 		return provider.CheckInOutcomeSucceeded, "check-in button transitioned from actionable to checked-in/disabled state", true
@@ -626,6 +649,19 @@ type domCheckInAnalysis struct {
 }
 
 var domDatePattern = regexp.MustCompile(`\b(20\d{2})[-/.](0?[1-9]|1[0-2])[-/.](0?[1-9]|[12]\d|3[01])\b`)
+
+func domHasFailureState(dom *DOMSnapshot) bool {
+	if dom == nil {
+		return false
+	}
+	for _, rawLine := range strings.Split(dom.BodyText, "\n") {
+		line := normalizeMatchText(rawLine)
+		if line != "" && !containsHistoricalDate(line, dom.CapturedAt, dom.Timezone) && hasNetworkFailureOrBlockedMessage(line) {
+			return true
+		}
+	}
+	return false
+}
 
 func analyzeDOMCheckInState(dom *DOMSnapshot) domCheckInAnalysis {
 	out := domCheckInAnalysis{
@@ -652,18 +688,13 @@ func analyzeDOMCheckInState(dom *DOMSnapshot) domCheckInAnalysis {
 		if !isButtonRole && !isExplicitActionLink {
 			continue
 		}
-		if isDoneButtonLabel(name) {
+		if isDoneButtonLabel(name) && !containsHistoricalDate(name, now, dom.Timezone) {
 			out.doneButtons = append(out.doneButtons, ref.ID)
 			out.doneButtonKeys[name+"|done"] = true
 			continue
 		}
-		if isCheckInButtonLabel(name) {
-			if ref.Disabled {
-				out.doneButtons = append(out.doneButtons, ref.ID)
-				out.doneButtonKeys[name+"|disabled"] = true
-			} else {
-				out.actionableButtons = append(out.actionableButtons, ref.ID)
-			}
+		if isCheckInButtonLabel(name) && !ref.Disabled {
+			out.actionableButtons = append(out.actionableButtons, ref.ID)
 		}
 	}
 
@@ -724,6 +755,10 @@ func containsHistoricalDate(line string, now time.Time, tz string) bool {
 	return false
 }
 
+func isLaterDOMSnapshot(before, after *DOMSnapshot) bool {
+	return before != nil && after != nil && !before.CapturedAt.IsZero() && !after.CapturedAt.IsZero() && after.CapturedAt.After(before.CapturedAt)
+}
+
 func sameDOMPath(a, b string) bool {
 	ua, errA := url.Parse(strings.TrimSpace(a))
 	ub, errB := url.Parse(strings.TrimSpace(b))
@@ -770,11 +805,17 @@ func isNegatedOrInstructionalCheckInLine(line string) bool {
 }
 
 func isDoneButtonLabel(name string) bool {
-	if strings.Contains(name, "未签到") || strings.Contains(name, "尚未") || strings.Contains(name, "失败") || strings.Contains(name, "名额已满") {
-		return false
+	for _, negative := range []string{
+		"未签到", "尚未", "失败", "名额已满",
+		"not checked in", "not yet checked in", "haven't checked in", "have not checked in",
+	} {
+		if strings.Contains(name, negative) {
+			return false
+		}
 	}
 	for _, phrase := range []string{
-		"今日已签到", "今天已签到", "已签到", "已完成签到", "今日已领取", "已领取今日", "已领取奖励",
+		"今日已签到", "今天已签到", "已签到", "已完成签到",
+		"今日已领取", "已领取今日", "已领取奖励",
 		"checked in", "already checked in", "claimed today", "already claimed", "reward claimed",
 	} {
 		if strings.Contains(name, phrase) {
@@ -782,6 +823,25 @@ func isDoneButtonLabel(name string) bool {
 		}
 	}
 	return false
+}
+
+// IsCheckInControl identifies an affirmative action label for quota-only
+// verification. Generic navigation and already-complete controls do not qualify.
+func IsCheckInControl(role, label string) bool {
+	name := normalizeMatchText(label)
+	switch normalizeMatchText(role) {
+	case "button", "":
+	case "link":
+		if !isStrongActionCTA(name) {
+			return false
+		}
+	default:
+		return false
+	}
+	if isDoneButtonLabel(name) || isNegatedOrInstructionalCheckInLine(name) {
+		return false
+	}
+	return isCheckInButtonLabel(name) || name == "claim" || name == "checkin" || name == "claim bonus"
 }
 
 func isCheckInButtonLabel(name string) bool {
