@@ -7,6 +7,7 @@ import (
 
 	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
+	"github.com/5iFish/auto-checkin-hub/internal/storage"
 )
 
 func TestSchedulerStartupCatchupAndDailyDispatch(t *testing.T) {
@@ -59,4 +60,141 @@ func TestSchedulerStartupCatchupAndDailyDispatch(t *testing.T) {
 	if account.PlannedAt == nil || !account.PlannedAt.After(now) {
 		t.Fatalf("next daily plan was not persisted: %+v", account.PlannedAt)
 	}
+}
+
+func TestSchedulerMiddayScheduleNotSkippedByEarlierMorningCheckIn(t *testing.T) {
+	shanghai := mustLocation("Asia/Shanghai")
+
+	t.Run("09:47 manual checkin does not skip 12:30 schedule on 11:00 restart with nil planned_at", func(t *testing.T) {
+		store := testEngineStore(t)
+		ctx := context.Background()
+		id, err := store.CreateAccountWithOptions(ctx, storage.AccountInput{
+			Name: "chatflows", SiteType: "sub2api", BaseURL: "https://ai.chatflowsai.com",
+			Enabled: true, AuthMode: "token", CheckInMode: "browser_action",
+			CheckInAt: "12:30", JitterMinutes: 10, Timezone: "Asia/Shanghai",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		morning := time.Date(2026, 12, 15, 9, 47, 0, 0, shanghai)
+		if err := store.SaveCheckInRecord(ctx, id, storage.CheckInRecord{
+			Status: "already_checked_in", Outcome: "already_checked_in",
+			Message: "already checked in today", CheckedInAt: morning.UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		restartAt := time.Date(2026, 12, 15, 11, 0, 0, 0, shanghai)
+		sched := NewScheduler(store, nil, config.ScheduleConfig{CheckInAt: "09:00", Timezone: "Asia/Shanghai"}, SchedulerOptions{
+			Now: func() time.Time { return restartAt }, Random: noRandom,
+		})
+		if err := sched.initialize(ctx); err != nil {
+			t.Fatal(err)
+		}
+		acct, err := store.GetAccount(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := time.Date(2026, 12, 15, 12, 30, 0, 0, shanghai)
+		if acct.PlannedAt == nil || !acct.PlannedAt.Equal(want.UTC()) {
+			t.Fatalf("expected today's 12:30 CST schedule, got %v (want %v)", acct.PlannedAt, want)
+		}
+	})
+
+	t.Run("09:47 manual checkin still triggers catchup after 12:30 window on 13:00 restart", func(t *testing.T) {
+		for _, withPriorPlan := range []bool{false, true} {
+			name := "nil-planned"
+			if withPriorPlan {
+				name = "existing-planned"
+			}
+			t.Run(name, func(t *testing.T) {
+				store := testEngineStore(t)
+				ctx := context.Background()
+				id, err := store.CreateAccountWithOptions(ctx, storage.AccountInput{
+					Name: "chatflows", SiteType: "sub2api", BaseURL: "https://ai.chatflowsai.com",
+					Enabled: true, AuthMode: "token", CheckInMode: "browser_action",
+					CheckInAt: "12:30", JitterMinutes: 10, Timezone: "Asia/Shanghai",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				morning := time.Date(2026, 12, 15, 9, 47, 0, 0, shanghai)
+				if err := store.SaveCheckInRecord(ctx, id, storage.CheckInRecord{
+					Status: "already_checked_in", Outcome: "already_checked_in",
+					Message: "already checked in today", CheckedInAt: morning.UTC(),
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if withPriorPlan {
+					planned := time.Date(2026, 12, 15, 12, 35, 0, 0, shanghai)
+					if err := store.SetAccountPlannedAt(ctx, id, planned.UTC()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				restartAt := time.Date(2026, 12, 15, 13, 0, 0, 0, shanghai)
+				sched := NewScheduler(store, nil, config.ScheduleConfig{CheckInAt: "09:00", Timezone: "Asia/Shanghai"}, SchedulerOptions{
+					Now: func() time.Time { return restartAt }, Random: noRandom,
+				})
+				if err := sched.initialize(ctx); err != nil {
+					t.Fatal(err)
+				}
+				acct, err := store.GetAccount(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantCatchup := restartAt.Add(2 * time.Minute)
+				if acct.PlannedAt == nil || !acct.PlannedAt.Equal(wantCatchup.UTC()) {
+					t.Fatalf("expected immediate catchup at %v, got %v", wantCatchup, acct.PlannedAt)
+				}
+			})
+		}
+	})
+
+	t.Run("normal 09:00 account completed at 09:05 does not duplicate on 10:00 restart", func(t *testing.T) {
+		for _, withPriorPlan := range []bool{false, true} {
+			name := "nil-planned"
+			if withPriorPlan {
+				name = "jittered-planned-0907"
+			}
+			t.Run(name, func(t *testing.T) {
+				store := testEngineStore(t)
+				ctx := context.Background()
+				id, err := store.CreateAccountWithOptions(ctx, storage.AccountInput{
+					Name: "normal", SiteType: "newapi", BaseURL: "https://normal.test",
+					Enabled: true, AuthMode: "token", CheckInMode: "api",
+					CheckInAt: "09:00", JitterMinutes: 10, Timezone: "Asia/Shanghai",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				doneAt := time.Date(2026, 12, 15, 9, 5, 0, 0, shanghai)
+				if err := store.SaveCheckInRecord(ctx, id, storage.CheckInRecord{
+					Status: "succeeded", Outcome: "succeeded",
+					Message: "ok", CheckedInAt: doneAt.UTC(),
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if withPriorPlan {
+					planned := time.Date(2026, 12, 15, 9, 7, 0, 0, shanghai)
+					if err := store.SetAccountPlannedAt(ctx, id, planned.UTC()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				restartAt := time.Date(2026, 12, 15, 10, 0, 0, 0, shanghai)
+				sched := NewScheduler(store, nil, config.ScheduleConfig{CheckInAt: "09:00", Timezone: "Asia/Shanghai"}, SchedulerOptions{
+					Now: func() time.Time { return restartAt }, Random: noRandom,
+				})
+				if err := sched.initialize(ctx); err != nil {
+					t.Fatal(err)
+				}
+				acct, err := store.GetAccount(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantTomorrow := time.Date(2026, 12, 16, 9, 0, 0, 0, shanghai)
+				if acct.PlannedAt == nil || !acct.PlannedAt.Equal(wantTomorrow.UTC()) {
+					t.Fatalf("expected tomorrow 09:00 CST schedule (no duplicate), got %v want %v", acct.PlannedAt, wantTomorrow)
+				}
+			})
+		}
+	})
 }

@@ -327,6 +327,9 @@ func isAlreadyCheckedInMessage(text string) bool {
 		"今日已签到",
 		"今天已签到",
 		"今天已经签到",
+		"本轮已签到",
+		"本轮已完成签到",
+		"本周期已签到",
 		"请勿重复签到",
 	)
 }

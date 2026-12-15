@@ -309,7 +309,26 @@ func lookupNestedWithStats(obj map[string]any, key string) (any, bool) {
 	return nil, false
 }
 
+var alreadyNetworkPhrases = []string{
+	"already checked in", "already signed in", "already claimed",
+	"今日已签到", "今天已签到", "今天已经签到", "今日已完成签到", "请勿重复签到", "今日已领取", "已领取过",
+	"本轮已签到", "本轮已完成签到", "本轮已领取", "本周期已签到", "本期已签到",
+}
+
+func hasAlreadyNetworkPhrase(lower string) bool {
+	if lower == "" || isNegatedNetworkMessage(lower) {
+		return false
+	}
+	for _, phrase := range alreadyNetworkPhrases {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
 func hasAlreadyCheckedInPayload(payload map[string]any) bool {
+	msg := strings.ToLower(extractPayloadMessage(payload))
 	for _, k := range []string{"already_checked_in", "checked_in_today", "signed_today", "already_claimed"} {
 		if v, ok := lookupNestedWithStats(payload, k); ok {
 			if b, ok := v.(bool); ok && b {
@@ -318,26 +337,16 @@ func hasAlreadyCheckedInPayload(payload map[string]any) bool {
 				if hasPositiveReward(payload) {
 					return false
 				}
+				// A POST check-in response may echo checked_in_today=true/signed_today=true
+				// alongside an explicit success message (without an already phrase).
+				if (k == "checked_in_today" || k == "signed_today") && hasExplicitSuccessMessage(msg) && !hasAlreadyNetworkPhrase(msg) {
+					return false
+				}
 				return true
 			}
 		}
 	}
-	msg := strings.ToLower(extractPayloadMessage(payload))
-	if msg == "" {
-		return false
-	}
-	if isNegatedNetworkMessage(msg) {
-		return false
-	}
-	for _, phrase := range []string{
-		"already checked in", "already signed in", "already claimed",
-		"今日已签到", "今天已签到", "今天已经签到", "今日已完成签到", "请勿重复签到", "今日已领取", "已领取过",
-	} {
-		if strings.Contains(msg, phrase) {
-			return true
-		}
-	}
-	return false
+	return hasAlreadyNetworkPhrase(msg)
 }
 
 func isNegatedNetworkMessage(lower string) bool {
@@ -780,6 +789,7 @@ var successTextPhrases = []string{
 
 var alreadyTextPhrases = []string{
 	"今日已签到", "今天已签到", "今日已完成签到", "您今日已签到", "今天已经签到",
+	"本轮已签到", "本轮已完成签到", "本轮已领取", "本周期已签到", "本期已签到",
 	"今日已领取", "今天已领取", "请勿重复签到", "重复签到",
 	"already checked in", "already signed in today", "already claimed today",
 }
@@ -815,7 +825,7 @@ func isDoneButtonLabel(name string) bool {
 	}
 	for _, phrase := range []string{
 		"今日已签到", "今天已签到", "已签到", "已完成签到",
-		"今日已领取", "已领取今日", "已领取奖励",
+		"今日已领取", "本轮已领取", "已领取今日", "已领取奖励",
 		"checked in", "already checked in", "claimed today", "already claimed", "reward claimed",
 	} {
 		if strings.Contains(name, phrase) {

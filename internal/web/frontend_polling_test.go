@@ -17,12 +17,17 @@ func TestAppJSRunningPollingAndFetchTimeoutBehavior(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	accountFormatJSPath, err := filepath.Abs(filepath.Join("static", "account-format.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	script := `
 const fs = require("fs");
 const vm = require("vm");
 const assert = require("assert");
 
+const accountFormatSrc = fs.readFileSync(process.env.ACCOUNT_FORMAT_JS_PATH, "utf8");
 const src = fs.readFileSync(process.env.APP_JS_PATH, "utf8");
 
 function makeNode(tag) {
@@ -166,6 +171,7 @@ async function runScenario(name, fetchHandler) {
   ctx.setInterval = ctx.window.setInterval;
   ctx.clearInterval = ctx.window.clearInterval;
 
+  vm.runInNewContext(accountFormatSrc, ctx);
   vm.runInNewContext(src, ctx);
   const flushMicrotasks = async () => {
     for (let i = 0; i < 40; i++) await Promise.resolve();
@@ -236,7 +242,9 @@ async function runScenario(name, fetchHandler) {
   assert.strictEqual(s1.intervals.size, 0, "elapsed interval must stop after all runs finish");
   assert.ok(s1.getNode("#accounts-message").textContent.includes("签到完成"), "expected completion message, got: " + s1.getNode("#accounts-message").textContent);
   const badgeAfter = list1.querySelector('[data-account-status="7"]');
-  assert.strictEqual(badgeAfter.textContent, "succeeded");
+  assert.strictEqual(badgeAfter.textContent, "签到成功");
+  assert.strictEqual(badgeAfter.title, "succeeded");
+  assert.ok(badgeAfter.className.includes("is-good"), "expected PR #14 is-good class, got: " + badgeAfter.className);
 
   // Scenario 2: #run-all triggers optimistic running state, survives a transient fetch timeout
   // via AbortController backoff, and recovers on subsequent poll.
@@ -351,6 +359,14 @@ async function runScenario(name, fetchHandler) {
   assert.match(message.textContent, /今日已签 1 个/, "report already checked in separately");
   assert.match(message.textContent, /异常 1 个/, "retain failed jobs from previous polls");
   assert.ok(!s3.timers.some((t) => !t.cancelled), "idle after all jobs reach terminal status");
+  const s3Badge1 = s3.getNode("#accounts-list").querySelector('[data-account-status="1"]');
+  const s3Badge2 = s3.getNode("#accounts-list").querySelector('[data-account-status="2"]');
+  assert.strictEqual(s3Badge1.textContent, "签到失败");
+  assert.strictEqual(s3Badge1.title, "failed");
+  assert.ok(s3Badge1.className.includes("is-error"), "expected is-error class on failed badge");
+  assert.strictEqual(s3Badge2.textContent, "今日已签");
+  assert.strictEqual(s3Badge2.title, "already_checked_in");
+  assert.ok(s3Badge2.className.includes("is-already"), "expected is-already class on already_checked_in badge");
 
   console.log("FRONTEND_POLLING_TESTS_OK");
 })().catch((err) => {
@@ -360,7 +376,7 @@ async function runScenario(name, fetchHandler) {
 `
 
 	cmd := exec.Command(nodeBin, "-e", script)
-	cmd.Env = append(cmd.Environ(), "APP_JS_PATH="+appJSPath)
+	cmd.Env = append(cmd.Environ(), "APP_JS_PATH="+appJSPath, "ACCOUNT_FORMAT_JS_PATH="+accountFormatJSPath)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("frontend app.js polling test failed: %v\noutput:\n%s", err, string(out))

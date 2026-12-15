@@ -966,7 +966,7 @@
       const reward = job?.reward ? `，奖励：${job.reward}` : "";
       if (status === "succeeded") return `${name}签到完成：${job?.message || "成功"}${reward}${ev}`;
       if (status === "already_checked_in") return `${name}今日已签：${job?.message || "今天已签到"}${reward}${ev}`;
-      return `${name}签到状态：${status}。${job?.error || job?.message || acc?.last_error || ""}`;
+      return `${name}签到状态：${accountStatusMeta(status).label}。${job?.error || job?.message || acc?.last_error || ""}`;
     }
     const statuses = completedJobs.map(({ job, acc }) => job?.status || acc?.status);
     const ok = statuses.filter((status) => status === "succeeded").length;

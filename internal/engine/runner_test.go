@@ -71,6 +71,12 @@ func TestRunnerRecoversStaleRunningAccountsOnStartup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	priorCheckIn := time.Date(2026, 12, 14, 12, 30, 0, 0, time.UTC)
+	if err := store.SaveCheckInRecord(context.Background(), runningID, storage.CheckInRecord{
+		Status: "succeeded", Outcome: "succeeded", Message: "yesterday", CheckedInAt: priorCheckIn,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.SetAccountStatus(context.Background(), runningID, "running", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -87,6 +93,16 @@ func TestRunnerRecoversStaleRunningAccountsOnStartup(t *testing.T) {
 	}
 	if recovered.Status != "failed" || recovered.LastError != staleRunningRecoveryReason {
 		t.Fatalf("stale running account not recovered: %+v", recovered)
+	}
+	if recovered.LastCheckInAt == nil || !recovered.LastCheckInAt.Equal(priorCheckIn) {
+		t.Fatalf("stale running recovery must NOT overwrite last_checkin_at: got %v want %v", recovered.LastCheckInAt, priorCheckIn)
+	}
+	if recovered.LastAttemptAt == nil || !recovered.LastAttemptAt.After(priorCheckIn) {
+		t.Fatalf("stale running recovery must update last_attempt_at: got %v", recovered.LastAttemptAt)
+	}
+	logs, err := store.RecentCheckInLogs(context.Background(), runningID, time.Now())
+	if err != nil || len(logs) == 0 || logs[0].Status != "failed" || logs[0].Outcome != "failed" || logs[0].Message != staleRunningRecoveryReason {
+		t.Fatalf("expected failed recovery log recorded, got logs=%+v err=%v", logs, err)
 	}
 
 	untouched, err := store.GetAccount(context.Background(), succeededID)
