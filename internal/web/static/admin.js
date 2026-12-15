@@ -29,7 +29,7 @@
     const node = el('button', label, `button button-quiet${extraClass ? ` ${extraClass}` : ''}`); node.type = 'button';
     node.addEventListener('click', () => {
       const pending = callback();
-      if (pending && typeof pending.then === 'function') {
+      if (pending && typeof pending.then === 'function' && !document.querySelector('dialog[open]')) {
         node.disabled = true;
         pending.finally(() => { node.disabled = false; });
       }
@@ -40,7 +40,9 @@
     const spec = resources[kind]; const list = document.querySelector(`#${kind}-list`);
     const message = document.querySelector(`#${kind}-message`);
     try {
-      const data = await api(spec.path); list.replaceChildren(); message.textContent = '';
+      const data = await api(spec.path);
+      const restore = consoleDialogs.rememberListFocus(list, document.querySelector(`[data-add="${kind}"]`));
+      list.replaceChildren(); message.textContent = '';
       for (const item of data[spec.key] || []) {
         const card = el('article', undefined, 'account-card account-card--split resource-card');
         const main = el('div', undefined, 'account-main');
@@ -67,13 +69,17 @@
           catch (error) { message.textContent = error.message; }
         }, 'button-soft'));
         actions.append(action('编辑', () => edit(kind, item)), action('删除', async () => {
-          if (!window.confirm(`删除${spec.title}“${item.name}”？`)) return;
+          if (!await consoleDialogs.confirmDelete(spec.title, `将永久删除“${item.name}”及其配置。此操作无法撤销。`)) return;
           try { await api(`${spec.path}/${item.id}`, { method: 'DELETE' }); await load(kind); }
           catch (error) { message.textContent = error.message; }
         }, 'danger-button'));
+        actions.querySelectorAll('button').forEach((button, index) => {
+          button.dataset.focusKey = `${kind}-${item.id}-${index}`;
+        });
         card.append(main, actions); list.append(card);
       }
       if (!list.children.length) list.append(el('p', `暂无${spec.title}，点击上方按钮添加。`, 'empty-state'));
+      restore();
     } catch (error) { message.textContent = error.message; }
   }
   function field(name, label, value = '', type = 'text', options = null) {
@@ -85,13 +91,19 @@
     if (type === 'checkbox') input.checked = Boolean(value); else input.value = value ?? '';
     if (type === 'password') input.autocomplete = 'new-password';
     if (type === 'number') { input.step = '1'; input.min = '0'; }
-    wrap.append(input); fields.append(wrap); return input;
+    if (type === 'checkbox') {
+      wrap.className = 'checkbox-field';
+      wrap.prepend(input);
+    } else wrap.append(input);
+    fields.append(wrap); return input;
   }
   function edit(kind, item = {}) {
     editing = { kind, item }; fields.replaceChildren();
     document.querySelector('#resource-title').textContent = `${item.id ? '编辑' : '添加'}${resources[kind].title}`;
     document.querySelector('#resource-message').textContent = '';
-    field('name', '名称', item.name).required = true;
+    const name = field('name', '名称', item.name);
+    name.required = true;
+    name.autofocus = true;
     field('enabled', '启用', item.enabled ?? true, 'checkbox');
     if (kind === 'llm') {
       field('base_url', 'OpenAI 兼容 API Base URL', item.config?.base_url, 'url').required = true;
@@ -127,7 +139,7 @@
       };
       type.addEventListener('change', channelFields); channelFields();
     }
-    dialog.showModal();
+    consoleDialogs.open(dialog);
   }
   form.addEventListener('submit', async (event) => {
     event.preventDefault(); const { kind, item } = editing; const spec = resources[kind];
@@ -140,10 +152,16 @@
       for (const name of ['chat_id', 'api_base_url', 'hmac_header']) if (val(name)) data.config[name] = val(name);
       for (const name of ['bot_token', 'webhook_url', 'signing_secret', 'hmac_secret', 'headers_json']) if (val(name)) data.secrets[name] = val(name);
     }
-    const submit = form.querySelector('[type=submit]'); submit.disabled = true;
-    try { await api(`${spec.path}${item.id ? `/${item.id}` : ''}`, { method: item.id ? 'PUT' : 'POST', body: JSON.stringify(data) }); form.reset(); dialog.close(); await load(kind); }
-    catch (error) { document.querySelector('#resource-message').textContent = error.message; }
-    finally { submit.disabled = false; }
+    const current = consoleDialogs.busy(form, true);
+    try {
+      await api(`${spec.path}${item.id ? `/${item.id}` : ''}`, { method: item.id ? 'PUT' : 'POST', body: JSON.stringify(data) });
+      if (current()) dialog.close();
+      await load(kind);
+    } catch (error) {
+      if (current()) consoleDialogs.saveError(form, error.message);
+    } finally {
+      if (current()) consoleDialogs.busy(form, false);
+    }
   });
   async function traces() {
     const id = document.querySelector('#traces-filter').elements.account_id.value;
@@ -177,7 +195,6 @@
     } catch (error) { message.textContent = error.message; }
   }
   document.querySelector('#traces-filter').addEventListener('submit', (event) => { event.preventDefault(); traces(); });
-  document.querySelector('#resource-close').addEventListener('click', () => { form.reset(); dialog.close(); });
   document.querySelectorAll('[data-add]').forEach((node) => node.addEventListener('click', () => edit(node.dataset.add)));
   document.querySelectorAll('[data-tab]').forEach((node) => node.addEventListener('click', () => {
     document.querySelectorAll('.tab-panel').forEach((panel) => { panel.hidden = panel.id !== node.dataset.tab; });

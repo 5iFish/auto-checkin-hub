@@ -28,6 +28,7 @@ const vm = require("vm");
 const assert = require("assert");
 
 const accountFormatSrc = fs.readFileSync(process.env.ACCOUNT_FORMAT_JS_PATH, "utf8");
+const dialogsSrc = fs.readFileSync(require("path").join(require("path").dirname(process.env.APP_JS_PATH), "dialogs.js"), "utf8");
 const src = fs.readFileSync(process.env.APP_JS_PATH, "utf8");
 
 function makeNode(tag) {
@@ -61,6 +62,8 @@ function makeNode(tag) {
     }),
     setAttribute(k, v) { this.attrs.set(k, String(v)); },
     getAttribute(k) { return this.attrs.get(k) || null; },
+    contains(other) { return other === this || this.children.some(child => child.contains(other)); },
+    prepend(...items) { this.children.unshift(...items); },
     append(...items) {
       for (const item of items) {
         if (item && typeof item === "object") this.children.push(item);
@@ -134,6 +137,7 @@ async function runScenario(name, fetchHandler) {
       removeItem: (k) => storage.delete(k),
     },
     document: {
+      documentElement: makeNode("html"),
       querySelector: getNode,
       querySelectorAll: () => [],
       createElement: (tag) => makeNode(tag),
@@ -172,6 +176,7 @@ async function runScenario(name, fetchHandler) {
   ctx.clearInterval = ctx.window.clearInterval;
 
   vm.runInNewContext(accountFormatSrc, ctx);
+  vm.runInNewContext(dialogsSrc, ctx);
   vm.runInNewContext(src, ctx);
   const flushMicrotasks = async () => {
     for (let i = 0; i < 40; i++) await Promise.resolve();
