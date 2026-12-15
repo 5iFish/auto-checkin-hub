@@ -24,9 +24,15 @@
     node.className = className;
     return node;
   }
-  function action(label, callback) {
-    const node = el('button', label, 'button button-quiet'); node.type = 'button';
-    node.addEventListener('click', async () => { node.disabled = true; try { await callback(); } finally { node.disabled = false; } });
+  function action(label, callback, extraClass = '') {
+    const node = el('button', label, `button button-quiet${extraClass ? ` ${extraClass}` : ''}`); node.type = 'button';
+    node.addEventListener('click', () => {
+      const pending = callback();
+      if (pending && typeof pending.then === 'function') {
+        node.disabled = true;
+        pending.finally(() => { node.disabled = false; });
+      }
+    });
     return node;
   }
   async function load(kind) {
@@ -35,24 +41,36 @@
     try {
       const data = await api(spec.path); list.replaceChildren(); message.textContent = '';
       for (const item of data[spec.key] || []) {
-        const card = el('article', undefined, 'account-card');
-        card.append(el('h3', `${item.name} · ${item.enabled ? '已启用' : '已停用'}`));
+        const card = el('article', undefined, 'account-card account-card--split resource-card');
+        const main = el('div', undefined, 'account-main');
+        const heading = el('div', undefined, 'account-card-heading');
+        const titleGroup = el('div', undefined, 'account-title-group');
+        titleGroup.append(el('h3', item.name));
+        const badges = el('div', undefined, 'resource-badges');
+        badges.append(el('span', item.enabled ? '已启用' : '已停用', `account-status ${item.enabled ? 'is-good' : 'is-muted'}`));
+        if (kind === 'proxies' && !item.healthy) {
+          badges.append(el('span', '连接异常', 'account-status is-error'));
+        }
+        heading.append(titleGroup, badges);
         const detail = kind === 'llm' ? `模型 ${item.config?.model || '未配置'} · ${item.config?.base_url || '未配置'} · 优先级 ${item.priority}`
           : kind === 'proxies' ? `${item.url} · ${item.bound_accounts?.length ? `绑定账号 ${item.bound_accounts.join('、')}` : item.account_id ? `账号 #${item.account_id}` : '未绑定账号'} · 优先级 ${item.priority} · ${item.healthy ? '可用' : '连接失败，请检查'}（失败 ${item.failure_count} 次）`
             : `${item.type} · 敏感配置仅显示已配置状态`;
-        card.append(el('p', detail, 'account-facts'));
-        const actions = el('div', undefined, 'account-actions');
-        actions.append(action('编辑', () => edit(kind, item)), action('删除', async () => {
-          if (!window.confirm(`删除${spec.title}“${item.name}”？`)) return;
-          try { await api(`${spec.path}/${item.id}`, { method: 'DELETE' }); await load(kind); }
-          catch (error) { message.textContent = error.message; }
-        }));
+        main.append(heading, el('p', detail, 'account-facts'));
+
+        const actions = el('div', undefined, 'account-actions account-actions--inline');
+        actions.setAttribute('role', 'group');
+        actions.setAttribute('aria-label', `${item.name} 操作`);
         if (kind !== 'proxies') actions.append(action(kind === 'llm' ? '视觉自检' : '测试推送', async () => {
           message.textContent = '测试中…';
           try { await api(`${spec.path}/${item.id}/test`, { method: 'POST' }); message.textContent = kind === 'llm' ? '连通性及双图视觉自检通过。' : '测试通知已发送。'; }
           catch (error) { message.textContent = error.message; }
-        }));
-        card.append(actions); list.append(card);
+        }, 'button-soft'));
+        actions.append(action('编辑', () => edit(kind, item)), action('删除', async () => {
+          if (!window.confirm(`删除${spec.title}“${item.name}”？`)) return;
+          try { await api(`${spec.path}/${item.id}`, { method: 'DELETE' }); await load(kind); }
+          catch (error) { message.textContent = error.message; }
+        }, 'danger-button'));
+        card.append(main, actions); list.append(card);
       }
       if (!list.children.length) list.append(el('p', `暂无${spec.title}，点击上方按钮添加。`, 'empty-state'));
     } catch (error) { message.textContent = error.message; }
