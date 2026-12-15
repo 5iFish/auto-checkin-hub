@@ -134,7 +134,20 @@
       list.replaceChildren(); message.textContent = '';
       for (const trace of data.challenge_traces || []) {
         const meta = trace.metadata || {}; const card = el('details', undefined, 'account-card');
-        card.append(el('summary', `${new Date(trace.created_at).toLocaleString()} · 账号 #${trace.account_id || '已删除'} · ${trace.challenge_type} · 步骤 ${meta.step ?? '—'} / ${meta.action || '—'} · ${trace.status} · ${meta.duration_ms ?? 0} ms`));
+        const parts = [
+          new Date(trace.created_at).toLocaleString(),
+          `账号 #${trace.account_id || '已删除'}`,
+          trace.challenge_type,
+          `步骤 ${meta.step ?? '—'} / ${meta.action || '—'}`,
+          trace.status,
+        ];
+        if (meta.engine) parts.push(`引擎 ${meta.engine}`);
+        if (meta.evidence_level) parts.push(`证据 ${meta.evidence_level}`);
+        parts.push(`${meta.duration_ms ?? 0} ms`);
+        card.append(el('summary', parts.join(' · ')));
+        if (meta.evidence_summary) {
+          card.append(el('p', `证据摘要（脱敏）：${meta.evidence_summary}`, 'trace-evidence'));
+        }
         card.append(el('pre', JSON.stringify(meta, null, 2), 'history-content'));
         if (trace.screenshot_data_url?.startsWith('data:image/png;base64,')) {
           const image = document.createElement('img'); image.src = trace.screenshot_data_url; image.alt = '当前步骤的脱敏截图'; image.className = 'audit-image'; image.loading = 'lazy'; card.append(image);

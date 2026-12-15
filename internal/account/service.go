@@ -20,17 +20,18 @@ import (
 var ErrInvalidAccount = errors.New("invalid account")
 
 type Input struct {
-	Name          string            `json:"name"`
-	SiteType      provider.SiteType `json:"site_type"`
-	BaseURL       string            `json:"base_url"`
-	Enabled       *bool             `json:"enabled,omitempty"`
-	AuthMode      string            `json:"auth_mode"`
-	CheckInMode   string            `json:"checkin_mode"`
-	CheckInAt     string            `json:"checkin_at"`
-	JitterMinutes int               `json:"jitter_minutes"`
-	Timezone      string            `json:"timezone"`
-	ProxyID       int64             `json:"proxy_id"`
-	Credentials   map[string]string `json:"credentials,omitempty"`
+	Name                    string            `json:"name"`
+	SiteType                provider.SiteType `json:"site_type"`
+	BaseURL                 string            `json:"base_url"`
+	Enabled                 *bool             `json:"enabled,omitempty"`
+	AuthMode                string            `json:"auth_mode"`
+	CheckInMode             string            `json:"checkin_mode"`
+	CheckInAt               string            `json:"checkin_at"`
+	JitterMinutes           int               `json:"jitter_minutes"`
+	Timezone                string            `json:"timezone"`
+	ProxyID                 int64             `json:"proxy_id"`
+	Credentials             map[string]string `json:"credentials,omitempty"`
+	ClearPageCheckInFields  []string          `json:"clear_page_checkin_fields,omitempty"`
 }
 
 type Cache struct {
@@ -43,11 +44,16 @@ type Cache struct {
 
 type Summary struct {
 	storage.Account
-	OAuthProvider string                   `json:"oauth_provider,omitempty"`
-	Profile       *provider.AccountProfile `json:"profile,omitempty"`
-	Usage         *provider.UsageSnapshot  `json:"usage,omitempty"`
-	UsageStats    *provider.UsageStats     `json:"usage_stats,omitempty"`
-	Models        []string                 `json:"models,omitempty"`
+	OAuthProvider             string                   `json:"oauth_provider,omitempty"`
+	CheckInPagePath           string                   `json:"checkin_page_path,omitempty"`
+	CheckInResponseURL        string                   `json:"checkin_response_url,omitempty"`
+	CheckInResponseSuccessKey string                   `json:"checkin_response_success_key,omitempty"`
+	CheckInSuccessSelector    string                   `json:"checkin_success_selector,omitempty"`
+	CheckInAlreadySelector    string                   `json:"checkin_already_selector,omitempty"`
+	Profile                   *provider.AccountProfile `json:"profile,omitempty"`
+	Usage                     *provider.UsageSnapshot  `json:"usage,omitempty"`
+	UsageStats                *provider.UsageStats     `json:"usage_stats,omitempty"`
+	Models                    []string                 `json:"models,omitempty"`
 }
 
 type Service struct {
@@ -85,6 +91,7 @@ func (s *Service) List(ctx context.Context) ([]Summary, error) {
 				item.OAuthProvider = strings.ToLower(strings.TrimSpace(string(rec.Value)))
 			}
 		}
+		populatePageCheckInSummary(ctx, s.store, a.ID, &item)
 		var cache Cache
 		if _, ok, err := s.store.GetUsageCache(ctx, a.ID, &cache); err != nil {
 			return nil, err
@@ -101,6 +108,12 @@ func (s *Service) List(ctx context.Context) ([]Summary, error) {
 
 func (s *Service) Create(ctx context.Context, in Input) (storage.Account, error) {
 	in = s.defaults(in)
+	if in.CheckInMode == "browser_action" && strings.TrimSpace(in.Credentials["checkin_page_path"]) == "" {
+		if in.Credentials == nil {
+			in.Credentials = map[string]string{}
+		}
+		in.Credentials["checkin_page_path"] = defaultPageCheckInPath(in.SiteType)
+	}
 	if err := s.validate(ctx, in); err != nil {
 		return storage.Account{}, err
 	}
@@ -152,6 +165,19 @@ func (s *Service) Update(ctx context.Context, id int64, in Input) (storage.Accou
 			validation.Credentials[name] = value
 		}
 	}
+	for _, key := range in.ClearPageCheckInFields {
+		if clearablePageCheckInKeys[key] {
+			delete(validation.Credentials, key)
+		}
+	}
+	if in.CheckInMode == "browser_action" && strings.TrimSpace(validation.Credentials["checkin_page_path"]) == "" {
+		defPath := defaultPageCheckInPath(in.SiteType)
+		validation.Credentials["checkin_page_path"] = defPath
+		if in.Credentials == nil {
+			in.Credentials = map[string]string{}
+		}
+		in.Credentials["checkin_page_path"] = defPath
+	}
 	if err := s.validate(ctx, validation); err != nil {
 		return storage.Account{}, err
 	}
@@ -164,6 +190,17 @@ func (s *Service) Update(ctx context.Context, id int64, in Input) (storage.Accou
 		return storage.Account{}, err
 	}
 	secrets := cleanCredentials(in.Credentials)
+	for _, key := range in.ClearPageCheckInFields {
+		if !clearablePageCheckInKeys[key] {
+			continue
+		}
+		if _, set := secrets[key]; set {
+			continue
+		}
+		if _, exists := old[key]; exists {
+			secrets[key] = []byte{}
+		}
+	}
 	if len(secrets) > 0 {
 		expected := make(map[string]uint64, len(secrets))
 		for name := range secrets {
@@ -351,6 +388,13 @@ func (s *Service) defaults(in Input) Input {
 	return in
 }
 
+func defaultPageCheckInPath(site provider.SiteType) string {
+	if site == provider.SiteSub2API {
+		return "/dashboard"
+	}
+	return "/console"
+}
+
 func (s *Service) ApplySchedule(ctx context.Context, schedule config.ScheduleConfig) error {
 	s.mu.Lock()
 	s.defaultSchedule = schedule
@@ -410,13 +454,13 @@ func (s *Service) validate(ctx context.Context, in Input) error {
 	if in.AuthMode != "token" && in.AuthMode != "password" && in.AuthMode != "cookie" && in.AuthMode != "oauth" {
 		return ErrInvalidAccount
 	}
+	if err := validatePageCheckInFields(in.BaseURL, in.Credentials); err != nil {
+		return err
+	}
 	if in.SiteType == provider.SiteSub2API {
 		for _, key := range []string{"checkin_path", "checkin_page_path"} {
-			if path := in.Credentials[key]; path != "" {
-				u, err := url.Parse(path)
-				if err != nil || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.ContainsAny(path, "\\\r\n") || u.Host != "" || u.Fragment != "" || strings.Contains(u.Path, "..") || strings.Contains(u.Path, "\\") || strings.HasPrefix(u.Path, "//") {
-					return errors.New("invalid check-in path")
-				}
+			if path := strings.TrimSpace(in.Credentials[key]); path != "" && !validRelativePath(path) {
+				return errors.New("invalid check-in path")
 			}
 		}
 		if in.AuthMode == "token" && strings.TrimSpace(in.Credentials["refresh_token"]) != "" {
@@ -427,6 +471,75 @@ func (s *Service) validate(ctx context.Context, in Input) error {
 		}
 	}
 	return validateSecrets(in.AuthMode, in.Credentials)
+}
+
+var clearablePageCheckInKeys = map[string]bool{
+	"checkin_response_url":         true,
+	"checkin_response_success_key": true,
+	"checkin_success_selector":     true,
+	"checkin_already_selector":     true,
+	"checkin_path":                 true,
+	"challenge_success_selector":   true,
+}
+
+func populatePageCheckInSummary(ctx context.Context, store *storage.Store, accountID int64, item *Summary) {
+	read := func(key string) string {
+		if rec, err := store.GetCredential(ctx, accountID, key); err == nil {
+			return strings.TrimSpace(string(rec.Value))
+		}
+		return ""
+	}
+	item.CheckInPagePath = read("checkin_page_path")
+	item.CheckInResponseURL = read("checkin_response_url")
+	if item.CheckInResponseURL == "" && item.CheckInMode == "browser_action" {
+		item.CheckInResponseURL = read("checkin_path")
+	}
+	item.CheckInResponseSuccessKey = read("checkin_response_success_key")
+	item.CheckInSuccessSelector = read("checkin_success_selector")
+	if item.CheckInSuccessSelector == "" {
+		item.CheckInSuccessSelector = read("challenge_success_selector")
+	}
+	item.CheckInAlreadySelector = read("checkin_already_selector")
+}
+
+func validatePageCheckInFields(baseURL string, creds map[string]string) error {
+	if path := strings.TrimSpace(creds["checkin_page_path"]); path != "" && !validRelativePath(path) {
+		return errors.New("invalid checkin_page_path")
+	}
+	if respURL := strings.TrimSpace(creds["checkin_response_url"]); respURL != "" {
+		if strings.HasPrefix(respURL, "/") {
+			if !validRelativePath(respURL) {
+				return errors.New("invalid checkin_response_url path")
+			}
+		} else {
+			base, errB := url.Parse(strings.TrimSpace(baseURL))
+			target, errT := url.Parse(respURL)
+			if errB != nil || errT != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" || target.User != nil || !strings.EqualFold(base.Scheme, target.Scheme) || !strings.EqualFold(base.Host, target.Host) {
+				return errors.New("checkin_response_url must share the account site origin")
+			}
+		}
+	}
+	if key := strings.TrimSpace(creds["checkin_response_success_key"]); key != "" {
+		if len(key) > 128 || strings.ContainsAny(key, " \t\r\n") {
+			return errors.New("invalid checkin_response_success_key")
+		}
+	}
+	for _, selKey := range []string{"checkin_success_selector", "checkin_already_selector"} {
+		if sel := strings.TrimSpace(creds[selKey]); sel != "" {
+			if len(sel) > 256 || strings.ContainsAny(sel, "\r\n") {
+				return fmt.Errorf("invalid %s", selKey)
+			}
+		}
+	}
+	return nil
+}
+
+func validRelativePath(path string) bool {
+	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.ContainsAny(path, "\\\r\n") {
+		return false
+	}
+	u, err := url.Parse(path)
+	return err == nil && u.Host == "" && u.Scheme == "" && u.Fragment == "" && !strings.Contains(u.Path, "..") && !strings.Contains(u.Path, "\\") && !strings.HasPrefix(u.Path, "//")
 }
 func validateSecrets(mode string, values map[string]string) error {
 	get := func(keys ...string) string {

@@ -22,23 +22,27 @@ const (
 	JobQueued         JobStatus = "queued"
 	JobRunning        JobStatus = "running"
 	JobSucceeded      JobStatus = "succeeded"
+	JobUnknown        JobStatus = "unknown"
 	JobFailed         JobStatus = "failed"
 	JobNeedsChallenge JobStatus = "challenge_required"
 )
 
 type Job struct {
-	ID          string     `json:"id"`
-	AccountID   int64      `json:"account_id"`
-	Status      JobStatus  `json:"status"`
-	Attempts    int        `json:"attempts"`
-	Message     string     `json:"message,omitempty"`
-	Error       string     `json:"error,omitempty"`
-	Reward      string     `json:"reward,omitempty"`
-	Already     bool       `json:"already_checked_in,omitempty"`
-	CreatedAt   time.Time  `json:"created_at"`
-	StartedAt   *time.Time `json:"started_at,omitempty"`
-	CompletedAt *time.Time `json:"completed_at,omitempty"`
-	batchID     string
+	ID              string                  `json:"id"`
+	AccountID       int64                   `json:"account_id"`
+	Status          JobStatus               `json:"status"`
+	Outcome         provider.CheckInOutcome `json:"outcome,omitempty"`
+	EvidenceLevel   provider.EvidenceLevel  `json:"evidence_level,omitempty"`
+	EvidenceSummary string                  `json:"evidence_summary,omitempty"`
+	Attempts        int                     `json:"attempts"`
+	Message         string                  `json:"message,omitempty"`
+	Error           string                  `json:"error,omitempty"`
+	Reward          string                  `json:"reward,omitempty"`
+	Already         bool                    `json:"already_checked_in,omitempty"`
+	CreatedAt       time.Time               `json:"created_at"`
+	StartedAt       *time.Time              `json:"started_at,omitempty"`
+	CompletedAt     *time.Time              `json:"completed_at,omitempty"`
+	batchID         string
 }
 
 type BatchSummary struct {
@@ -48,6 +52,7 @@ type BatchSummary struct {
 	Jobs        []Job     `json:"jobs"`
 	Succeeded   int       `json:"succeeded"`
 	Already     int       `json:"already_checked_in"`
+	Unknown     int       `json:"unknown,omitempty"`
 	Failed      int       `json:"failed"`
 }
 
@@ -269,21 +274,49 @@ func (r *Runner) execute(jobID string, account storage.Account) {
 		}
 		if runErr == nil {
 			result.Message = redactMessage(result.Message, creds)
+			result.EvidenceSummary = redactMessage(result.EvidenceSummary, creds)
+			outcome := resolveCheckInOutcome(result)
+			already := outcome == provider.CheckInOutcomeAlreadyCheckedIn
 			status, jobStatus := "failed", JobFailed
-			if result.Succeeded || strings.Contains(strings.ToLower(result.Message), "already checked") {
+			switch outcome {
+			case provider.CheckInOutcomeSucceeded, provider.CheckInOutcomeAlreadyCheckedIn:
 				status, jobStatus = "succeeded", JobSucceeded
+			case provider.CheckInOutcomeUnknown:
+				status, jobStatus = "unknown", JobUnknown
+			default:
+				status, jobStatus = "failed", JobFailed
+			}
+			logMessage := result.Message
+			if result.EvidenceLevel != "" && result.EvidenceLevel != provider.EvidenceNone && !strings.Contains(logMessage, "["+string(result.EvidenceLevel)+"]") {
+				if logMessage != "" {
+					logMessage += " [" + string(result.EvidenceLevel) + "]"
+				} else {
+					logMessage = "[" + string(result.EvidenceLevel) + "]"
+				}
 			}
 			checked := result.CheckedAt
 			if checked.IsZero() {
 				checked = time.Now().UTC()
 			}
-			if err := r.store.SaveCheckIn(ctx, account.ID, status, result.Message, checked); err != nil {
+			if err := r.store.SaveCheckIn(ctx, account.ID, status, logMessage, checked); err != nil {
 				r.finish(jobID, JobFailed, "", "failed to store check-in result")
 				return
 			}
-			already := strings.Contains(strings.ToLower(result.Message), "already checked")
-			r.updateJob(jobID, func(j *Job) { j.Reward = result.Reward; j.Already = already })
-			r.finish(jobID, jobStatus, result.Message, "")
+			r.updateJob(jobID, func(j *Job) {
+				j.Outcome = outcome
+				j.EvidenceLevel = result.EvidenceLevel
+				j.EvidenceSummary = result.EvidenceSummary
+				j.Reward = result.Reward
+				j.Already = already
+			})
+			errText := ""
+			if jobStatus == JobUnknown || jobStatus == JobFailed {
+				errText = logMessage
+				if jobStatus == JobUnknown {
+					r.notifyAlert(ctx, account, logMessage)
+				}
+			}
+			r.finish(jobID, jobStatus, logMessage, errText)
 			return
 		}
 		lastErr = runErr
@@ -425,6 +458,8 @@ func (r *Runner) finish(id string, status JobStatus, message, errText string) {
 				batch.summary.Already++
 			} else if finished.Status == JobSucceeded {
 				batch.summary.Succeeded++
+			} else if finished.Status == JobUnknown {
+				batch.summary.Unknown++
 			} else {
 				batch.summary.Failed++
 			}
@@ -483,18 +518,39 @@ func defaultSleep(ctx context.Context, delay time.Duration) error {
 // ordinary words in errors ("login", "github", "oauth") without protecting a
 // secret, so only actual credential material is replaced.
 var nonSecretCredentialKeys = map[string]bool{
-	"auth_mode":                  true,
-	"checkin_mode":               true,
-	"oauth_provider":             true,
-	"user_id":                    true,
-	"upstream_user_id":           true,
-	"access_expires_at":          true,
-	"last_checkin_date":          true,
-	"checkin_path":               true,
-	"checkin_page_path":          true,
-	"challenge_origin":           true,
-	"browser_action_baseline":    true,
-	"browser_action_baseline_at": true,
+	"auth_mode":                    true,
+	"checkin_mode":                 true,
+	"oauth_provider":               true,
+	"user_id":                      true,
+	"upstream_user_id":             true,
+	"access_expires_at":            true,
+	"last_checkin_date":            true,
+	"checkin_path":                 true,
+	"checkin_page_path":            true,
+	"checkin_response_url":         true,
+	"checkin_response_success_key": true,
+	"checkin_success_selector":     true,
+	"checkin_already_selector":     true,
+	"challenge_success_selector":   true,
+	"challenge_selector":           true,
+	"challenge_token_selector":     true,
+	"browser_token_storage_key":    true,
+	"challenge_origin":             true,
+	"browser_action_baseline":      true,
+	"browser_action_baseline_at":   true,
+}
+
+func resolveCheckInOutcome(result provider.CheckInResult) provider.CheckInOutcome {
+	if result.Outcome != "" {
+		return result.Outcome
+	}
+	if strings.Contains(strings.ToLower(result.Message), "already checked") {
+		return provider.CheckInOutcomeAlreadyCheckedIn
+	}
+	if result.Succeeded {
+		return provider.CheckInOutcomeSucceeded
+	}
+	return provider.CheckInOutcomeFailed
 }
 
 func redactMessage(message string, credentials provider.Credentials) string {

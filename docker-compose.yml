@@ -20,8 +20,10 @@ services:
       ACH_SCHEDULE_CHECKIN_AT: ${ACH_SCHEDULE_CHECKIN_AT:-09:00}
       ACH_SCHEDULE_JITTER_MINUTES: ${ACH_SCHEDULE_JITTER_MINUTES:-10}
       ACH_SCHEDULE_TIMEZONE: ${ACH_SCHEDULE_TIMEZONE:-Asia/Shanghai}
-      # lite 可连接隔离的远端 Chromium；CDP 具有完整浏览器控制权，不要暴露公网。
+      # 推荐默认 full 目标使用每任务专用本地 Chromium + agent-browser；
+      # 共享远程 CDP（ACH_BROWSER_CDP_URL）无法安全绑定独立 BrowserContext，涉及 agent-browser / 页面签到时会 fail-closed。
       ACH_BROWSER_CDP_URL: ${ACH_BROWSER_CDP_URL:-}
+      ACH_AGENT_BROWSER_BIN: ${ACH_AGENT_BROWSER_BIN:-agent-browser}
       ACH_BROWSER_SAVE_SCREENSHOTS: ${ACH_BROWSER_SAVE_SCREENSHOTS:-false}
     healthcheck:
       test: [CMD, /app/auto-checkin-hub, -healthcheck]

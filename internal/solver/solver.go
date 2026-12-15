@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/browser"
+	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/llm"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
@@ -306,8 +307,8 @@ func validateAccess(request provider.ChallengeRequest, a Access) error {
 			return errors.New("本地登录来源不在授权范围内")
 		}
 	}
-	if a.Goal.Kind == "browser_action" && (a.Goal.ResponseURL == "" || a.Goal.ResponseSuccessKey == "" || !browser.AllowedURL(a.Goal.ResponseURL, a.AllowedOrigins)) {
-		return errors.New("网页签到必须配置授权的成功响应 URL 和 JSON 布尔字段")
+	if a.Goal.Kind == "browser_action" && a.Goal.ResponseURL != "" && !browser.AllowedURL(a.Goal.ResponseURL, a.AllowedOrigins) {
+		return errors.New("网页签到的成功响应 URL 不在授权来源白名单内")
 	}
 	if request.Type == provider.ChallengeOAuth || a.Goal.Kind == "oauth" {
 		if a.Goal.CallbackURL == "" || a.Goal.OAuthState == "" || !browser.AllowedURL(a.Goal.CallbackURL, a.AllowedOrigins) {
@@ -446,6 +447,10 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	consecutiveVLMFailures := 0
 	serverErrRetries := 0
 	var lastVLMError *ClassifiedError
+	var beforeDOM *browser.DOMSnapshot
+	actionExecuted := false
+	loginOccurred := false
+	loginRelocated := false
 	for step := 1; step <= s.options.MaxSteps; step++ {
 		if ctx.Err() != nil {
 			return Result{}, ctx.Err()
@@ -462,7 +467,8 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			continue
 		}
 		if state.Completed {
-			if err := s.trace(ctx, request, a, round, step, "observe", "done", "", start, nil, nil, nil); err != nil {
+			extra := evidenceTraceExtra(state, "")
+			if err := s.trace(ctx, request, a, round, step, "observe", "done", "", start, nil, nil, extra); err != nil {
 				return Result{}, err
 			}
 			return s.collect(ctx, session, request, a, state)
@@ -521,6 +527,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			}
 			if handled {
 				status = "submitted"
+				loginOccurred = true
 			}
 			if e := s.trace(ctx, request, a, round, step, "local_login", status, "", start, nil, nil, nil); e != nil {
 				return Result{}, e
@@ -536,18 +543,64 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			}
 			return Result{}, errors.New("页面需要未配置的本地登录凭据")
 		}
+		if a.Goal.Kind == "browser_action" && loginOccurred && !loginRelocated && !sameURLPath(state.URL, request.URL) {
+			loginRelocated = true
+			if navErr := session.Navigate(ctx, request.URL); navErr == nil {
+				beforeDOM = nil
+				continue
+			}
+		}
 		if s.options.Vision == nil {
 			return Result{}, errors.New("页面需要视觉模型但未配置")
 		}
 		snapshot, err := session.Snapshot(ctx)
 		if err != nil {
-			if e := s.trace(ctx, request, a, round, step, "snapshot", "failed", "", start, nil, nil, nil); e != nil {
+			if classified := classifyFatalAgentBrowserError(err); classified != nil {
+				extra := map[string]any{"engine": agentbrowser.EngineName, "error_category": classified.Category}
+				if e := s.trace(ctx, request, a, round, step, "snapshot", "failed", "", start, nil, nil, extra); e != nil {
+					return Result{}, e
+				}
+				return Result{}, classified
+			}
+			if e := s.trace(ctx, request, a, round, step, "snapshot", "failed", "", start, nil, nil, map[string]any{"engine": agentbrowser.EngineName}); e != nil {
 				return Result{}, e
 			}
 			continue
 		}
-		// 不使用 request.PageText、Metadata、Image 或任意提示词作为模型上下文。
-		visual := llm.DecisionRequest{Image: snapshot.Image, MIMEType: snapshot.MIMEType, Challenge: visualCategory(a.Goal.Kind), Marks: snapshot.Marks, Width: snapshot.Width, Height: snapshot.Height, Attempt: step, StartProvider: modelOffset}
+		engineName := snapshot.Engine
+		if engineName == "" {
+			engineName = agentbrowser.EngineName
+		}
+		if a.Goal.Kind == "browser_action" && beforeDOM == nil && snapshot.DOMState != nil {
+			beforeDOM = snapshot.DOMState
+			if outcome, summary, matched := browser.EvaluateDOMTransition(nil, beforeDOM, false, a.AllowedOrigins); matched {
+				verified := state
+				verified.URL = beforeDOM.URL
+				verified.Completed = true
+				verified.Outcome = outcome
+				verified.EvidenceLevel = provider.EvidenceDOMState
+				verified.EvidenceSummary = summary
+				extra := evidenceTraceExtra(verified, engineName)
+				if err := s.trace(ctx, request, a, round, step, "verify", string(outcome), "", start, nil, snapshot.Image, extra); err != nil {
+					return Result{}, err
+				}
+				return s.collect(ctx, session, request, a, verified)
+			}
+		}
+		// 不使用 request.PageText、Metadata、Image 或任意提示词作为模型上下文；
+		// 仅传递经 agent-browser 本地严格脱敏并包裹不可信数据边界的快照与遮罩截图。
+		visual := llm.DecisionRequest{
+			Image:         snapshot.Image,
+			MIMEType:      snapshot.MIMEType,
+			Challenge:     visualCategory(a.Goal.Kind),
+			SnapshotText:  snapshot.UntrustedBlock,
+			Refs:          snapshot.Refs,
+			Marks:         snapshot.Marks,
+			Width:         snapshot.Width,
+			Height:        snapshot.Height,
+			Attempt:       step,
+			StartProvider: modelOffset,
+		}
 		decision, model, err := s.options.Vision.Decide(ctx, visual)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -560,6 +613,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				model = providerName
 			}
 			extra := map[string]any{
+				"engine":               engineName,
 				"error_category":       category,
 				"consecutive_failures": consecutiveVLMFailures,
 			}
@@ -588,21 +642,27 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		consecutiveVLMFailures = 0
 		lastVLMError = nil
 		if err := validateAction(decision, snapshot); err != nil {
-			if e := s.trace(ctx, request, a, round, step, "model", "invalid", model, start, nil, snapshot.Image, map[string]any{"error_category": string(llm.ErrCategoryInvalidAction)}); e != nil {
+			if e := s.trace(ctx, request, a, round, step, "model", "invalid", model, start, nil, snapshot.Image, map[string]any{"engine": engineName, "error_category": string(llm.ErrCategoryInvalidAction)}); e != nil {
 				return Result{}, e
 			}
 			continue
 		}
 		status := "executed"
+		var fatalExecErr *ClassifiedError
 		switch decision.Action {
 		case llm.ActionFailed:
 			status = "failed"
 		case llm.ActionRetry, llm.ActionDone:
-			// 模型的 done 不是成功证据，下一步必须重新观察页面/网络响应。
+			// 模型的 done 永远不是成功证据，必须走本地分层证据判定器复核。
 			status = "recheck"
 			err = s.options.Sleep(ctx, s.options.PollInterval)
 		default:
 			err = session.Execute(ctx, decision)
+			if err != nil {
+				fatalExecErr = classifyFatalAgentBrowserError(err)
+			} else if isInteractiveAction(decision.Action) {
+				actionExecuted = true
+			}
 		}
 		if err != nil {
 			status = "failed"
@@ -611,8 +671,15 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		if decision.Action == llm.ActionRetry || decision.Action == llm.ActionDone {
 			modelOffset++
 		}
-		if e := s.trace(ctx, request, a, round, step, string(decision.Action), status, model, start, &decision, snapshot.Image, nil); e != nil {
+		stepExtra := map[string]any{"engine": engineName}
+		if fatalExecErr != nil {
+			stepExtra["error_category"] = fatalExecErr.Category
+		}
+		if e := s.trace(ctx, request, a, round, step, string(decision.Action), status, model, start, &decision, snapshot.Image, stepExtra); e != nil {
 			return Result{}, e
+		}
+		if fatalExecErr != nil {
+			return Result{}, fatalExecErr
 		}
 		if decision.Action == llm.ActionFailed {
 			return Result{}, errors.New("视觉模型未找到可执行动作")
@@ -620,16 +687,73 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		if err := s.options.Sleep(ctx, s.options.PollInterval); err != nil {
 			return Result{}, err
 		}
+		if a.Goal.Kind == "browser_action" && (actionExecuted || decision.Action == llm.ActionDone) {
+			verified, matched, verifyErr := s.verifyPageCheckIn(ctx, session, a, beforeDOM, actionExecuted)
+			if verifyErr != nil {
+				if classified := classifyFatalAgentBrowserError(verifyErr); classified != nil {
+					return Result{}, classified
+				}
+			}
+			if matched {
+				extra := evidenceTraceExtra(verified, engineName)
+				if e := s.trace(ctx, request, a, round, step, "verify", string(verified.Outcome), model, s.options.Now(), nil, nil, extra); e != nil {
+					return Result{}, e
+				}
+				return s.collect(ctx, session, request, a, verified)
+			}
+			// 若模型声称 done 但本地 Tier 1 / Tier 2 均未命中，且确实执行过交互动作，
+			// 则交由上层 Provider 结合 Tier 3 额度增量作最终有界裁决（绝不凭模型口头 done 判成功）。
+			if decision.Action == llm.ActionDone && actionExecuted {
+				extra := map[string]any{
+					"engine":           engineName,
+					"outcome":          string(provider.CheckInOutcomeUnknown),
+					"evidence_level":   string(provider.EvidenceNone),
+					"evidence_summary": "model reported done without verified network or DOM evidence",
+				}
+				if e := s.trace(ctx, request, a, round, step, "verify", "unknown", model, s.options.Now(), nil, nil, extra); e != nil {
+					return Result{}, e
+				}
+				return s.collectUnknown(ctx, session, request, a, verified, engineName)
+			}
+		}
 	}
 	// 最后一步触发的动作仍需一次本地检查，不再消耗模型 Token。
+	if a.Goal.Kind == "browser_action" {
+		verified, matched, verifyErr := s.verifyPageCheckIn(ctx, session, a, beforeDOM, actionExecuted)
+		if verifyErr != nil {
+			if classified := classifyFatalAgentBrowserError(verifyErr); classified != nil {
+				return Result{}, classified
+			}
+		}
+		if matched {
+			extra := evidenceTraceExtra(verified, agentbrowser.EngineName)
+			if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "verify", string(verified.Outcome), "", s.options.Now(), nil, nil, extra); err != nil {
+				return Result{}, err
+			}
+			return s.collect(ctx, session, request, a, verified)
+		}
+		if actionExecuted {
+			extra := map[string]any{
+				"engine":           agentbrowser.EngineName,
+				"outcome":          string(provider.CheckInOutcomeUnknown),
+				"evidence_level":   string(provider.EvidenceNone),
+				"evidence_summary": "step budget exhausted after action without verified network or DOM evidence",
+			}
+			if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "verify", "unknown", "", s.options.Now(), nil, nil, extra); err != nil {
+				return Result{}, err
+			}
+			return s.collectUnknown(ctx, session, request, a, verified, agentbrowser.EngineName)
+		}
+	}
 	state, err := session.Observe(ctx, a.Goal)
 	if err == nil && state.Completed {
-		if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "verify", "done", "", s.options.Now(), nil, nil, nil); err != nil {
+		extra := evidenceTraceExtra(state, agentbrowser.EngineName)
+		if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "verify", "done", "", s.options.Now(), nil, nil, extra); err != nil {
 			return Result{}, err
 		}
 		return s.collect(ctx, session, request, a, state)
 	}
-	if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "budget", "exhausted", "", s.options.Now(), nil, nil, nil); err != nil {
+	if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "budget", "exhausted", "", s.options.Now(), nil, nil, map[string]any{"engine": agentbrowser.EngineName}); err != nil {
 		return Result{}, err
 	}
 	if lastVLMError != nil {
@@ -682,6 +806,22 @@ func validateAction(d llm.Decision, snapshot browser.Snapshot) error {
 	if err := d.Validate(); err != nil {
 		return err
 	}
+	if d.Action == llm.ActionClickRef || ((d.Action == llm.ActionFill || d.Action == llm.ActionType) && d.Ref != "") {
+		want, ok := agentbrowser.NormalizeRef(d.Ref)
+		if !ok {
+			return errors.New("无效的 @eN 元素引用")
+		}
+		found := false
+		for _, ref := range snapshot.Refs {
+			if id, ok := agentbrowser.NormalizeRef(ref.ID); ok && id == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return errors.New("元素引用不存在或已过期，必须重新 snapshot")
+		}
+	}
 	if d.Action == llm.ActionClickMark || d.Action == llm.ActionType && d.MarkID > 0 {
 		found := false
 		for _, m := range snapshot.Marks {
@@ -694,10 +834,10 @@ func validateAction(d llm.Decision, snapshot browser.Snapshot) error {
 			return errors.New("无效的 SoM 标号")
 		}
 	}
-	if snapshot.Width <= 0 || snapshot.Height <= 0 {
-		return errors.New("截图缺少视口尺寸")
-	}
 	if d.Action == llm.ActionClick || d.Action == llm.ActionDrag {
+		if snapshot.Width <= 0 || snapshot.Height <= 0 {
+			return errors.New("截图缺少视口尺寸")
+		}
 		if d.X >= snapshot.Width || d.Y >= snapshot.Height {
 			return errors.New("动作超出截图范围")
 		}
@@ -706,6 +846,130 @@ func validateAction(d llm.Decision, snapshot browser.Snapshot) error {
 		return errors.New("拖动超出截图范围")
 	}
 	return nil
+}
+
+func (s *Solver) verifyPageCheckIn(ctx context.Context, session browser.Session, a Access, beforeDOM *browser.DOMSnapshot, actionExecuted bool) (browser.State, bool, error) {
+	state, err := session.Observe(ctx, a.Goal)
+	if err != nil {
+		return browser.State{}, false, err
+	}
+	if state.Completed {
+		if state.Outcome == "" {
+			state.Outcome = provider.CheckInOutcomeSucceeded
+		}
+		if state.EvidenceLevel == "" {
+			state.EvidenceLevel = provider.EvidenceNetwork
+		}
+		return state, true, nil
+	}
+	if capturer, ok := session.(browser.DOMStateCapturer); ok {
+		afterDOM, domErr := capturer.CaptureDOMState(ctx, a.Goal)
+		if domErr != nil {
+			return state, false, domErr
+		}
+		if outcome, summary, matched := browser.EvaluateDOMTransition(beforeDOM, afterDOM, actionExecuted, a.AllowedOrigins); matched {
+			state.URL = afterDOM.URL
+			state.Completed = true
+			state.Outcome = outcome
+			state.EvidenceLevel = provider.EvidenceDOMState
+			state.EvidenceSummary = summary
+			return state, true, nil
+		}
+	}
+	return state, false, nil
+}
+
+func (s *Solver) collectUnknown(ctx context.Context, session browser.Session, request provider.ChallengeRequest, a Access, state browser.State, engine string) (Result, error) {
+	if state.URL != "" && !browser.AllowedURL(state.URL, a.AllowedOrigins) {
+		return Result{}, errors.New("页面跳转超出授权来源")
+	}
+	target := request.URL
+	siteCookies, err := session.Cookies(ctx, []string{target})
+	if err != nil {
+		return Result{}, errors.New("无法读取目标站 Cookie")
+	}
+	all, err := session.Cookies(ctx, a.AllowedOrigins)
+	if err != nil {
+		return Result{}, errors.New("无法读取轮换后的授权 Cookie")
+	}
+	result := Result{
+		Cookies: all,
+		Solution: provider.ChallengeSolution{
+			ActionCompleted: false,
+			ActionExecuted:  true,
+			ActionOutcome:   provider.CheckInOutcomeUnknown,
+			EvidenceLevel:   provider.EvidenceNone,
+			EvidenceSummary: "action executed without verified network or DOM state evidence",
+			Engine:          engine,
+			Cookies:         map[string]string{},
+			ExpiresAt:       request.ExpiresAt,
+		},
+	}
+	for _, c := range all {
+		result.Solution.CookieJar = append(result.Solution.CookieJar, provider.ChallengeCookie{Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path, Secure: c.Secure, HTTPOnly: c.HTTPOnly, Expires: c.Expires})
+	}
+	for _, c := range siteCookies {
+		if _, exists := result.Solution.Cookies[c.Name]; !exists {
+			result.Solution.Cookies[c.Name] = c.Value
+		}
+	}
+	return result, nil
+}
+
+func isInteractiveAction(action llm.Action) bool {
+	switch action {
+	case llm.ActionClickRef, llm.ActionClick, llm.ActionDrag, llm.ActionPress, llm.ActionFill, llm.ActionType, llm.ActionClickMark:
+		return true
+	default:
+		return false
+	}
+}
+
+func classifyFatalAgentBrowserError(err error) *ClassifiedError {
+	var abErr *agentbrowser.Error
+	if !errors.As(err, &abErr) || abErr == nil {
+		return nil
+	}
+	switch abErr.Category {
+	case agentbrowser.CategoryUnavailable,
+		agentbrowser.CategorySharedCDPUnsupported,
+		agentbrowser.CategoryTargetBindingFailed,
+		agentbrowser.CategoryOriginViolation:
+		return &ClassifiedError{Category: string(abErr.Category), Message: abErr.Message}
+	default:
+		return nil
+	}
+}
+
+func evidenceTraceExtra(state browser.State, engine string) map[string]any {
+	extra := map[string]any{}
+	if engine != "" {
+		extra["engine"] = engine
+	}
+	if state.Outcome != "" {
+		extra["outcome"] = string(state.Outcome)
+	}
+	if state.EvidenceLevel != "" {
+		extra["evidence_level"] = string(state.EvidenceLevel)
+	}
+	if state.EvidenceSummary != "" {
+		extra["evidence_summary"] = state.EvidenceSummary
+	}
+	if len(extra) == 0 {
+		return nil
+	}
+	return extra
+}
+
+func sameURLPath(a, b string) bool {
+	ua, errA := url.Parse(strings.TrimSpace(a))
+	ub, errB := url.Parse(strings.TrimSpace(b))
+	if errA != nil || errB != nil {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) &&
+		strings.EqualFold(ua.Host, ub.Host) &&
+		strings.TrimRight(ua.Path, "/") == strings.TrimRight(ub.Path, "/")
 }
 
 func (s *Solver) collect(ctx context.Context, session browser.Session, request provider.ChallengeRequest, a Access, state browser.State) (Result, error) {
@@ -741,6 +1005,17 @@ func (s *Solver) collect(ctx context.Context, session browser.Session, request p
 		}
 	}
 	result.Solution.ActionCompleted = a.Goal.Kind == "browser_action" && state.Completed
+	result.Solution.Engine = agentbrowser.EngineName
+	if a.Goal.Kind == "browser_action" {
+		outcome := state.Outcome
+		if outcome == "" && state.Completed {
+			outcome = provider.CheckInOutcomeSucceeded
+		}
+		result.Solution.ActionOutcome = outcome
+		result.Solution.EvidenceLevel = state.EvidenceLevel
+		result.Solution.EvidenceSummary = state.EvidenceSummary
+		result.Solution.ActionExecuted = state.Completed
+	}
 	result.SiteToken = state.SiteToken
 	if a.Goal.Kind == "oauth" && result.SiteToken == "" {
 		result.SiteToken = state.Token
@@ -759,6 +1034,15 @@ func (s *Solver) trace(ctx context.Context, request provider.ChallengeRequest, a
 		metadata[k] = v
 	}
 	if decision != nil {
+		if decision.Ref != "" {
+			metadata["ref"] = decision.Ref
+		}
+		if decision.Direction != "" {
+			metadata["direction"] = decision.Direction
+		}
+		if decision.Key != "" {
+			metadata["key"] = decision.Key
+		}
 		metadata["mark_id"] = decision.MarkID
 		metadata["x"] = decision.X
 		metadata["y"] = decision.Y

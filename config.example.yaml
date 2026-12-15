@@ -20,7 +20,8 @@ schedule:
 
 # 浏览器使用环境变量，不在此 YAML 添加未知字段：
 # ACH_BROWSER_BIN=/usr/bin/chromium
-# ACH_BROWSER_CDP_URL=http://browser-host:9222
+# ACH_AGENT_BROWSER_BIN=/usr/local/bin/agent-browser
+# ACH_BROWSER_CDP_URL=（仅限非 agent-browser 场景；页面签到请留空以使用每任务专用本地 Chromium）
 # ACH_BROWSER_SAVE_SCREENSHOTS=false（显式 true 才加密保存脱敏截图，保留 7 天）
 # Profile 位于 data_dir/profiles，必须限制访问权限。
 # VLM / 代理 / 通知渠道通过中文控制台配置，敏感字段由 Vault 加密。

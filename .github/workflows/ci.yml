@@ -16,6 +16,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: 安装固定版本 agent-browser CLI（用于集成冒烟测试）
+        run: |
+          set -eux
+          AGENT_BROWSER_VERSION="v0.45.0"
+          EXPECTED_SHA="5eff2baaabb337ec728e4571ccfb228ad1fb6babce529fcaf7a6062fcdec6087"
+          curl -fsSL "https://github.com/vercel-labs/agent-browser/releases/download/${AGENT_BROWSER_VERSION}/agent-browser-linux-x64" -o /tmp/agent-browser
+          echo "${EXPECTED_SHA}  /tmp/agent-browser" | sha256sum -c -
+          chmod +x /tmp/agent-browser
+          sudo mv /tmp/agent-browser /usr/local/bin/agent-browser
+          agent-browser --version
       - name: 零 CGO 测试
         run: CGO_ENABLED=0 go test ./...
       - name: Race 检测（Go race runtime 需要 CGO）
@@ -38,7 +48,13 @@ jobs:
         with:
           context: .
           target: ${{ matrix.target }}
+          load: true
           push: false
           tags: auto-checkin-hub:${{ matrix.target }}
           cache-from: type=gha,scope=${{ matrix.target }}
           cache-to: type=gha,mode=max,scope=${{ matrix.target }}
+      - name: 验证 full 镜像内 agent-browser 与 Chromium 可执行
+        if: matrix.target == 'full'
+        run: |
+          docker run --rm --entrypoint /usr/local/bin/agent-browser auto-checkin-hub:full --version
+          docker run --rm --entrypoint /usr/bin/chromium auto-checkin-hub:full --version

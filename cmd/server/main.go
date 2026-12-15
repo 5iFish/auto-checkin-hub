@@ -101,10 +101,11 @@ func run(configPath string) error {
 	vision := storeVision{store: store}
 	challengeSolver, err := solver.New(solver.Options{
 		Browser: browser.NewManager(browser.Config{
-			DataDir: cfg.DataDir,
-			Binary:  os.Getenv("ACH_BROWSER_BIN"),
-			CDPURL:  os.Getenv("ACH_BROWSER_CDP_URL"),
-			Stealth: envBoolDefault("ACH_BROWSER_STEALTH", true),
+			DataDir:         cfg.DataDir,
+			Binary:          os.Getenv("ACH_BROWSER_BIN"),
+			CDPURL:          os.Getenv("ACH_BROWSER_CDP_URL"),
+			Stealth:         envBoolDefault("ACH_BROWSER_STEALTH", true),
+			AgentBrowserBin: os.Getenv("ACH_AGENT_BROWSER_BIN"),
 		}),
 		Vision: vision, Store: store, Resolve: solver.StoreResolver(store), Persist: solver.StorePersister(store), SaveScreenshots: os.Getenv("ACH_BROWSER_SAVE_SCREENSHOTS") == "true",
 	})
@@ -115,7 +116,11 @@ func run(configPath string) error {
 	runner := engine.NewRunner(store, registry, engine.RunnerOptions{
 		ChallengeSolver: challengeSolver,
 		OnBatchComplete: func(ctx context.Context, summary engine.BatchSummary) {
-			lines := []string{fmt.Sprintf("每日签到汇总：成功 %d，已签到 %d，失败 %d", summary.Succeeded, summary.Already, summary.Failed)}
+			header := fmt.Sprintf("每日签到汇总：成功 %d，已签到 %d，失败 %d", summary.Succeeded, summary.Already, summary.Failed)
+			if summary.Unknown > 0 {
+				header = fmt.Sprintf("每日签到汇总：成功 %d，已签到 %d，未确认 %d，失败 %d", summary.Succeeded, summary.Already, summary.Unknown, summary.Failed)
+			}
+			lines := []string{header}
 			for _, job := range summary.Jobs {
 				if job.Reward != "" {
 					lines = append(lines, fmt.Sprintf("账号 #%d 奖励增量：%s", job.AccountID, job.Reward))

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"net/url"
 	"os"
@@ -17,7 +18,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/llm"
+	"github.com/5iFish/auto-checkin-hub/internal/provider"
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/launcher"
 	"github.com/go-rod/rod/lib/proto"
@@ -32,6 +35,12 @@ type Config struct {
 	// Stealth 控制是否注入反自动化伪装（关闭 enable-automation/AutomationControlled、
 	// 移除 HeadlessChrome UA 并加载 stealth 脚本）。服务端默认开启，测试可按需开关。
 	Stealth bool
+	// AgentBrowserBin 指定 agent-browser CLI 路径；为空时读取 ACH_AGENT_BROWSER_BIN，默认 "agent-browser"。
+	AgentBrowserBin string
+	// AgentBrowserRunner 仅供单测注入 fake CLI，生产环境留空使用真实 agent-browser。
+	AgentBrowserRunner agentbrowser.CommandRunner
+	// AgentStepTimeout 控制单次 agent-browser CLI 调用超时。
+	AgentStepTimeout time.Duration
 }
 
 type Manager struct {
@@ -46,6 +55,9 @@ func NewManager(config Config) *Manager {
 	}
 	if config.CDPURL == "" {
 		config.CDPURL = os.Getenv("ACH_BROWSER_CDP_URL")
+	}
+	if config.AgentBrowserBin == "" {
+		config.AgentBrowserBin = os.Getenv(agentbrowser.EnvBinary)
 	}
 	return &Manager{config: config, active: map[string]bool{}}
 }
@@ -187,6 +199,11 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 		fail()
 		return nil, err
 	}
+	if !remote {
+		// 专用 Chromium 模式下关闭启动时默认生成的空闲 about:blank 标签页，
+		// 确保该浏览器进程内仅存在当前任务唯一页面 target，避免 agent-browser 绑定歧义。
+		closeOtherBlankTargets(b, page.TargetID)
+	}
 	if m.config.Stealth {
 		rawUA := ""
 		if ver, verErr := (proto.BrowserGetVersion{}).Call(b); verErr == nil && ver != nil {
@@ -208,7 +225,26 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 		fail()
 		return nil, err
 	}
-	s := &rodSession{browser: b, page: page, launcher: launch, bridge: bridge, cancel: cancel, release: release, options: options, random: rand.New(rand.NewSource(time.Now().UnixNano())), responses: map[proto.NetworkRequestID]responseRecord{}}
+	s := &rodSession{
+		browser:        b,
+		page:           page,
+		launcher:       launch,
+		bridge:         bridge,
+		cancel:         cancel,
+		release:        release,
+		options:        options,
+		goal:           options.Goal,
+		random:         rand.New(rand.NewSource(time.Now().UnixNano())),
+		cdpEndpoint:    endpoint,
+		sharedCDP:      remote,
+		agentBin:       m.config.AgentBrowserBin,
+		agentRunner:    m.config.AgentBrowserRunner,
+		agentTimeout:   m.config.AgentStepTimeout,
+		viewportWidth:  1280,
+		viewportHeight: 900,
+		requestMethods: map[proto.NetworkRequestID]string{},
+		responses:      map[proto.NetworkRequestID]responseRecord{},
+	}
 	if err := s.startRequestGuard(life, options.Proxy); err != nil {
 		_ = s.Close()
 		return nil, err
@@ -221,38 +257,73 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 		_ = s.Close()
 		return nil, err
 	}
-	wait := page.EachEvent(func(e *proto.NetworkResponseReceived) {
+	wait := page.EachEvent(func(e *proto.NetworkRequestWillBeSent) {
+		if e.Type != proto.NetworkResourceTypeFetch && e.Type != proto.NetworkResourceTypeXHR {
+			return
+		}
+		s.mu.Lock()
+		if len(s.requestMethods) > 256 {
+			s.requestMethods = map[proto.NetworkRequestID]string{}
+		}
+		s.requestMethods[e.RequestID] = strings.ToUpper(strings.TrimSpace(e.Request.Method))
+		s.mu.Unlock()
+	}, func(e *proto.NetworkResponseReceived) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if e.Type == proto.NetworkResourceTypeDocument && e.FrameID == page.FrameID {
 			s.documentStatus = e.Response.Status
 		}
-		if s.actionArmed && s.goal.ResponseURL != "" && e.Response.URL == s.goal.ResponseURL && (e.Type == proto.NetworkResourceTypeFetch || e.Type == proto.NetworkResourceTypeXHR) && e.Response.Status >= 200 && e.Response.Status < 300 {
-			s.responses[e.RequestID] = responseRecord{URL: e.Response.URL}
+		if !s.actionArmed || (e.Type != proto.NetworkResourceTypeFetch && e.Type != proto.NetworkResourceTypeXHR) {
+			return
 		}
+		if e.Response.Status < 200 || e.Response.Status >= 300 || !AllowedURL(e.Response.URL, s.options.AllowedOrigins) {
+			return
+		}
+		method := s.requestMethods[e.RequestID]
+		// 若配置了 ResponseURL，只关注目标地址；未配置时被动记录同源非 GET（POST/PUT）响应供 Tier 1 保守判定。
+		if s.goal.ResponseURL != "" {
+			if !responseURLMatches(e.Response.URL, s.goal.ResponseURL) {
+				return
+			}
+		} else if method != "POST" && method != "PUT" {
+			return
+		}
+		if len(s.responses) < 64 {
+			s.responses[e.RequestID] = responseRecord{
+				URL:        e.Response.URL,
+				Method:     method,
+				StatusCode: e.Response.Status,
+			}
+		}
+	}, func(e *proto.NetworkLoadingFailed) {
+		s.mu.Lock()
+		delete(s.requestMethods, e.RequestID)
+		delete(s.responses, e.RequestID)
+		s.mu.Unlock()
 	}, func(e *proto.NetworkLoadingFinished) {
 		s.mu.Lock()
-		_, ok := s.responses[e.RequestID]
-		key := s.goal.ResponseSuccessKey
+		rec, ok := s.responses[e.RequestID]
+		goal := s.goal
+		delete(s.requestMethods, e.RequestID)
 		s.mu.Unlock()
 		if !ok {
 			return
 		}
 		defer func() { s.mu.Lock(); delete(s.responses, e.RequestID); s.mu.Unlock() }()
-		if e.EncodedDataLength > 65536 {
+		if e.EncodedDataLength > maxNetworkEvidenceBytes {
 			return
 		}
 		res, err := (proto.NetworkGetResponseBody{RequestID: e.RequestID}).Call(page)
-		if err != nil || res.Base64Encoded || len(res.Body) > 65536 {
+		if err != nil || res.Base64Encoded || len(res.Body) > maxNetworkEvidenceBytes {
 			return
 		}
-		var data map[string]any
-		if json.Unmarshal([]byte(res.Body), &data) != nil {
-			return
-		}
-		if value, ok := data[key].(bool); ok && value {
+		ev := EvaluateNetworkResponse(goal, s.options.AllowedOrigins, rec.Method, rec.URL, rec.StatusCode, []byte(res.Body))
+		if ev.Matched {
 			s.mu.Lock()
-			s.responseSuccess = true
+			if s.networkEvidence == nil || ev.Outcome == provider.CheckInOutcomeSucceeded {
+				evCopy := ev
+				s.networkEvidence = &evCopy
+			}
 			s.mu.Unlock()
 		}
 	})
@@ -260,8 +331,30 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 	return s, nil
 }
 
-type responseRecord struct{ URL string }
+func closeOtherBlankTargets(b *rod.Browser, keep proto.TargetTargetID) {
+	targets, err := (proto.TargetGetTargets{}).Call(b)
+	if err != nil || targets == nil {
+		return
+	}
+	for _, info := range targets.TargetInfos {
+		if info.Type != "page" || info.TargetID == keep {
+			continue
+		}
+		if info.URL == "" || info.URL == "about:blank" || strings.HasPrefix(info.URL, "chrome://newtab") {
+			_, _ = (proto.TargetCloseTarget{TargetID: info.TargetID}).Call(b)
+		}
+	}
+}
+
+type responseRecord struct {
+	URL        string
+	Method     string
+	StatusCode int
+}
+
 type rodSession struct {
+	// opMu 严格串行化 Rod 准备/观测/遮罩操作与 agent-browser 执行阶段，禁止并发操作同一页面。
+	opMu            sync.Mutex
 	browser         *rod.Browser
 	page            *rod.Page
 	launcher        *launcher.Launcher
@@ -271,15 +364,24 @@ type rodSession struct {
 	once            sync.Once
 	options         OpenOptions
 	random          *rand.Rand
-	mouse           Point
-	marks           []llm.ElementMark
+	cdpEndpoint     string
+	sharedCDP       bool
+	agentBin        string
+	agentRunner     agentbrowser.CommandRunner
+	agentTimeout    time.Duration
+	agent           *agentbrowser.Client
+	viewportWidth   int
+	viewportHeight  int
 	mu              sync.Mutex
 	goal            Goal
+	requestMethods  map[proto.NetworkRequestID]string
 	responses       map[proto.NetworkRequestID]responseRecord
-	responseSuccess bool
+	networkEvidence *NetworkEvidence
 	documentStatus  int
 	actionArmed     bool
 }
+
+var _ DOMStateCapturer = (*rodSession)(nil)
 
 func (s *rodSession) startRequestGuard(ctx context.Context, proxy *Proxy) error {
 	p := s.page.Context(ctx)
@@ -329,12 +431,17 @@ func (s *rodSession) startRequestGuard(ctx context.Context, proxy *Proxy) error 
 }
 
 func (s *rodSession) Navigate(ctx context.Context, raw string) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if !AllowedURL(raw, s.options.AllowedOrigins) {
 		return errors.New("浏览器导航超出授权来源")
 	}
 	s.mu.Lock()
 	s.documentStatus = 0
 	s.mu.Unlock()
+	if s.agent != nil {
+		s.agent.InvalidateRefs()
+	}
 	p := s.page.Context(ctx)
 	if err := p.Navigate(raw); err != nil {
 		return err
@@ -375,6 +482,8 @@ func (s *rodSession) cleanStaleCookies(ctx context.Context) error {
 }
 
 func (s *rodSession) SetCookies(ctx context.Context, cookies []Cookie) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if err := s.cleanStaleCookies(ctx); err != nil {
 		return err
 	}
@@ -424,12 +533,18 @@ func (s *rodSession) SetCookies(ctx context.Context, cookies []Cookie) error {
 }
 
 func (s *rodSession) Observe(ctx context.Context, goal Goal) (State, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if err := s.authorized(ctx); err != nil {
 		return State{}, err
 	}
 	s.mu.Lock()
 	s.goal = goal
-	responseSuccess := s.responseSuccess
+	var netEv *NetworkEvidence
+	if s.networkEvidence != nil {
+		copied := *s.networkEvidence
+		netEv = &copied
+	}
 	documentStatus := s.documentStatus
 	s.mu.Unlock()
 	result, err := s.page.Context(ctx).Eval(inspectScript, goal)
@@ -456,7 +571,14 @@ func (s *rodSession) Observe(ctx context.Context, goal Goal) (State, error) {
 		}
 	}
 	if goal.Kind == "browser_action" {
-		state.Completed = responseSuccess
+		state.Completed = false
+		if netEv != nil && netEv.Matched {
+			state.Completed = true
+			state.Outcome = netEv.Outcome
+			state.EvidenceLevel = provider.EvidenceNetwork
+			state.EvidenceSummary = netEv.Summary
+			state.NetworkEvidence = netEv
+		}
 	}
 	if goal.Kind == "waf" && goal.SuccessSelector == "" {
 		state.Completed = documentStatus >= 200 && documentStatus < 300 && state.Ready && !state.Challenge && !state.LoginRequired && !state.TOTPRequired
@@ -489,27 +611,92 @@ func ParseMarks(data []byte) ([]llm.ElementMark, error) {
 	return marks, nil
 }
 
+func (s *rodSession) collectRedactionSecretsLocked(ctx context.Context) []string {
+	secrets := append([]string(nil), s.options.SensitiveValues...)
+	cookies, err := s.cookiesLocked(ctx, s.options.AllowedOrigins)
+	if err == nil {
+		for _, cookie := range cookies {
+			if ShouldRedactCookieValue(cookie.Value) {
+				secrets = append(secrets, cookie.Value)
+			}
+		}
+	}
+	return secrets
+}
+
+func (s *rodSession) ensureAgentBrowserLocked(ctx context.Context) (*agentbrowser.Client, error) {
+	if s.agent != nil {
+		return s.agent, nil
+	}
+	if s.sharedCDP {
+		return nil, agentbrowser.ErrSharedCDPUnsupported
+	}
+	info, err := s.page.Context(ctx).Info()
+	if err != nil {
+		return nil, fmt.Errorf("读取专用浏览器页面信息失败: %w", err)
+	}
+	if !AllowedURL(info.URL, s.options.AllowedOrigins) {
+		return nil, agentbrowser.ErrOriginViolation
+	}
+	// 再次确认专用 Chromium 中无多余空标签页干扰绑定。
+	closeOtherBlankTargets(s.browser, s.page.TargetID)
+
+	client, err := agentbrowser.Attach(ctx, agentbrowser.AttachConfig{
+		Binary:           s.agentBin,
+		CDPEndpoint:      s.cdpEndpoint,
+		SharedCDP:        s.sharedCDP,
+		ExpectedTargetID: string(s.page.TargetID),
+		ExpectedURL:      info.URL,
+		AllowedOrigins:   s.options.AllowedOrigins,
+		SensitiveValues: func() []string {
+			secretCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			return s.collectRedactionSecretsLocked(secretCtx)
+		},
+		StepTimeout: s.agentTimeout,
+		Runner:      s.agentRunner,
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.agent = client
+	return client, nil
+}
+
+// Snapshot 严格通过 agent-browser 获取交互式 accessibility tree（snapshot -i）与
+// 脱敏截图，绝不绕过 agent-browser 或向 VLM 暴露敏感输入/Cookie/iframe 内容。
 func (s *rodSession) Snapshot(ctx context.Context) (Snapshot, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.sharedCDP {
+		return Snapshot{}, agentbrowser.ErrSharedCDPUnsupported
+	}
 	if err := s.authorized(ctx); err != nil {
 		return Snapshot{}, err
 	}
-	p := s.page.Context(ctx)
-	// 将浏览器 Profile 中已有的 Cookie 值也纳入本地遮罩词表。
-	cookies, err := s.Cookies(ctx, s.options.AllowedOrigins)
+	ab, err := s.ensureAgentBrowserLocked(ctx)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	secrets := append([]string(nil), s.options.SensitiveValues...)
-	for _, cookie := range cookies {
-		if ShouldRedactCookieValue(cookie.Value) {
-			secrets = append(secrets, cookie.Value)
-		}
-	}
-	s.mu.Lock()
-	tokenSelector := s.goal.TokenSelector
-	s.mu.Unlock()
-	res, err := p.Eval(snapshotScript, secrets, tokenSelector)
+	snap, err := ab.Snapshot(ctx)
 	if err != nil {
+		return Snapshot{}, err
+	}
+
+	s.mu.Lock()
+	goal := s.goal
+	s.mu.Unlock()
+
+	var domState *DOMSnapshot
+	if goal.Kind == "browser_action" {
+		domState = s.buildDOMSnapshotLocked(ctx, ab, snap, goal)
+	}
+
+	// 截图前先注入本地隐私遮罩层（遮罩 input/textarea/contenteditable/TokenSelector/iframe/敏感文本），
+	// 再通过统一 agent-browser screenshot 获取截图，结束后立即移除遮罩层。
+	secrets := s.collectRedactionSecretsLocked(ctx)
+	p := s.page.Context(ctx)
+	if _, err := p.Eval(maskOverlayScript, secrets, goal.TokenSelector); err != nil {
 		return Snapshot{}, err
 	}
 	defer func() {
@@ -517,105 +704,162 @@ func (s *rodSession) Snapshot(ctx context.Context) (Snapshot, error) {
 		defer cancel()
 		_, _ = s.page.Context(cleanup).Eval(clearOverlayScript)
 	}()
-	var data struct {
-		Marks  json.RawMessage `json:"marks"`
-		Width  int             `json:"width"`
-		Height int             `json:"height"`
-	}
-	if err = json.Unmarshal([]byte(res.Value.JSON("", "")), &data); err != nil {
-		return Snapshot{}, err
-	}
-	marks, err := ParseMarks(data.Marks)
+
+	img, width, height, err := ab.Screenshot(ctx)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	image, err := p.Screenshot(false, &proto.PageCaptureScreenshot{Format: proto.PageCaptureScreenshotFormatPng})
-	if err != nil {
-		return Snapshot{}, err
+	if width > 0 && height > 0 {
+		s.viewportWidth = width
+		s.viewportHeight = height
 	}
-	s.marks = marks
-	return Snapshot{Image: image, MIMEType: "image/png", Marks: marks, Width: data.Width, Height: data.Height}, nil
+	refs := make([]llm.SnapshotRef, 0, len(snap.OrderedRefs))
+	for _, r := range snap.OrderedRefs {
+		refs = append(refs, llm.SnapshotRef{
+			ID:       r.ID,
+			Role:     r.Role,
+			Name:     r.Name,
+			Disabled: r.Disabled,
+			Checked:  r.Checked,
+		})
+	}
+	return Snapshot{
+		Image:          img,
+		MIMEType:       "image/png",
+		Engine:         agentbrowser.EngineName,
+		Generation:     snap.Generation,
+		Refs:           refs,
+		SanitizedTree:  snap.SanitizedTree,
+		UntrustedBlock: snap.UntrustedBlock,
+		DOMState:       domState,
+		Width:          s.viewportWidth,
+		Height:         s.viewportHeight,
+	}, nil
 }
 
+// CaptureDOMState 通过 agent-browser 采集本地脱敏页面状态用于 Tier 2 证据复核，不触发截图或 VLM 调用。
+func (s *rodSession) CaptureDOMState(ctx context.Context, goal Goal) (*DOMSnapshot, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.sharedCDP {
+		return nil, agentbrowser.ErrSharedCDPUnsupported
+	}
+	if err := s.authorized(ctx); err != nil {
+		return nil, err
+	}
+	ab, err := s.ensureAgentBrowserLocked(ctx)
+	if err != nil {
+		return nil, err
+	}
+	snap, err := ab.Snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.buildDOMSnapshotLocked(ctx, ab, snap, goal), nil
+}
+
+func (s *rodSession) buildDOMSnapshotLocked(ctx context.Context, ab *agentbrowser.Client, snap agentbrowser.SnapshotResult, goal Goal) *DOMSnapshot {
+	bodyText, _ := ab.PageText(ctx)
+	successMatched := false
+	alreadyMatched := false
+	if strings.TrimSpace(goal.SuccessSelector) != "" {
+		if visible, err := ab.SelectorVisible(ctx, goal.SuccessSelector); err == nil {
+			successMatched = visible
+		}
+	}
+	if strings.TrimSpace(goal.AlreadySelector) != "" {
+		if visible, err := ab.SelectorVisible(ctx, goal.AlreadySelector); err == nil {
+			alreadyMatched = visible
+		}
+	}
+	return &DOMSnapshot{
+		URL:                    snap.URL,
+		Refs:                   ConvertAgentRefs(snap.OrderedRefs),
+		BodyText:               bodyText,
+		SuccessSelectorMatched: successMatched,
+		AlreadySelectorMatched: alreadyMatched,
+	}
+}
+
+// Execute 将大模型决策统一路由到 agent-browser 适配层执行，不存在任何 Rod 点击/输入旁路。
 func (s *rodSession) Execute(ctx context.Context, d llm.Decision) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.sharedCDP {
+		return agentbrowser.ErrSharedCDPUnsupported
+	}
 	if err := d.Validate(); err != nil {
 		return err
 	}
 	if err := s.authorized(ctx); err != nil {
 		return err
 	}
-	p := s.page.Context(ctx)
-	if d.Action == llm.ActionClick || d.Action == llm.ActionClickMark || d.Action == llm.ActionDrag {
+	ab, err := s.ensureAgentBrowserLocked(ctx)
+	if err != nil {
+		return err
+	}
+	if d.Action == llm.ActionClickRef || d.Action == llm.ActionClick || d.Action == llm.ActionDrag || d.Action == llm.ActionPress {
 		s.mu.Lock()
 		s.actionArmed = true
 		s.mu.Unlock()
 	}
+
+	var action agentbrowser.Action
 	switch d.Action {
-	case llm.ActionWait:
-		return Sleep(ctx, time.Duration(d.WaitMS)*time.Millisecond)
-	case llm.ActionClickMark:
-		for _, mark := range s.marks {
-			if mark.ID == d.MarkID {
-				res, err := p.Eval(markPointScript, d.MarkID)
-				if err != nil {
-					return errors.New("SoM 元素已失效，请重新截图")
-				}
-				var point Point
-				if err := json.Unmarshal([]byte(res.Value.JSON("", "")), &point); err != nil {
-					return err
-				}
-				return s.click(ctx, point)
-			}
-		}
-		return errors.New("SoM 标号不存在")
+	case llm.ActionClickRef:
+		action = agentbrowser.Action{Kind: agentbrowser.ActionClickRef, Ref: d.Ref}
 	case llm.ActionClick:
-		return s.click(ctx, Point{float64(d.X), float64(d.Y)})
+		action = agentbrowser.Action{
+			Kind:           agentbrowser.ActionClick,
+			X:              d.X,
+			Y:              d.Y,
+			ViewportWidth:  s.viewportWidth,
+			ViewportHeight: s.viewportHeight,
+		}
 	case llm.ActionDrag:
-		if err := s.move(ctx, Point{float64(d.X), float64(d.Y)}); err != nil {
-			return err
+		path := BezierPath(Point{float64(d.X), float64(d.Y)}, Point{float64(d.X2), float64(d.Y2)}, 8, s.random)
+		waypoints := make([][2]int, 0, len(path))
+		for _, pt := range path {
+			waypoints = append(waypoints, [2]int{int(math.Round(pt.X)), int(math.Round(pt.Y))})
 		}
-		if err := p.Mouse.Down(proto.InputMouseButtonLeft, 1); err != nil {
-			return err
+		action = agentbrowser.Action{
+			Kind:           agentbrowser.ActionDrag,
+			X:              d.X,
+			Y:              d.Y,
+			X2:             d.X2,
+			Y2:             d.Y2,
+			Waypoints:      waypoints,
+			ViewportWidth:  s.viewportWidth,
+			ViewportHeight: s.viewportHeight,
 		}
-		defer func() {
-			cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
-			defer cancel()
-			_ = s.page.Context(cleanup).Mouse.Up(proto.InputMouseButtonLeft, 1)
-		}()
-		return s.move(ctx, Point{float64(d.X2), float64(d.Y2)})
-	case llm.ActionType:
-		res, err := p.Eval(typeScript, d.Text, d.MarkID)
-		if err != nil {
-			return err
+	case llm.ActionScroll:
+		action = agentbrowser.Action{Kind: agentbrowser.ActionScroll, Direction: d.Direction, Pixels: d.Pixels}
+	case llm.ActionPress:
+		action = agentbrowser.Action{Kind: agentbrowser.ActionPress, Key: d.Key}
+	case llm.ActionWait:
+		action = agentbrowser.Action{Kind: agentbrowser.ActionWait, WaitMS: d.WaitMS}
+	case llm.ActionFill, llm.ActionType:
+		if strings.TrimSpace(d.Ref) == "" {
+			return agentbrowser.ErrActionForbidden
 		}
-		if !res.Value.Bool() {
-			return errors.New("禁止对敏感字段或非输入元素进行模型输入")
+		// 本地策略：仅允许通过有效非敏感 @eN ref 填写非敏感普通文本，凭据绝不走模型填写。
+		action = agentbrowser.Action{
+			Kind:     agentbrowser.ActionFill,
+			Ref:      d.Ref,
+			Text:     d.Text,
+			Approved: true,
 		}
-		return p.InsertText(d.Text)
+	case llm.ActionClickMark:
+		return agentbrowser.ErrActionForbidden
 	default:
-		return errors.New("该视觉动作不属于浏览器可执行动作")
+		return agentbrowser.ErrActionForbidden
 	}
+	return ab.Execute(ctx, action)
 }
 
-func (s *rodSession) move(ctx context.Context, end Point) error {
-	for _, point := range BezierPath(s.mouse, end, 18, s.random) {
-		if err := s.page.Context(ctx).Mouse.MoveTo(proto.Point{X: point.X, Y: point.Y}); err != nil {
-			return err
-		}
-		if err := Sleep(ctx, time.Duration(3+s.random.Intn(7))*time.Millisecond); err != nil {
-			return err
-		}
-	}
-	s.mouse = end
-	return nil
-}
-func (s *rodSession) click(ctx context.Context, point Point) error {
-	if err := s.move(ctx, point); err != nil {
-		return err
-	}
-	return s.page.Context(ctx).Mouse.Click(proto.InputMouseButtonLeft, 1)
-}
 func (s *rodSession) FillLogin(ctx context.Context, input LoginInput) (bool, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if !AllowedURL(input.Origin, s.options.AllowedOrigins) {
 		return false, errors.New("登录来源未授权")
 	}
@@ -627,13 +871,23 @@ func (s *rodSession) FillLogin(ctx context.Context, input LoginInput) (bool, err
 			s.options.SensitiveValues = append(s.options.SensitiveValues, secret)
 		}
 	}
+	if s.agent != nil {
+		s.agent.InvalidateRefs()
+	}
 	res, err := s.page.Context(ctx).Eval(fillScript, input)
 	if err != nil {
 		return false, err
 	}
 	return res.Value.Bool(), nil
 }
+
 func (s *rodSession) Cookies(ctx context.Context, urls []string) ([]Cookie, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.cookiesLocked(ctx, urls)
+}
+
+func (s *rodSession) cookiesLocked(ctx context.Context, urls []string) ([]Cookie, error) {
 	if len(urls) == 0 {
 		return nil, errors.New("导出 Cookie 必须指定授权 URL")
 	}
@@ -656,9 +910,17 @@ func (s *rodSession) Cookies(ctx context.Context, urls []string) ([]Cookie, erro
 	}
 	return out, nil
 }
+
 func (s *rodSession) Close() error {
 	var err error
 	s.once.Do(func() {
+		s.opMu.Lock()
+		agent := s.agent
+		s.agent = nil
+		s.opMu.Unlock()
+		if agent != nil {
+			_ = agent.Close()
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		err = s.browser.Context(ctx).Close()

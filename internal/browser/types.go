@@ -8,7 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/llm"
+	"github.com/5iFish/auto-checkin-hub/internal/provider"
 )
 
 var ErrUnavailable = errors.New("未找到 Chrome/Chromium/Edge；请设置 ACH_BROWSER_BIN 或 ACH_BROWSER_CDP_URL")
@@ -43,35 +45,67 @@ type Factory interface {
 type Goal struct {
 	Kind              string
 	SuccessSelector   string
+	AlreadySelector   string
 	ChallengeSelector string
 	TokenSelector     string
 	CallbackURL       string
 	OAuthState        string
 	SessionOrigin     string
 	SessionTokenKey   string
-	// browser_action 的网络确认必须同时设置响应地址和 JSON 布尔字段。
+	// ResponseURL 与 ResponseSuccessKey 均为 browser_action 的可选高级配置；
+	// 配置时优先匹配，未配置时回落至同源非 GET 签到响应自动识别 + Tier 2/3 分层证据。
 	ResponseURL        string
 	ResponseSuccessKey string
 }
 
+// NetworkEvidence records a verified Tier 1 passive network observation.
+type NetworkEvidence struct {
+	Matched    bool                    `json:"matched"`
+	Outcome    provider.CheckInOutcome `json:"outcome,omitempty"`
+	Method     string                  `json:"method,omitempty"`
+	Path       string                  `json:"path,omitempty"`
+	StatusCode int                     `json:"status_code,omitempty"`
+	Summary    string                  `json:"summary,omitempty"`
+}
+
+// DOMSnapshot holds local-only page state captured through agent-browser for
+// deterministic Tier 2 verification. Raw BodyText must never be sent to a VLM.
+type DOMSnapshot struct {
+	URL                    string
+	Refs                   []agentbrowser.Ref
+	BodyText               string
+	SuccessSelectorMatched bool
+	AlreadySelectorMatched bool
+}
+
 type State struct {
-	URL            string
-	Ready          bool
-	Challenge      bool
-	LoginRequired  bool
-	TOTPRequired   bool
-	Completed      bool
-	Token          string
-	Code           string
-	SiteToken      string
-	DocumentStatus int
+	URL             string
+	Ready           bool
+	Challenge       bool
+	LoginRequired   bool
+	TOTPRequired    bool
+	Completed       bool
+	Token           string
+	Code            string
+	SiteToken       string
+	DocumentStatus  int
+	Outcome         provider.CheckInOutcome
+	EvidenceLevel   provider.EvidenceLevel
+	EvidenceSummary string
+	NetworkEvidence *NetworkEvidence
 }
 
 type Snapshot struct {
-	Image         []byte
-	MIMEType      string
-	Marks         []llm.ElementMark
-	Width, Height int
+	Image          []byte
+	MIMEType       string
+	Engine         string
+	Generation     uint64
+	Refs           []llm.SnapshotRef
+	SanitizedTree  string
+	UntrustedBlock string
+	DOMState       *DOMSnapshot
+	Marks          []llm.ElementMark
+	Width, Height  int
 }
 
 // LoginInput 的值只允许由本地浏览器填写，决不能发送给视觉模型。
@@ -91,6 +125,13 @@ type Session interface {
 	FillLogin(context.Context, LoginInput) (bool, error)
 	Cookies(context.Context, []string) ([]Cookie, error)
 	Close() error
+}
+
+// DOMStateCapturer is an optional Session capability implemented by sessions
+// backed by agent-browser so the solver can verify Tier 2 DOM transitions
+// locally without spending another VLM call or screenshot.
+type DOMStateCapturer interface {
+	CaptureDOMState(context.Context, Goal) (*DOMSnapshot, error)
 }
 
 func Origin(raw string) (string, error) {

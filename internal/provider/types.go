@@ -102,11 +102,32 @@ type AccountProfile struct {
 	CheckedAt time.Time         `json:"checked_at"`
 }
 
+type CheckInOutcome string
+
+const (
+	CheckInOutcomeSucceeded        CheckInOutcome = "succeeded"
+	CheckInOutcomeAlreadyCheckedIn CheckInOutcome = "already_checked_in"
+	CheckInOutcomeFailed           CheckInOutcome = "failed"
+	CheckInOutcomeUnknown          CheckInOutcome = "unknown"
+)
+
+type EvidenceLevel string
+
+const (
+	EvidenceNone       EvidenceLevel = "none"
+	EvidenceNetwork    EvidenceLevel = "network"
+	EvidenceDOMState   EvidenceLevel = "dom_state"
+	EvidenceQuotaDelta EvidenceLevel = "quota_delta"
+)
+
 type CheckInResult struct {
-	Succeeded bool      `json:"succeeded"`
-	Message   string    `json:"message,omitempty"`
-	Reward    string    `json:"reward,omitempty"`
-	CheckedAt time.Time `json:"checked_at"`
+	Succeeded       bool           `json:"succeeded"`
+	Outcome         CheckInOutcome `json:"outcome,omitempty"`
+	EvidenceLevel   EvidenceLevel  `json:"evidence_level,omitempty"`
+	EvidenceSummary string         `json:"evidence_summary,omitempty"`
+	Message         string         `json:"message,omitempty"`
+	Reward          string         `json:"reward,omitempty"`
+	CheckedAt       time.Time      `json:"checked_at"`
 }
 
 type UsageSnapshot struct {
@@ -321,6 +342,11 @@ type ChallengeCookie struct {
 
 type ChallengeSolution struct {
 	ActionCompleted bool              `json:"action_completed,omitempty"`
+	ActionExecuted  bool              `json:"action_executed,omitempty"`
+	ActionOutcome   CheckInOutcome    `json:"action_outcome,omitempty"`
+	EvidenceLevel   EvidenceLevel     `json:"evidence_level,omitempty"`
+	EvidenceSummary string            `json:"evidence_summary,omitempty"`
+	Engine          string            `json:"engine,omitempty"`
 	Token           string            `json:"token,omitempty"`
 	Code            string            `json:"code,omitempty"`
 	Headers         map[string]string `json:"headers,omitempty"`
