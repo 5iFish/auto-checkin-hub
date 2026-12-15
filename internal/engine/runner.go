@@ -248,29 +248,34 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 	if manual {
 		ctx = provider.ContextWithManualCheckIn(ctx)
 	}
+	var attemptedPlan *time.Time
+	if !manual && account.PlannedAt != nil {
+		plan := *account.PlannedAt
+		attemptedPlan = &plan
+	}
 	r.updateJob(jobID, func(j *Job) { j.Status = JobRunning; now := time.Now().UTC(); j.StartedAt = &now })
 	if err := r.store.SetAccountStatus(ctx, account.ID, "running", ""); err != nil {
 		log.Printf("checkin job=%s account=%d set running status failed: %v", jobID, account.ID, err)
 	}
 	log.Printf("checkin start job=%s account=%d site_type=%s checkin_mode=%s", jobID, account.ID, account.SiteType, account.CheckInMode)
 	if err := r.waitGlobalSpacing(ctx); err != nil {
-		r.fail(jobID, account.ID, err)
+		r.fail(jobID, account.ID, err, attemptedPlan)
 		return
 	}
 	p, err := r.registry.Get(provider.SiteType(account.SiteType))
 	if err != nil {
-		r.fail(jobID, account.ID, errors.New("provider unavailable"))
+		r.fail(jobID, account.ID, errors.New("provider unavailable"), attemptedPlan)
 		return
 	}
 	proxy, bound, err := r.store.AccountProxy(ctx, account.ID)
 	if err != nil {
-		r.fail(jobID, account.ID, err)
+		r.fail(jobID, account.ID, err, attemptedPlan)
 		return
 	}
 	if bound {
 		transport, err := provider.NewProxyTransport(provider.ProxyConfig{URL: proxy.URL, Username: proxy.Username, Password: proxy.Password})
 		if err != nil {
-			r.fail(jobID, account.ID, err)
+			r.fail(jobID, account.ID, err, attemptedPlan)
 			return
 		}
 		defer transport.CloseIdleConnections()
@@ -278,7 +283,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 	}
 	snapshot, err := storage.LoadCredentialSnapshot(ctx, r.store, account.ID)
 	if err != nil {
-		r.fail(jobID, account.ID, errors.New("unable to read encrypted credentials"))
+		r.fail(jobID, account.ID, errors.New("unable to read encrypted credentials"), attemptedPlan)
 		return
 	}
 	creds := provider.Credentials(snapshot.Values)
@@ -321,7 +326,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 			}
 		}
 		if saveErr := flush(); saveErr != nil {
-			r.fail(jobID, account.ID, errors.New("failed to save rotated credentials (CAS conflict)"))
+			r.fail(jobID, account.ID, errors.New("failed to save rotated credentials (CAS conflict)"), attemptedPlan)
 			return
 		}
 		if runErr == nil {
@@ -369,21 +374,22 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 				checked = time.Now().UTC()
 			}
 			record := storage.CheckInRecord{
-				Status:        status,
-				Outcome:       string(outcome),
-				Message:       logMessage,
-				Reward:        result.Reward,
-				QuotaBefore:   quotaBefore,
-				QuotaAfter:    quotaAfter,
-				EvidenceLevel: string(result.EvidenceLevel),
-				CheckedInAt:   checked,
+				AttemptedPlanAt: attemptedPlan,
+				Status:          status,
+				Outcome:         string(outcome),
+				Message:         logMessage,
+				Reward:          result.Reward,
+				QuotaBefore:     quotaBefore,
+				QuotaAfter:      quotaAfter,
+				EvidenceLevel:   string(result.EvidenceLevel),
+				CheckedInAt:     checked,
 			}
 			saveCtx, saveCancel := r.terminalContext()
 			saveErr := r.store.SaveCheckInRecord(saveCtx, account.ID, record)
 			saveCancel()
 			if saveErr != nil {
 				log.Printf("checkin job=%s account=%d persist result failed: %v", jobID, account.ID, saveErr)
-				r.fail(jobID, account.ID, errors.New("failed to store check-in result"))
+				r.fail(jobID, account.ID, errors.New("failed to store check-in result"), attemptedPlan)
 				return
 			}
 			r.updateJob(jobID, func(j *Job) {
@@ -413,10 +419,11 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 			if r.solver == nil {
 				saveCtx, saveCancel := r.terminalContext()
 				if err := r.store.SaveCheckInRecord(saveCtx, account.ID, storage.CheckInRecord{
-					Status:      "challenge_required",
-					Outcome:     "challenge_required",
-					Message:     "interactive challenge required",
-					CheckedInAt: time.Now().UTC(),
+					AttemptedPlanAt: attemptedPlan,
+					Status:          "challenge_required",
+					Outcome:         "challenge_required",
+					Message:         "interactive challenge required",
+					CheckedInAt:     time.Now().UTC(),
 				}); err != nil {
 					log.Printf("checkin job=%s account=%d persist challenge_required log failed: %v", jobID, account.ID, err)
 					if statusErr := r.store.SetAccountStatus(saveCtx, account.ID, "challenge_required", "interactive challenge required"); statusErr != nil {
@@ -444,7 +451,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 				} else {
 					log.Printf("checkin solve_ok job=%s account=%d attempt=%d duration_ms=%d outcome=%s evidence=%s", jobID, account.ID, retry+1, time.Since(solveStart).Milliseconds(), solution.ActionOutcome, solution.EvidenceLevel)
 					if err := snapshot.Reload(ctx); err != nil {
-						r.fail(jobID, account.ID, errors.New("failed to reload browser credentials"))
+						r.fail(jobID, account.ID, errors.New("failed to reload browser credentials"), attemptedPlan)
 						return
 					}
 					ctx = provider.ContextWithChallenge(ctx, solution)
@@ -491,10 +498,11 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 	}
 	saveCtx, saveCancel := r.terminalContext()
 	if err := r.store.SaveCheckInRecord(saveCtx, account.ID, storage.CheckInRecord{
-		Status:      "failed",
-		Outcome:     "failed",
-		Message:     message,
-		CheckedInAt: time.Now().UTC(),
+		AttemptedPlanAt: attemptedPlan,
+		Status:          "failed",
+		Outcome:         "failed",
+		Message:         message,
+		CheckedInAt:     time.Now().UTC(),
 	}); err != nil {
 		log.Printf("checkin job=%s account=%d persist failure log failed: %v", jobID, account.ID, err)
 		if statusErr := r.store.SetAccountStatus(saveCtx, account.ID, "failed", message); statusErr != nil {
@@ -601,10 +609,16 @@ func (r *Runner) terminalContext() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), terminalPersistenceTimeout)
 }
 
-func (r *Runner) fail(jobID string, accountID int64, err error) {
+func (r *Runner) fail(jobID string, accountID int64, err error, attemptedPlan *time.Time) {
 	saveCtx, saveCancel := r.terminalContext()
 	defer saveCancel()
-	if saveErr := r.store.SaveCheckIn(saveCtx, accountID, "failed", err.Error(), time.Now().UTC()); saveErr != nil {
+	if saveErr := r.store.SaveCheckInRecord(saveCtx, accountID, storage.CheckInRecord{
+		AttemptedPlanAt: attemptedPlan,
+		Status:          "failed",
+		Outcome:         "failed",
+		Message:         err.Error(),
+		CheckedInAt:     time.Now().UTC(),
+	}); saveErr != nil {
 		log.Printf("checkin job=%s account=%d persist fail log failed: %v", jobID, accountID, saveErr)
 		if setErr := r.store.SetAccountStatus(saveCtx, accountID, "failed", err.Error()); setErr != nil {
 			log.Printf("checkin job=%s account=%d persist fail status failed: %v", jobID, accountID, setErr)

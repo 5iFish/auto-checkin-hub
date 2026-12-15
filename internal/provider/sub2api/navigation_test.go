@@ -114,3 +114,16 @@ func TestNegatedClaimTextCannotBeReportedAlreadyCheckedIn(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckInRuleAndDuplicateMessages(t *testing.T) {
+	for _, msg := range []string{"领取成功后可使用积分", "若本轮已领取不再发放", "If you already claimed today, come back tomorrow", "满足条件即可签到", "本轮未签到", "not yet checked in"} {
+		if isAlreadyCheckedInMessage(msg) || hasCheckInSuccessMessage(msg) {
+			t.Errorf("rule or negation counted as proof: %q", msg)
+		}
+	}
+	for _, msg := range []string{"今日已领取，请勿重复领取", "already claimed", "本轮已领取"} {
+		if !isAlreadyCheckedInMessage(msg) {
+			t.Errorf("lost duplicate: %q", msg)
+		}
+	}
+}

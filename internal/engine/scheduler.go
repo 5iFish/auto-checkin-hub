@@ -94,7 +94,7 @@ func (s *Scheduler) initialize(ctx context.Context) error {
 			// Any attempt at or after this plan consumes the slot, even when its
 			// outcome is failed/unknown. Restart must not turn that attempt into
 			// an automatic duplicate check-in.
-			attemptedThisPlan := account.LastAttemptPlannedAt != nil && account.LastAttemptPlannedAt.Equal(*account.PlannedAt)
+			attemptedThisPlan := account.LastAttemptPlannedAt != nil && account.LastAttemptPlannedAt.Equal(*account.PlannedAt) && account.LastAttemptAt != nil && !account.LastAttemptAt.Before(*account.PlannedAt)
 			if attemptedThisPlan || s.doneForPlanned(account, *account.PlannedAt) {
 				planned, e := s.nextFor(account, now)
 				if e != nil {

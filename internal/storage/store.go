@@ -161,7 +161,7 @@ var schemaV5 = []string{
 
 // schemaV6 repairs only the known legacy browser-action false-success shape:
 // Sub2API account, successful account state, a next-day plan, and a matching
-// old success log with no outcome/evidence. The immutable historical log is
+// old success log with no outcome or trusted evidence. The immutable historical log is
 // retained; its account-level timestamp becomes an attempt so startup can
 // schedule one verification instead of trusting it as this cycle's success.
 var schemaV6 = []string{
@@ -184,15 +184,14 @@ var schemaV6 = []string{
 	       WHERE l.account_id = accounts.id
 	         AND l.checked_in_at = accounts.last_checkin_at
 	         AND l.status = 'succeeded'
-	         AND COALESCE(l.outcome, '') = ''
-	         AND COALESCE(l.evidence_level, '') = ''
+	       AND COALESCE(l.outcome, '') = ''
 	   )
 	   AND NOT EXISTS (
 	       SELECT 1 FROM checkin_logs AS trusted
 	       WHERE trusted.account_id = accounts.id
 	         AND trusted.checked_in_at = accounts.last_checkin_at
 	         AND trusted.status IN ('succeeded','already_checked_in')
-	         AND trusted.evidence_level IN ('network','dom')
+	         AND trusted.evidence_level IN ('network','dom_state')
 	   )`,
 }
 

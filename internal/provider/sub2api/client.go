@@ -310,7 +310,7 @@ func containsAny(text string, needles ...string) bool {
 
 func isAlreadyCheckedInMessage(text string) bool {
 	lower := strings.ToLower(strings.TrimSpace(text))
-	if lower == "" || hasCheckInFailureMessage(lower) {
+	if lower == "" || hasCheckInFailureMessage(lower) || (isInstructionalSub2APICheckInMessage(lower) && !hasExplicitSub2APICurrentState(lower)) {
 		return false
 	}
 	if containsAny(lower,
@@ -322,6 +322,7 @@ func isAlreadyCheckedInMessage(text string) bool {
 		return false
 	}
 	return containsAny(lower,
+		"already claimed", "already claimed today", "\u4eca\u65e5\u5df2\u9886\u53d6", "\u672c\u8f6e\u5df2\u9886\u53d6",
 		"already checked in",
 		"checked in today",
 		"今日已签到",
@@ -334,13 +335,29 @@ func isAlreadyCheckedInMessage(text string) bool {
 	)
 }
 
+func hasExplicitSub2APICurrentState(lower string) bool {
+	if containsAny(lower, "\u5982\u679c", "\u82e5\u672c\u8f6e", "\u82e5\u60a8", "\u5982\u9700", "if you", "if the", "when you", "after a successful", "after you claim") {
+		return false
+	}
+	return containsAny(lower, "already checked in", "checked in today", "already claimed", "already claimed today", "\u4eca\u65e5\u5df2\u9886\u53d6", "\u672c\u8f6e\u5df2\u9886\u53d6", "\u4eca\u65e5\u5df2\u7b7e\u5230", "\u4eca\u5929\u5df2\u7b7e\u5230", "\u672c\u8f6e\u5df2\u7b7e\u5230")
+}
+
+func isInstructionalSub2APICheckInMessage(lower string) bool {
+	return containsAny(lower,
+		"\u9886\u53d6\u6210\u529f\u540e", "\u7b7e\u5230\u6210\u529f\u540e", "\u6253\u5361\u6210\u529f\u540e", "\u6210\u529f\u540e\u53ef", "\u6ee1\u8db3\u6761\u4ef6", "\u6761\u4ef6\u6ee1\u8db3", "\u5373\u53ef\u7b7e\u5230", "\u7b7e\u5230\u89c4\u5219", "\u9886\u53d6\u89c4\u5219", "\u9886\u53d6\u8bf4\u660e", "\u6d3b\u52a8\u8bf4\u660e", "\u4e0d\u53ef\u91cd\u590d\u7b7e\u5230", "\u7981\u6b62\u91cd\u590d\u7b7e\u5230", "\u8bf7\u52ff\u91cd\u590d\u7b7e\u5230", "\u5982\u679c", "\u82e5\u672c\u8f6e", "\u82e5\u60a8", "\u5982\u9700", "if you", "if the", "when you", "after a successful", "after you claim", "check-in rules", "claim rules")
+}
+
 func hasCheckInFailureMessage(text string) bool {
 	lower := strings.ToLower(strings.TrimSpace(text))
 	if lower == "" {
 		return false
 	}
+	if isInstructionalSub2APICheckInMessage(lower) && !hasExplicitSub2APICurrentState(lower) {
+		return true
+	}
 	return containsAny(lower,
-		"not claimed", "not yet claimed", "\u672a\u9886\u53d6", "\u5c1a\u672a\u9886\u53d6", "\u8fd8\u672a\u9886\u53d6", "\u672a\u80fd\u9886\u53d6",
+		"if ", "when ", "after a successful", "after you claim", "check-in rules", "claim rules", "not claimed", "not yet claimed", "\u672a\u9886\u53d6", "\u5c1a\u672a\u9886\u53d6", "\u8fd8\u672a\u9886\u53d6", "\u672a\u80fd\u9886\u53d6",
+		"not checked in", "not yet checked in", "not signed in", "\u672a\u7b7e\u5230", "\u5c1a\u672a\u7b7e\u5230", "\u8fd8\u672a\u7b7e\u5230", "\u672a\u5b8c\u6210\u7b7e\u5230",
 		"failed", "fail", "error", "denied", "rejected", "disabled", "expired", "revoked",
 		"unauthorized", "forbidden", "invalid", "not enabled", "not checked in",
 		"失败", "错误", "拒绝", "未开启", "关闭", "无效", "无法", "异常", "未满足", "不足", "请先",
@@ -349,7 +366,7 @@ func hasCheckInFailureMessage(text string) bool {
 
 func hasCheckInSuccessMessage(text string) bool {
 	lower := strings.ToLower(strings.TrimSpace(text))
-	if lower == "" || hasCheckInFailureMessage(lower) {
+	if lower == "" || hasCheckInFailureMessage(lower) || isInstructionalSub2APICheckInMessage(lower) {
 		return false
 	}
 	return containsAny(lower,

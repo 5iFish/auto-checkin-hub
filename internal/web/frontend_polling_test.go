@@ -185,7 +185,7 @@ async function runScenario(name, fetchHandler) {
     return timer;
   };
   await flushMicrotasks();
-  return { getNode, timers, intervals, flushMicrotasks, runNextTimer };
+  return { getNode, timers, intervals, storage, flushMicrotasks, runNextTimer };
 }
 
 (async () => {
@@ -380,25 +380,68 @@ async function runScenario(name, fetchHandler) {
     if (path === "/api/v1/system/info") return ok({ version: "test", providers: [], browser: {} });
     if (path === "/api/v1/proxies") return ok({ proxies: [] });
     if (path.startsWith("/api/v1/usage/summary")) return ok({ totals: {}, accounts: [], models: [], series: [] });
+    if (path === "/api/v1/checkin/run-all") return ok({ jobs: [{ id: "j10", account_id: 10, status: "queued" }] });
     if (path === "/api/v1/accounts") {
       initialAccountRead++;
       if (initialAccountRead === 1) return ok({ accounts: [{ id: 9, name: "stale", site_type: "newapi", base_url: "https://site.test", status: "running" }] });
-      return new Promise((resolve) => { resolveStaleAccounts = resolve; });
+      if (initialAccountRead === 2) return new Promise((resolve) => { resolveStaleAccounts = resolve; });
+      return ok({ accounts: [{ id: 10, name: "new", site_type: "newapi", base_url: "https://site.test", status: "running" }] });
     }
     if (path === "/api/v1/jobs") {
       if (initialAccountRead === 1) return ok({ jobs: [{ id: "j9", account_id: 9, status: "running" }] });
-      return new Promise((resolve) => { resolveStaleJobs = resolve; });
+      if (initialAccountRead === 2) return new Promise((resolve) => { resolveStaleJobs = resolve; });
+      return ok({ jobs: [{ id: "j10", account_id: 10, status: "running" }] });
     }
     return ok({});
   });
   assert.ok(await s4.runNextTimer((t) => t.delay === 2500), "expected poll request");
   s4.getNode("#logout").click();
+  assert.strictEqual(s4.intervals.size, 0, "ticker must be cleared on logout");
+  assert.ok(!s4.timers.some((t) => !t.cancelled && (t.delay === 1500 || t.delay === 2500)), "scheduled poll must be cleared on logout");
+  s4.storage.set("ach-session", "new-token");
+  s4.getNode("#run-all").click();
+  await s4.flushMicrotasks();
+  // Relogin and run-all must not deadlock behind a stale request.
+  assert.ok(s4.getNode("#accounts-message").textContent.includes("\u7b7e\u5230\u6267\u884c\u4e2d"), "new run-all should remain active");
+  assert.ok(await s4.runNextTimer((t) => t.delay === 1500), "new poll blocked by old in-flight request");
+  const runningMessage = s4.getNode("#accounts-message").textContent;
+  const runningIntervals = s4.intervals.size;
   resolveStaleAccounts(ok({ accounts: [{ id: 9, name: "stale", site_type: "newapi", base_url: "https://site.test", status: "running" }] }));
   resolveStaleJobs(ok({ jobs: [{ id: "j9", account_id: 9, status: "running" }] }));
   await s4.flushMicrotasks();
-  assert.strictEqual(s4.intervals.size, 0, "stale response recreated elapsed interval after logout");
-  assert.ok(!s4.timers.some((t) => !t.cancelled), "stale response scheduled a poll after logout");
-
+  assert.strictEqual(s4.intervals.size, runningIntervals, "old request changed ticker for new run");
+  assert.strictEqual(s4.getNode("#accounts-message").textContent, runningMessage, "old response overwrote new run state");
+  assert.ok(s4.timers.some((t) => !t.cancelled && t.delay === 2500), "new run polling stopped after stale response");
+  // A poll error made stale by a new optimistic run must neither overwrite it nor strand polling.
+  let pollAccountReads = 0, rejectOldPoll;
+  const s5 = await runScenario("stale-poll-error-after-run-all", (path) => {
+    if (path === "/api/v1/health") return ok({ status: "ok" });
+    if (path === "/api/v1/settings") return ok({ checkin_at: "09:00", jitter_minutes: 0, timezone: "UTC" });
+    if (path === "/api/v1/system/info") return ok({ version: "test", providers: [], browser: {} });
+    if (path === "/api/v1/proxies") return ok({ proxies: [] });
+    if (path.startsWith("/api/v1/usage/summary")) return ok({ totals: {}, accounts: [], models: [], series: [] });
+    if (path === "/api/v1/checkin/run-all") return ok({ jobs: [{ id: "j10", account_id: 10, status: "queued" }] });
+    if (path === "/api/v1/accounts") {
+      pollAccountReads++;
+      if (pollAccountReads === 1) return ok({ accounts: [{ id: 9, name: "stale", site_type: "newapi", base_url: "https://site.test", status: "running" }] });
+      if (pollAccountReads === 2) return new Promise((_, reject) => { rejectOldPoll = reject; });
+      return ok({ accounts: [{ id: 10, name: "new", site_type: "newapi", base_url: "https://site.test", status: "running" }] });
+    }
+    if (path === "/api/v1/jobs") return ok({ jobs: [{ id: pollAccountReads >= 3 ? "j10" : "j9", account_id: pollAccountReads >= 3 ? 10 : 9, status: "running" }] });
+    return ok({});
+  });
+  assert.ok(await s5.runNextTimer((t) => t.delay === 2500), "expected old poll before run-all");
+  s5.getNode("#run-all").click();
+  await s5.flushMicrotasks();
+  const optimisticMessage = s5.getNode("#accounts-message").textContent;
+  assert.strictEqual(s5.intervals.size, 1, "run-all should start tracking its optimistic job");
+  assert.ok(await s5.runNextTimer((t) => t.delay === 1500), "optimistic poll timer did not fire");
+  rejectOldPoll(new Error("stale poll failed"));
+  await s5.flushMicrotasks();
+  assert.strictEqual(s5.getNode("#accounts-message").textContent, optimisticMessage, "stale catch overwrote new run");
+  assert.ok(s5.timers.some((t) => !t.cancelled && (t.delay === 1500 || t.delay === 2500)), "new run stranded after stale poll catch");
+  assert.ok(await s5.runNextTimer((t) => t.delay === 1500 || t.delay === 2500), "new run polling timer did not fire");
+  assert.ok(pollAccountReads >= 3, "new run did not issue a follow-up poll");
   console.log("FRONTEND_POLLING_TESTS_OK");
 })().catch((err) => {
   console.error(err);

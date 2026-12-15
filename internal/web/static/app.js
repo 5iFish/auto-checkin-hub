@@ -874,6 +874,7 @@
       elapsedTimer = null;
     }
     pollEpoch += 1;
+    pollInFlight = false;
     accountLoadSequence += 1;
     accountStateEpoch += 1;
     // Do not pretend an in-flight request settled; its identity guard keeps
@@ -1016,7 +1017,7 @@
         if (summary) accountsMessage.textContent = summary;
       }
     } catch (error) {
-      if (epoch !== pollEpoch || token !== sessionToken()) return;
+      if (epoch !== pollEpoch || token !== sessionToken() || stateEpoch !== accountStateEpoch) return;
       if (setAuthError(error)) {
         stopPolling(true);
         return;
@@ -1026,7 +1027,14 @@
       accountsMessage.textContent = `签到状态刷新暂时失败（${error.message}），${Math.round(backoff / 1000)}s 后自动重试…`;
       scheduleRunningPoll(backoff);
     } finally {
-      if (pollInFlight === requestID) pollInFlight = false;
+      if (pollInFlight === requestID) {
+        pollInFlight = false;
+        // A newer optimistic run can invalidate this response while its timer
+        // was unable to start because this request was still in flight.
+        if (epoch === pollEpoch && sessionToken() && activeRunStarts.size > 0) {
+          scheduleRunningPoll(POLL_BASE_INTERVAL_MS);
+        }
+      }
     }
   }
 

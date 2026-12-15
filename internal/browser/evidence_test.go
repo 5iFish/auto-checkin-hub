@@ -407,3 +407,22 @@ func TestInstructionalDOMTextIsNotAlreadyCheckedIn(t *testing.T) {
 		t.Fatalf("real already-checked-in state no longer recognized: %q %v", outcome, ok)
 	}
 }
+
+func TestConditionalCheckInEvidence(t *testing.T) {
+	for _, message := range []string{"领取成功后可使用积分", "如果本轮已签到，请等待明天", "若本轮已领取不再发放", "签到成功后奖励到账", "满足条件即可签到", "If you already claimed today, come back tomorrow", "After a successful check-in, rewards appear here", "不可重复签到", "请勿重复签到"} {
+		body := []byte(`{"success":true,"message":"` + message + `"}`)
+		ev := EvaluateNetworkResponse(Goal{Kind: "browser_action"}, []string{"https://site.test"}, "POST", "https://site.test/api/checkin", 200, body)
+		if ev.Outcome == provider.CheckInOutcomeSucceeded || ev.Outcome == provider.CheckInOutcomeAlreadyCheckedIn {
+			t.Errorf("%q => %+v", message, ev)
+		}
+		dom := &DOMSnapshot{URL: "https://site.test/checkin", BodyText: message}
+		if _, _, ok := EvaluateDOMTransition(nil, dom, false, []string{"https://site.test"}); ok {
+			t.Errorf("instruction counted as DOM evidence: %q", message)
+		}
+	}
+	for _, msg := range []string{"今日已领取，请勿重复领取", "already claimed"} {
+		if !hasAlreadyCheckedInPayload(map[string]any{"message": msg, "reward": 3}) {
+			t.Errorf("lost duplicate: %q", msg)
+		}
+	}
+}

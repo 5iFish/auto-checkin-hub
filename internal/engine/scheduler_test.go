@@ -294,3 +294,121 @@ func TestSchedulerRestartDoesNotRetryAttemptedUnknownPlan(t *testing.T) {
 		t.Fatalf("attempted unknown plan was retried on restart: %v", a.PlannedAt)
 	}
 }
+
+func TestManualAttemptDoesNotConsumeFutureSchedule(t *testing.T) {
+	ctx := context.Background()
+	store := testEngineStore(t)
+	id := addTestAccount(t, store)
+	tomorrow := time.Now().In(mustLocation("Asia/Shanghai")).AddDate(0, 0, 1)
+	plan := time.Date(tomorrow.Year(), tomorrow.Month(), tomorrow.Day(), 9, 15, 0, 0, tomorrow.Location()).UTC()
+	if err := store.SetAccountPlannedAt(ctx, id, plan); err != nil {
+		t.Fatal(err)
+	}
+	runner := newTestRunner(store, fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
+		return provider.CheckInResult{Succeeded: true, Message: "ok", CheckedAt: time.Now()}, nil
+	}}, nil)
+	defer runner.Close()
+	job, err := runner.Enqueue(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j := awaitJob(t, runner, job.ID); j.Status != JobSucceeded {
+		t.Fatalf("manual: %+v", j)
+	}
+	a, err := store.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.LastAttemptPlannedAt != nil {
+		t.Errorf("manual run consumed %v", a.LastAttemptPlannedAt)
+	}
+	// Also tolerate a stray future marker written before the fix.
+	if _, err := store.DB().ExecContext(ctx, `UPDATE accounts SET last_attempt_planned_at=planned_at WHERE id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	now := plan.Add(time.Minute)
+	s := NewScheduler(store, runner, config.ScheduleConfig{}, SchedulerOptions{Now: func() time.Time { return now }, Random: noRandom})
+	if err := s.initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a, err = store.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.PlannedAt == nil || !a.PlannedAt.Equal(now.Add(2*time.Minute)) {
+		t.Fatalf("lost tomorrow's slot: %v", a.PlannedAt)
+	}
+}
+
+func TestScheduledFailureConsumesOnlyDispatchedPlan(t *testing.T) {
+	ctx := context.Background()
+	store := testEngineStore(t)
+	id := addTestAccount(t, store)
+	now := time.Now().UTC()
+	plan := now.Add(-time.Minute)
+	if err := store.SetAccountPlannedAt(ctx, id, plan); err != nil {
+		t.Fatal(err)
+	}
+	account, err := store.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := newTestRunner(store, fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
+		return provider.CheckInResult{Message: "failed"}, nil
+	}}, nil)
+	defer runner.Close()
+	jobs := runner.EnqueueBatch(ctx, []storage.Account{account})
+	if len(jobs) != 1 || awaitJob(t, runner, jobs[0].ID).Status != JobFailed {
+		t.Fatal("expected scheduled failure")
+	}
+	a, err := store.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.LastAttemptPlannedAt == nil || !a.LastAttemptPlannedAt.Equal(plan) {
+		t.Fatal("missing scheduled attempt")
+	}
+	s := NewScheduler(store, runner, config.ScheduleConfig{}, SchedulerOptions{Now: func() time.Time { return now }, Random: noRandom})
+	if err := s.initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a, err = store.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected, err := s.nextFor(account, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.PlannedAt == nil || !a.PlannedAt.Equal(expected) {
+		t.Fatalf("retried completed plan: %v", a.PlannedAt)
+	}
+}
+
+func TestScheduledPreflightFailureConsumesDispatchedPlan(t *testing.T) {
+	ctx := context.Background()
+	store := testEngineStore(t)
+	id := addTestAccount(t, store)
+	now := time.Now().UTC()
+	plan := now.Add(-time.Minute)
+	if err := store.SetAccountPlannedAt(ctx, id, plan); err != nil {
+		t.Fatal(err)
+	}
+	account, err := store.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := NewRunner(store, provider.NewRegistry(), RunnerOptions{Sleeper: noSleep, Random: noRandom})
+	defer runner.Close()
+	jobs := runner.EnqueueBatch(ctx, []storage.Account{account})
+	if len(jobs) != 1 || awaitJob(t, runner, jobs[0].ID).Status != JobFailed {
+		t.Fatal("expected provider-unavailable preflight failure")
+	}
+	account, err = store.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if account.LastAttemptPlannedAt == nil || !account.LastAttemptPlannedAt.Equal(plan) {
+		t.Fatalf("preflight failure did not consume dispatched plan: %+v", account)
+	}
+}

@@ -269,14 +269,22 @@ func (s *Store) SetAccountPlannedAt(ctx context.Context, id int64, planned time.
 }
 
 type CheckInRecord struct {
-	Status        string
-	Outcome       string
-	Message       string
-	Reward        string
-	QuotaBefore   *int64
-	QuotaAfter    *int64
-	EvidenceLevel string
-	CheckedInAt   time.Time
+	AttemptedPlanAt *time.Time
+	Status          string
+	Outcome         string
+	Message         string
+	Reward          string
+	QuotaBefore     *int64
+	QuotaAfter      *int64
+	EvidenceLevel   string
+	CheckedInAt     time.Time
+}
+
+func nullableTime(v *time.Time) any {
+	if v == nil {
+		return nil
+	}
+	return v.UTC().Format(time.RFC3339Nano)
 }
 
 func nullableInt64(v *int64) any {
@@ -323,11 +331,11 @@ func (s *Store) SaveCheckInRecord(ctx context.Context, id int64, record CheckInR
 		SET status=?,
 			last_error=CASE WHEN ? IN ('succeeded','already_checked_in') THEN '' ELSE ? END,
 			last_attempt_at=?,
-			last_attempt_planned_at=planned_at,
+			last_attempt_planned_at=CASE WHEN ? IS NOT NULL THEN ? ELSE last_attempt_planned_at END,
 			last_checkin_at=CASE WHEN ? IN ('succeeded','already_checked_in') THEN ? ELSE last_checkin_at END,
 			updated_at=CURRENT_TIMESTAMP
 		WHERE id=?`,
-		record.Status, record.Status, record.Message, ts, record.Status, ts, id); err != nil {
+		record.Status, record.Status, record.Message, ts, nullableTime(record.AttemptedPlanAt), nullableTime(record.AttemptedPlanAt), record.Status, ts, id); err != nil {
 		return err
 	}
 	return tx.Commit()
