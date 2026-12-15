@@ -98,6 +98,30 @@ func TestRunnerRecoversStaleRunningAccountsOnStartup(t *testing.T) {
 	}
 }
 
+func TestRunnerPersistsFailureLogWhenSetupContextExpires(t *testing.T) {
+	store := testEngineStore(t)
+	id := addTestAccount(t, store)
+	r := NewRunner(store, provider.NewRegistry(fakeProvider{}), RunnerOptions{
+		Sleeper:    noSleep,
+		Random:     noRandom,
+		JobTimeout: time.Nanosecond,
+	})
+	defer r.Close()
+
+	job, err := r.Enqueue(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := awaitJob(t, r, job.ID)
+	if finished.Status != JobFailed {
+		t.Fatalf("expected setup timeout to fail job, got %+v", finished)
+	}
+	logs, err := store.RecentCheckInLogs(context.Background(), id, time.Now())
+	if err != nil || len(logs) != 1 || logs[0].Status != "failed" {
+		t.Fatalf("expected setup failure to persist a failed check-in log, got logs=%+v err=%v", logs, err)
+	}
+}
+
 func TestRunnerCapsRetriesOnSolverTimeout(t *testing.T) {
 	store := testEngineStore(t)
 	id := addTestAccount(t, store)

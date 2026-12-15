@@ -597,8 +597,11 @@ func (r *Runner) terminalContext() (context.Context, context.CancelFunc) {
 func (r *Runner) fail(jobID string, accountID int64, err error) {
 	saveCtx, saveCancel := r.terminalContext()
 	defer saveCancel()
-	if setErr := r.store.SetAccountStatus(saveCtx, accountID, "failed", err.Error()); setErr != nil {
-		log.Printf("checkin job=%s account=%d persist fail status failed: %v", jobID, accountID, setErr)
+	if saveErr := r.store.SaveCheckIn(saveCtx, accountID, "failed", err.Error(), time.Now().UTC()); saveErr != nil {
+		log.Printf("checkin job=%s account=%d persist fail log failed: %v", jobID, accountID, saveErr)
+		if setErr := r.store.SetAccountStatus(saveCtx, accountID, "failed", err.Error()); setErr != nil {
+			log.Printf("checkin job=%s account=%d persist fail status failed: %v", jobID, accountID, setErr)
+		}
 	}
 	if account, getErr := r.store.GetAccount(saveCtx, accountID); getErr == nil {
 		r.notifyAlert(saveCtx, account, err.Error())
