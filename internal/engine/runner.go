@@ -294,6 +294,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 		return snapshot.Flush(saveCtx)
 	}
 	var lastErr error
+	var lastCategory string
 	timeoutRetries := 0
 	for retry := 0; retry <= maxRetries; retry++ {
 		r.updateJob(jobID, func(j *Job) { j.Attempts = retry + 1 })
@@ -406,6 +407,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 			return
 		}
 		lastErr = runErr
+		lastCategory = classifyErrorLabel(runErr)
 		timedOut := isTimeoutError(runErr)
 		if errors.Is(runErr, provider.ErrChallengeRequired) {
 			if r.solver == nil {
@@ -432,8 +434,13 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 				solution, solveErr := r.solver.Solve(ctx, challenge)
 				if solveErr != nil {
 					timedOut = timedOut || isTimeoutError(solveErr)
-					log.Printf("checkin solve_failed job=%s account=%d attempt=%d duration_ms=%d category=%s", jobID, account.ID, retry+1, time.Since(solveStart).Milliseconds(), classifyErrorLabel(solveErr))
+					lastCategory = classifyErrorLabel(solveErr)
+					log.Printf("checkin solve_failed job=%s account=%d attempt=%d duration_ms=%d category=%s", jobID, account.ID, retry+1, time.Since(solveStart).Milliseconds(), lastCategory)
 					lastErr = errors.New(summarizeSolveError(solveErr))
+					var permanent interface{ NonRetryable() bool }
+					if errors.As(solveErr, &permanent) && permanent.NonRetryable() {
+						break
+					}
 				} else {
 					log.Printf("checkin solve_ok job=%s account=%d attempt=%d duration_ms=%d outcome=%s evidence=%s", jobID, account.ID, retry+1, time.Since(solveStart).Milliseconds(), solution.ActionOutcome, solution.EvidenceLevel)
 					if err := snapshot.Reload(ctx); err != nil {
@@ -449,7 +456,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 				lastErr = errors.New("provider returned an unsupported challenge")
 			}
 		} else {
-			log.Printf("checkin attempt_failed job=%s account=%d attempt=%d duration_ms=%d category=%s", jobID, account.ID, retry+1, time.Since(attemptStart).Milliseconds(), classifyErrorLabel(runErr))
+			log.Printf("checkin attempt_failed job=%s account=%d attempt=%d duration_ms=%d category=%s", jobID, account.ID, retry+1, time.Since(attemptStart).Milliseconds(), lastCategory)
 		}
 		if ctx.Err() != nil {
 			if lastErr == nil {
@@ -496,7 +503,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 	}
 	r.notifyAlert(saveCtx, account, message)
 	saveCancel()
-	log.Printf("checkin done job=%s account=%d status=%s duration_ms=%d category=%s", jobID, account.ID, JobFailed, time.Since(startedAt).Milliseconds(), classifyErrorLabel(lastErr))
+	log.Printf("checkin done job=%s account=%d status=%s duration_ms=%d category=%s", jobID, account.ID, JobFailed, time.Since(startedAt).Milliseconds(), lastCategory)
 	r.finish(jobID, JobFailed, "", message)
 }
 
