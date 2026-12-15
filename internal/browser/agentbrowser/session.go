@@ -51,6 +51,7 @@ type Client struct {
 	allowedOrigins  []string
 	sensitiveValues func() []string
 	stepTimeout     time.Duration
+	actionTimeout   time.Duration
 	generation      uint64
 	currentRefs     map[string]Ref
 	closed          bool
@@ -92,6 +93,13 @@ func Attach(ctx context.Context, cfg AttachConfig) (*Client, error) {
 	if stepTimeout <= 0 {
 		stepTimeout = defaultStepTimeout
 	}
+	actionTimeout := cfg.ActionTimeout
+	if actionTimeout <= 0 {
+		actionTimeout = defaultActionTimeout
+	}
+	if actionTimeout > stepTimeout {
+		actionTimeout = stepTimeout
+	}
 	sessionDir, err := os.MkdirTemp("", "ach-ab-*")
 	if err != nil {
 		return nil, wrapError(CategoryCommandFailed, "无法创建 agent-browser 临时会话目录", err)
@@ -122,6 +130,7 @@ func Attach(ctx context.Context, cfg AttachConfig) (*Client, error) {
 		allowedOrigins:  append([]string(nil), cfg.AllowedOrigins...),
 		sensitiveValues: cfg.SensitiveValues,
 		stepTimeout:     stepTimeout,
+		actionTimeout:   actionTimeout,
 	}
 
 	if err := c.bindAndVerifyTarget(ctx, cfg.ExpectedURL); err != nil {
@@ -215,12 +224,20 @@ func normalizePath(p string) string {
 // via agent-browser, rotates the ref generation, and produces a strictly
 // redacted untrusted-data prompt block.
 func (c *Client) Snapshot(ctx context.Context) (SnapshotResult, error) {
+	return c.SnapshotWithVerifiedURL(ctx, "")
+}
+
+// SnapshotWithVerifiedURL captures a fresh interactive accessibility snapshot
+// (`snapshot -i`). When verifiedURL is non-empty, it is validated against
+// AllowedOrigins locally to avoid an extra `agent-browser get url` subprocess
+// when the caller already verified the active page URL.
+func (c *Client) SnapshotWithVerifiedURL(ctx context.Context, verifiedURL string) (SnapshotResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return SnapshotResult{}, wrapError(CategoryCommandFailed, "agent-browser 会话已关闭", nil)
 	}
-	currentURL, err := c.verifyOriginLocked(ctx)
+	currentURL, err := c.resolveVerifiedURLLocked(ctx, verifiedURL)
 	if err != nil {
 		return SnapshotResult{}, err
 	}
@@ -240,6 +257,9 @@ func (c *Client) Snapshot(ctx context.Context) (SnapshotResult, error) {
 	}
 	if err := json.Unmarshal(rawData, &payload); err != nil {
 		return SnapshotResult{}, wrapError(CategoryCommandFailed, "无法解析 agent-browser snapshot 响应", err)
+	}
+	if origin := strings.TrimSpace(payload.Origin); origin != "" && !AllowedURL(origin, c.allowedOrigins) {
+		return SnapshotResult{}, ErrOriginViolation
 	}
 	secrets := c.collectSecrets()
 	disabledFromTree, checkedFromTree := parseTreeRefFlags(payload.Snapshot)
@@ -290,12 +310,19 @@ func (c *Client) Snapshot(ctx context.Context) (SnapshotResult, error) {
 // temp file, reads the bytes into memory, and deletes the file immediately.
 // Callers must ensure sensitive DOM regions are visually masked beforehand.
 func (c *Client) Screenshot(ctx context.Context) ([]byte, int, int, error) {
+	return c.ScreenshotWithVerifiedURL(ctx, "")
+}
+
+// ScreenshotWithVerifiedURL captures a PNG screenshot via agent-browser. When
+// verifiedURL is non-empty and allowed, it avoids spawning a redundant
+// `agent-browser get url` child process before taking the screenshot.
+func (c *Client) ScreenshotWithVerifiedURL(ctx context.Context, verifiedURL string) ([]byte, int, int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return nil, 0, 0, wrapError(CategoryCommandFailed, "agent-browser 会话已关闭", nil)
 	}
-	if _, err := c.verifyOriginLocked(ctx); err != nil {
+	if _, err := c.resolveVerifiedURLLocked(ctx, verifiedURL); err != nil {
 		return nil, 0, 0, err
 	}
 	shotPath := filepath.Join(c.sessionDir, fmt.Sprintf("shot-%s.png", NewNonce()[:12]))
@@ -341,7 +368,7 @@ func (c *Client) Execute(ctx context.Context, action Action) error {
 			return ErrStaleRef
 		}
 		err := c.execMutatingLocked(ctx, func() error {
-			_, runErr := c.runJSONLocked(ctx, "click", "@"+id)
+			_, runErr := c.runActionJSONLocked(ctx, "click", "@"+id)
 			return runErr
 		})
 		return err
@@ -351,13 +378,13 @@ func (c *Client) Execute(ctx context.Context, action Action) error {
 			return err
 		}
 		return c.execMutatingLocked(ctx, func() error {
-			if _, err := c.runJSONLocked(ctx, "mouse", "move", strconv.Itoa(action.X), strconv.Itoa(action.Y)); err != nil {
+			if _, err := c.runActionJSONLocked(ctx, "mouse", "move", strconv.Itoa(action.X), strconv.Itoa(action.Y)); err != nil {
 				return err
 			}
-			if _, err := c.runJSONLocked(ctx, "mouse", "down", "left"); err != nil {
+			if _, err := c.runActionJSONLocked(ctx, "mouse", "down", "left"); err != nil {
 				return err
 			}
-			_, err := c.runJSONLocked(ctx, "mouse", "up", "left")
+			_, err := c.runActionJSONLocked(ctx, "mouse", "up", "left")
 			return err
 		})
 
@@ -369,23 +396,23 @@ func (c *Client) Execute(ctx context.Context, action Action) error {
 			return err
 		}
 		return c.execMutatingLocked(ctx, func() error {
-			if _, err := c.runJSONLocked(ctx, "mouse", "move", strconv.Itoa(action.X), strconv.Itoa(action.Y)); err != nil {
+			if _, err := c.runActionJSONLocked(ctx, "mouse", "move", strconv.Itoa(action.X), strconv.Itoa(action.Y)); err != nil {
 				return err
 			}
-			if _, err := c.runJSONLocked(ctx, "mouse", "down", "left"); err != nil {
+			if _, err := c.runActionJSONLocked(ctx, "mouse", "down", "left"); err != nil {
 				return err
 			}
 			defer func() {
 				cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
-				_, _ = c.runJSONLocked(cleanupCtx, "mouse", "up", "left")
+				_, _ = c.runJSONRawWithTimeout(cleanupCtx, 2*time.Second, "mouse", "up", "left")
 			}()
 			points := action.Waypoints
 			if len(points) == 0 {
 				points = [][2]int{{(action.X + action.X2) / 2, (action.Y + action.Y2) / 2}, {action.X2, action.Y2}}
 			}
 			for _, pt := range points {
-				if _, err := c.runJSONLocked(ctx, "mouse", "move", strconv.Itoa(pt[0]), strconv.Itoa(pt[1])); err != nil {
+				if _, err := c.runActionJSONLocked(ctx, "mouse", "move", strconv.Itoa(pt[0]), strconv.Itoa(pt[1])); err != nil {
 					return err
 				}
 			}
@@ -405,7 +432,7 @@ func (c *Client) Execute(ctx context.Context, action Action) error {
 			return wrapError(CategoryActionForbidden, "scroll 距离超出允许上限", nil)
 		}
 		return c.execMutatingLocked(ctx, func() error {
-			_, err := c.runJSONLocked(ctx, "scroll", dir, strconv.Itoa(px))
+			_, err := c.runActionJSONLocked(ctx, "scroll", dir, strconv.Itoa(px))
 			return err
 		})
 
@@ -415,7 +442,7 @@ func (c *Client) Execute(ctx context.Context, action Action) error {
 			return wrapError(CategoryActionForbidden, "press 按键不在安全白名单内", nil)
 		}
 		return c.execMutatingLocked(ctx, func() error {
-			_, err := c.runJSONLocked(ctx, "press", key)
+			_, err := c.runActionJSONLocked(ctx, "press", key)
 			return err
 		})
 
@@ -426,7 +453,11 @@ func (c *Client) Execute(ctx context.Context, action Action) error {
 		if action.WaitMS == 0 {
 			return nil
 		}
-		if _, err := c.runJSONLocked(ctx, "wait", strconv.Itoa(action.WaitMS)); err != nil {
+		waitTimeout := time.Duration(action.WaitMS)*time.Millisecond + 5*time.Second
+		if c.stepTimeout > 0 && waitTimeout > c.stepTimeout {
+			waitTimeout = c.stepTimeout
+		}
+		if _, err := c.runJSONRawWithTimeout(ctx, waitTimeout, "wait", strconv.Itoa(action.WaitMS)); err != nil {
 			return err
 		}
 		_, err := c.verifyOriginLocked(ctx)
@@ -457,7 +488,7 @@ func (c *Client) Execute(ctx context.Context, action Action) error {
 			return wrapError(CategoryActionForbidden, "禁止模型填写疑似 OTP 验证码", nil)
 		}
 		return c.execMutatingLocked(ctx, func() error {
-			_, err := c.runJSONLocked(ctx, "fill", "@"+id, action.Text)
+			_, err := c.runActionJSONLocked(ctx, "fill", "@"+id, action.Text)
 			return err
 		})
 
@@ -500,12 +531,19 @@ func (c *Client) CurrentURL(ctx context.Context) (string, error) {
 // deterministic evidence evaluation ONLY. Callers must NEVER forward raw
 // PageText to a VLM or write it to logs.
 func (c *Client) PageText(ctx context.Context) (string, error) {
+	return c.PageTextWithVerifiedURL(ctx, "")
+}
+
+// PageTextWithVerifiedURL returns visible body text for local verification,
+// reusing an already-verified page URL when provided to avoid redundant
+// `agent-browser get url` invocations within the same serialized snapshot step.
+func (c *Client) PageTextWithVerifiedURL(ctx context.Context, verifiedURL string) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return "", wrapError(CategoryCommandFailed, "agent-browser 会话已关闭", nil)
 	}
-	if _, err := c.verifyOriginLocked(ctx); err != nil {
+	if _, err := c.resolveVerifiedURLLocked(ctx, verifiedURL); err != nil {
 		return "", err
 	}
 	rawData, err := c.runJSONLocked(ctx, "get", "text", "body")
@@ -524,6 +562,12 @@ func (c *Client) PageText(ctx context.Context) (string, error) {
 // SelectorVisible checks locally via agent-browser whether a configured CSS
 // selector matches a visible element. Missing elements return (false, nil).
 func (c *Client) SelectorVisible(ctx context.Context, selector string) (bool, error) {
+	return c.SelectorVisibleWithVerifiedURL(ctx, selector, "")
+}
+
+// SelectorVisibleWithVerifiedURL checks a CSS selector while optionally reusing
+// an already-verified page URL in the same serialized snapshot step.
+func (c *Client) SelectorVisibleWithVerifiedURL(ctx context.Context, selector, verifiedURL string) (bool, error) {
 	sel := strings.TrimSpace(selector)
 	if sel == "" {
 		return false, nil
@@ -533,10 +577,10 @@ func (c *Client) SelectorVisible(ctx context.Context, selector string) (bool, er
 	if c.closed {
 		return false, wrapError(CategoryCommandFailed, "agent-browser 会话已关闭", nil)
 	}
-	if _, err := c.verifyOriginLocked(ctx); err != nil {
+	if _, err := c.resolveVerifiedURLLocked(ctx, verifiedURL); err != nil {
 		return false, err
 	}
-	rawData, err := c.runJSONLocked(ctx, "is", "visible", sel)
+	rawData, err := c.runActionJSONLocked(ctx, "is", "visible", sel)
 	if err != nil {
 		// Element not found is an expected negative result for optional selectors.
 		var abErr *Error
@@ -665,26 +709,59 @@ func (c *Client) verifyOriginLocked(ctx context.Context) (string, error) {
 	return current, nil
 }
 
+func (c *Client) resolveVerifiedURLLocked(ctx context.Context, verifiedURL string) (string, error) {
+	trimmed := strings.TrimSpace(verifiedURL)
+	if trimmed == "" {
+		return c.verifyOriginLocked(ctx)
+	}
+	if !AllowedURL(trimmed, c.allowedOrigins) {
+		return "", ErrOriginViolation
+	}
+	return trimmed, nil
+}
+
 func (c *Client) runJSONLocked(ctx context.Context, subargs ...string) (json.RawMessage, error) {
-	return c.runJSONRaw(ctx, subargs...)
+	return c.runJSONRawWithTimeout(ctx, c.stepTimeout, subargs...)
+}
+
+func (c *Client) runActionJSONLocked(ctx context.Context, subargs ...string) (json.RawMessage, error) {
+	timeout := c.actionTimeout
+	if timeout <= 0 {
+		timeout = defaultActionTimeout
+	}
+	if c.stepTimeout > 0 && timeout > c.stepTimeout {
+		timeout = c.stepTimeout
+	}
+	return c.runJSONRawWithTimeout(ctx, timeout, subargs...)
 }
 
 func (c *Client) runJSONRaw(ctx context.Context, subargs ...string) (json.RawMessage, error) {
+	return c.runJSONRawWithTimeout(ctx, c.stepTimeout, subargs...)
+}
+
+func (c *Client) runJSONRawWithTimeout(ctx context.Context, timeout time.Duration, subargs ...string) (json.RawMessage, error) {
 	callCtx := ctx
 	var cancel context.CancelFunc
-	if c.stepTimeout > 0 {
-		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > c.stepTimeout {
-			callCtx, cancel = context.WithTimeout(ctx, c.stepTimeout)
+	if timeout > 0 {
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > timeout {
+			callCtx, cancel = context.WithTimeout(ctx, timeout)
 			defer cancel()
 		}
 	}
 	args := make([]string, 0, len(subargs)+5)
 	args = append(args, "--session", c.sessionName, "--cdp", c.cdpEndpoint, "--json")
 	args = append(args, subargs...)
+	effectiveTimeout := timeout
+	if effectiveTimeout <= 0 {
+		effectiveTimeout = c.stepTimeout
+	}
+	if effectiveTimeout <= 0 {
+		effectiveTimeout = defaultStepTimeout
+	}
 	env := []string{
 		"AGENT_BROWSER_SOCKET_DIR=" + c.socketDir,
 		"AGENT_BROWSER_IDLE_TIMEOUT_MS=30000",
-		"AGENT_BROWSER_DEFAULT_TIMEOUT=" + strconv.FormatInt(c.stepTimeout.Milliseconds(), 10),
+		"AGENT_BROWSER_DEFAULT_TIMEOUT=" + strconv.FormatInt(effectiveTimeout.Milliseconds(), 10),
 	}
 	out, runErr := c.runner.Run(callCtx, env, args...)
 	if runErr != nil && !isExitWithOutput(runErr) {

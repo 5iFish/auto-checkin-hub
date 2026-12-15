@@ -1,0 +1,325 @@
+package web
+
+import (
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestAppJSRunningPollingAndFetchTimeoutBehavior(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+
+	appJSPath, err := filepath.Abs(filepath.Join("static", "app.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	script := `
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.env.APP_JS_PATH, "utf8");
+
+function makeNode(tag) {
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    textContent: "",
+    hidden: false,
+    disabled: false,
+    open: false,
+    value: "",
+    type: "",
+    id: "",
+    tabIndex: 0,
+    checked: true,
+    dataset: {},
+    style: { setProperty() {} },
+    children: [],
+    listeners: new Map(),
+    attrs: new Map(),
+    classList: {
+      add() {},
+      remove() {},
+      toggle() {},
+    },
+    elements: new Proxy({}, {
+      get(target, prop) {
+        if (!(prop in target)) target[prop] = makeNode("input");
+        return target[prop];
+      },
+    }),
+    setAttribute(k, v) { this.attrs.set(k, String(v)); },
+    getAttribute(k) { return this.attrs.get(k) || null; },
+    append(...items) {
+      for (const item of items) {
+        if (item && typeof item === "object") this.children.push(item);
+      }
+    },
+    replaceChildren(...items) {
+      this.children = [];
+      this.append(...items);
+    },
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) || [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    },
+    dispatchEvent(ev) {
+      const list = this.listeners.get(ev.type) || [];
+      for (const fn of list) fn(ev);
+    },
+    click() {
+      const list = this.listeners.get("click") || [];
+      for (const fn of list) fn({ preventDefault() {} });
+    },
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    reset() {},
+    getBoundingClientRect() { return { left: 0, top: 0, bottom: 20, right: 20, width: 20, height: 20 }; },
+    querySelector(sel) {
+      if (sel.startsWith("[data-account-status=")) {
+        const want = sel.match(/="([^"]+)"/)?.[1];
+        const walk = (n) => {
+          if (!n || typeof n !== "object") return null;
+          if (n.dataset && n.dataset.accountStatus === want) return n;
+          for (const c of n.children || []) {
+            const hit = walk(c);
+            if (hit) return hit;
+          }
+          return null;
+        };
+        return walk(this);
+      }
+      return makeNode("div");
+    },
+    querySelectorAll() { return []; },
+  };
+  return node;
+}
+
+async function runScenario(name, fetchHandler) {
+  const nodes = new Map();
+  const getNode = (sel) => {
+    if (!nodes.has(sel)) nodes.set(sel, makeNode("div"));
+    return nodes.get(sel);
+  };
+  const timers = [];
+  let nextTimerId = 1;
+  const intervals = new Map();
+
+  const storage = new Map([["ach-session", "test-token"]]);
+  const ctx = {
+    console,
+    Date,
+    Math,
+    URL,
+    Headers,
+    AbortController,
+    FormData: class { get() { return ""; } },
+    Event: class { constructor(type) { this.type = type; } },
+    sessionStorage: {
+      getItem: (k) => storage.get(k) || null,
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
+    },
+    document: {
+      querySelector: getNode,
+      querySelectorAll: () => [],
+      createElement: (tag) => makeNode(tag),
+      createElementNS: (_ns, tag) => makeNode(tag),
+    },
+    window: null,
+    fetch: (path, opts) => fetchHandler(path, opts, { timers, ctx }),
+  };
+  ctx.window = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    confirm: () => true,
+    addEventListener() {},
+    dispatchEvent() {},
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      timers.push({ id, fn, delay, cancelled: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const t = timers.find((x) => x.id === id);
+      if (t) t.cancelled = true;
+    },
+    setInterval(fn, delay) {
+      const id = nextTimerId++;
+      intervals.set(id, { id, fn, delay });
+      return id;
+    },
+    clearInterval(id) {
+      intervals.delete(id);
+    },
+  };
+  ctx.setTimeout = ctx.window.setTimeout;
+  ctx.clearTimeout = ctx.window.clearTimeout;
+  ctx.setInterval = ctx.window.setInterval;
+  ctx.clearInterval = ctx.window.clearInterval;
+
+  vm.runInNewContext(src, ctx);
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 40; i++) await Promise.resolve();
+  };
+  const runNextTimer = async (predicate) => {
+    const idx = timers.findIndex((t) => !t.cancelled && (!predicate || predicate(t)));
+    if (idx < 0) return null;
+    const [timer] = timers.splice(idx, 1);
+    timer.fn();
+    await flushMicrotasks();
+    return timer;
+  };
+  await flushMicrotasks();
+  return { getNode, timers, intervals, flushMicrotasks, runNextTimer };
+}
+
+(async () => {
+  // Scenario 1: Page reload sees status="running", automatically polls until terminal "succeeded",
+  // and preserves PR #13 split right-side action card structure.
+  let accountPollCount = 0;
+  const s1 = await runScenario("reload-running", async (path) => {
+    if (path === "/api/v1/health") return { ok: true, status: 200, json: async () => ({ status: "ok" }) };
+    if (path === "/api/v1/settings") return { ok: true, status: 200, json: async () => ({ checkin_at: "09:00", jitter_minutes: 10, timezone: "Asia/Shanghai" }) };
+    if (path === "/api/v1/system/info") return { ok: true, status: 200, json: async () => ({ version: "test", providers: ["sub2api"], browser: { status: "ok" }, agent_browser: { available: true, version: "0.45.0" } }) };
+    if (path === "/api/v1/proxies") return { ok: true, status: 200, json: async () => ({ proxies: [] }) };
+    if (path.startsWith("/api/v1/usage/summary")) return { ok: true, status: 200, json: async () => ({ totals: {}, accounts: [], models: [], series: [] }) };
+    if (path === "/api/v1/accounts") {
+      accountPollCount++;
+      const status = accountPollCount >= 3 ? "succeeded" : "running";
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          accounts: [{
+            id: 7, name: "acc-7", site_type: "sub2api", base_url: "https://site.test",
+            auth_mode: "password", checkin_mode: "browser_action", status,
+            updated_at: new Date().toISOString(),
+          }],
+        }),
+      };
+    }
+    if (path === "/api/v1/jobs") {
+      const status = accountPollCount >= 3 ? "succeeded" : "running";
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          jobs: [{ id: "job-7", account_id: 7, status, message: "browser action check-in succeeded", evidence_level: "network" }],
+        }),
+      };
+    }
+    throw new Error("unexpected path: " + path);
+  });
+
+  // Initial load rendered running badge and preserved PR #13 split layout classes.
+  const list1 = s1.getNode("#accounts-list");
+  assert.strictEqual(list1.children.length, 1);
+  assert.ok(list1.children[0].className.includes("account-card--split"), "PR #13 split card class lost");
+  assert.ok(list1.children[0].children[1].className.includes("account-actions--grid"), "PR #13 right-side grid lost");
+  assert.ok(s1.getNode("#accounts-message").textContent.includes("签到执行中"), "missing running message on reload");
+
+  // Trigger poll #2 (still running) and poll #3 (reaches succeeded).
+  const p2 = await s1.runNextTimer((t) => t.delay === 2500);
+  assert.ok(p2, "expected poll timer scheduled when account is running after reload");
+  const p3 = await s1.runNextTimer((t) => t.delay === 2500);
+  assert.ok(p3, "expected continued poll timer while still running");
+
+  assert.strictEqual(s1.intervals.size, 0, "elapsed interval must stop after all runs finish");
+  assert.ok(s1.getNode("#accounts-message").textContent.includes("签到完成"), "expected completion message, got: " + s1.getNode("#accounts-message").textContent);
+  const badgeAfter = list1.querySelector('[data-account-status="7"]');
+  assert.strictEqual(badgeAfter.textContent, "succeeded");
+
+  // Scenario 2: #run-all triggers optimistic running state, survives a transient fetch timeout
+  // via AbortController backoff, and recovers on subsequent poll.
+  let runAllPhase = 0;
+  let abortedObserved = false;
+  const s2 = await runScenario("run-all-and-timeout-backoff", (path, opts, env) => {
+    if (path === "/api/v1/health") return Promise.resolve({ ok: true, status: 200, json: async () => ({ status: "ok" }) });
+    if (path === "/api/v1/settings") return Promise.resolve({ ok: true, status: 200, json: async () => ({ checkin_at: "09:00", jitter_minutes: 10, timezone: "Asia/Shanghai" }) });
+    if (path === "/api/v1/system/info") return Promise.resolve({ ok: true, status: 200, json: async () => ({ version: "test", providers: ["newapi"], browser: { status: "ok" }, agent_browser: { available: true } }) });
+    if (path === "/api/v1/proxies") return Promise.resolve({ ok: true, status: 200, json: async () => ({ proxies: [] }) });
+    if (path.startsWith("/api/v1/usage/summary")) return Promise.resolve({ ok: true, status: 200, json: async () => ({ totals: {}, accounts: [], models: [], series: [] }) });
+    if (path === "/api/v1/checkin/run-all") {
+      runAllPhase = 1;
+      return Promise.resolve({ ok: true, status: 202, json: async () => ({ jobs: [{ id: "job-1", account_id: 1, status: "queued" }] }) });
+    }
+    if (path === "/api/v1/accounts") {
+      if (runAllPhase === 1) {
+        // Simulate hung network request aborted by api()'s 15s AbortController timeout.
+        runAllPhase = 2;
+        return new Promise((_resolve, reject) => {
+          opts.signal.addEventListener("abort", () => {
+            abortedObserved = true;
+            reject(new Error("Aborted"));
+          });
+        });
+      }
+      const status = runAllPhase >= 2 ? "succeeded" : "pending";
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          accounts: [{ id: 1, name: "acc-1", site_type: "newapi", base_url: "https://site.test", auth_mode: "token", checkin_mode: "api", status }],
+        }),
+      });
+    }
+    if (path === "/api/v1/jobs") {
+      if (runAllPhase === 0) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ jobs: [] }) });
+      }
+      const status = runAllPhase >= 2 ? "succeeded" : "queued";
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ jobs: [{ id: "job-1", account_id: 1, status, message: "ok" }] }),
+      });
+    }
+    return Promise.reject(new Error("unexpected path: " + path));
+  });
+
+  // Click #run-all.
+  s2.getNode("#run-all").click();
+  await s2.flushMicrotasks();
+  assert.ok(s2.getNode("#accounts-message").textContent.includes("签到执行中"), "run-all should immediately show running feedback");
+
+  // Run the 1500ms poll -> triggers hung /api/v1/accounts fetch.
+  const pollKick = await s2.runNextTimer((t) => t.delay === 1500);
+  assert.ok(pollKick, "expected 1500ms poll after run-all");
+
+  // Fire the 15000ms AbortController timeout timer -> must abort fetch and schedule backoff retry (5000ms).
+  const timeoutFire = await s2.runNextTimer((t) => t.delay === 15000);
+  assert.ok(timeoutFire && abortedObserved, "expected api() AbortController timeout to abort hung request");
+  assert.ok(s2.getNode("#accounts-message").textContent.includes("请求超时"), "expected timeout retry notice, got: " + s2.getNode("#accounts-message").textContent);
+
+  // Fire backoff retry timer (5000ms) -> recovers cleanly to succeeded.
+  const backoffRetry = await s2.runNextTimer((t) => t.delay === 5000);
+  assert.ok(backoffRetry, "expected backoff retry timer after transient poll timeout");
+  assert.ok(s2.getNode("#accounts-message").textContent.includes("签到完成"), "expected recovery completion after retry, got: " + s2.getNode("#accounts-message").textContent);
+  assert.strictEqual(s2.intervals.size, 0, "elapsed timer must stop after recovery");
+
+  console.log("FRONTEND_POLLING_TESTS_OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+
+	cmd := exec.Command(nodeBin, "-e", script)
+	cmd.Env = append(cmd.Environ(), "APP_JS_PATH="+appJSPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("frontend app.js polling test failed: %v\noutput:\n%s", err, string(out))
+	}
+	if !strings.Contains(string(out), "FRONTEND_POLLING_TESTS_OK") {
+		t.Fatalf("unexpected node output: %s", string(out))
+	}
+}

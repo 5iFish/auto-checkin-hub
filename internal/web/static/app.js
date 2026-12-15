@@ -18,6 +18,19 @@
   let statsDim = "account";
   let statsData = null;
   let statsSeq = 0;
+  let latestAccounts = [];
+  const activeRunStarts = new Map();
+  const activeJobIDs = new Map();
+  let pollTimer = null;
+  let elapsedTimer = null;
+  let pollInFlight = false;
+  let pollErrorStreak = 0;
+
+  const API_DEFAULT_TIMEOUT_MS = 15000;
+  const API_LONG_TIMEOUT_MS = 125000;
+  const POLL_BASE_INTERVAL_MS = 2500;
+  const POLL_MAX_BACKOFF_MS = 15000;
+  const TERMINAL_JOB_STATUSES = new Set(["succeeded", "unknown", "failed", "challenge_required"]);
 
   const STATS_COLORS = ["#158058", "#2563eb", "#d97706", "#be185d", "#0891b2", "#7c3aed"];
   const STATS_OTHER_COLOR = "#94a3b8";
@@ -769,7 +782,7 @@
       const path = forceRefresh
         ? `/api/v1/usage/summary/refresh?window=${encodeURIComponent(statsWindow)}`
         : `/api/v1/usage/summary?window=${encodeURIComponent(statsWindow)}`;
-      const data = await api(path, { method: forceRefresh ? "POST" : "GET" });
+      const data = await api(path, { method: forceRefresh ? "POST" : "GET", timeoutMs: API_LONG_TIMEOUT_MS });
       if (seq !== statsSeq) return;
       statsData = data;
       renderUsageSummary();
@@ -790,21 +803,238 @@
   function sessionToken() { return sessionStorage.getItem(tokenKey) || ""; }
 
   async function api(path, options = {}) {
-    const headers = new Headers(options.headers || {});
-    if (options.body) headers.set("Content-Type", "application/json");
+    const { timeoutMs = API_DEFAULT_TIMEOUT_MS, signal: externalSignal, ...fetchOptions } = options;
+    const headers = new Headers(fetchOptions.headers || {});
+    if (fetchOptions.body) headers.set("Content-Type", "application/json");
     if (sessionToken()) headers.set("Authorization", `Bearer ${sessionToken()}`);
-    const response = await fetch(path, { ...options, headers, cache: "no-store" });
-    const payload = response.status === 204 ? {} : await response.json().catch(() => ({}));
-    if (!response.ok) {
-      const error = new Error(payload.error || `请求失败 (${response.status})`);
-      error.status = response.status;
-      throw error;
+    const controller = typeof AbortController === "function" && timeoutMs > 0 ? new AbortController() : null;
+    let timedOut = false;
+    let timerId = null;
+    const onExternalAbort = () => controller?.abort();
+    if (controller) {
+      if (externalSignal) {
+        if (externalSignal.aborted) controller.abort();
+        else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+      timerId = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
     }
-    return payload;
+    try {
+      const response = await fetch(path, {
+        ...fetchOptions,
+        headers,
+        cache: "no-store",
+        signal: controller ? controller.signal : externalSignal,
+      });
+      const payload = response.status === 204 ? {} : await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const error = new Error(payload.error || `请求失败 (${response.status})`);
+        error.status = response.status;
+        throw error;
+      }
+      return payload;
+    } catch (error) {
+      if (timedOut) {
+        const timeoutErr = new Error("请求超时，请稍后重试。");
+        timeoutErr.isTimeout = true;
+        throw timeoutErr;
+      }
+      throw error;
+    } finally {
+      if (timerId !== null) window.clearTimeout(timerId);
+      if (externalSignal && controller) externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+  }
+
+  function formatElapsed(startMs) {
+    const secs = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+    if (secs < 60) return `${secs}s`;
+    const mins = Math.floor(secs / 60);
+    return `${mins}m${String(secs % 60).padStart(2, "0")}s`;
+  }
+
+  function stopPolling(clearTracking = false) {
+    if (pollTimer !== null) {
+      window.clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    if (elapsedTimer !== null) {
+      window.clearInterval(elapsedTimer);
+      elapsedTimer = null;
+    }
+    pollInFlight = false;
+    pollErrorStreak = 0;
+    if (clearTracking) {
+      activeRunStarts.clear();
+      activeJobIDs.clear();
+    }
+  }
+
+  function updateRunningIndicators() {
+    if (activeRunStarts.size === 0) return;
+    for (const [accountId, startMs] of activeRunStarts.entries()) {
+      const badge = accountsList.querySelector(`[data-account-status="${accountId}"]`);
+      if (badge) badge.textContent = `执行中 ${formatElapsed(startMs)}`;
+    }
+    const oldestStart = Math.min(...activeRunStarts.values());
+    if (activeRunStarts.size === 1) {
+      const [onlyId] = activeRunStarts.keys();
+      const acc = latestAccounts.find((a) => a.id === onlyId);
+      const label = acc ? `「${acc.name}」` : `账号 #${onlyId}`;
+      accountsMessage.textContent = `${label} 签到执行中（已耗时 ${formatElapsed(oldestStart)}），页面签到可能需 1–2 分钟，正在自动刷新状态…`;
+    } else {
+      accountsMessage.textContent = `${activeRunStarts.size} 个账号正在签到中（已耗时 ${formatElapsed(oldestStart)}），状态将自动刷新…`;
+    }
+  }
+
+  function ensureElapsedTicker() {
+    if (activeRunStarts.size === 0) {
+      if (elapsedTimer !== null) {
+        window.clearInterval(elapsedTimer);
+        elapsedTimer = null;
+      }
+      return;
+    }
+    updateRunningIndicators();
+    if (elapsedTimer === null) {
+      elapsedTimer = window.setInterval(updateRunningIndicators, 1000);
+    }
+  }
+
+  function syncActiveRuns(accounts, jobs = null) {
+    const activeAccounts = new Set();
+    const jobByAccount = new Map();
+    if (Array.isArray(jobs)) {
+      for (const job of jobs) {
+        if (!job || !job.account_id) continue;
+        if (!jobByAccount.has(job.account_id)) jobByAccount.set(job.account_id, job);
+      }
+    }
+    for (const acc of accounts || []) {
+      const job = jobByAccount.get(acc.id);
+      const jobActive = job && !TERMINAL_JOB_STATUSES.has(job.status);
+      const trackedJobID = activeJobIDs.get(acc.id);
+      const trackedStillPending = Boolean(
+        trackedJobID
+        && Array.isArray(jobs)
+        && jobs.some((item) => item && item.id === trackedJobID && !TERMINAL_JOB_STATUSES.has(item.status))
+      );
+      if (acc.status === "running" || jobActive || trackedStillPending) {
+        activeAccounts.add(acc.id);
+        if (!activeRunStarts.has(acc.id)) {
+          const startedRaw = job?.started_at || job?.created_at || acc.updated_at;
+          const parsed = startedRaw ? Date.parse(startedRaw) : NaN;
+          activeRunStarts.set(acc.id, Number.isFinite(parsed) && parsed <= Date.now() ? parsed : Date.now());
+        }
+        if (job?.id) activeJobIDs.set(acc.id, job.id);
+      }
+    }
+    const completedJobs = [];
+    for (const accountId of [...activeRunStarts.keys()]) {
+      if (!activeAccounts.has(accountId)) {
+        const trackedJobID = activeJobIDs.get(accountId);
+        const job = (trackedJobID && Array.isArray(jobs) && jobs.find((item) => item && item.id === trackedJobID))
+          || jobByAccount.get(accountId);
+        const acc = (accounts || []).find((item) => item.id === accountId);
+        completedJobs.push({ accountId, acc, job });
+        activeRunStarts.delete(accountId);
+        activeJobIDs.delete(accountId);
+      }
+    }
+    return { activeCount: activeAccounts.size, completedJobs };
+  }
+
+  function formatCompletionSummary(completedJobs) {
+    if (!completedJobs.length) return "";
+    if (completedJobs.length === 1) {
+      const { acc, job } = completedJobs[0];
+      const name = acc?.name ? `「${acc.name}」` : "";
+      if (job && TERMINAL_JOB_STATUSES.has(job.status)) {
+        const ev = job.evidence_level && job.evidence_level !== "none" ? `（证据：${job.evidence_level}）` : "";
+        return job.status === "succeeded"
+          ? `${name}签到完成：${job.message || "成功"}${ev}`
+          : `${name}签到状态：${job.status}。${job.error || job.message || ""}`;
+      }
+      if (acc) {
+        return acc.status === "succeeded"
+          ? `${name}签到完成。`
+          : `${name}签到状态：${acc.status}。${acc.last_error || ""}`;
+      }
+    }
+    const ok = completedJobs.filter((item) => (item.job?.status || item.acc?.status) === "succeeded").length;
+    const failed = completedJobs.length - ok;
+    return failed > 0
+      ? `签到完成：成功 ${ok} 个，异常 ${failed} 个。`
+      : `签到完成：${ok} 个账号均已结束。`;
+  }
+
+  function scheduleRunningPoll(delayMs = POLL_BASE_INTERVAL_MS) {
+    if (pollTimer !== null || activeRunStarts.size === 0 || !sessionToken()) return;
+    pollTimer = window.setTimeout(() => {
+      pollTimer = null;
+      void pollRunningCheckins();
+    }, delayMs);
+  }
+
+  async function pollRunningCheckins() {
+    if (pollInFlight || !sessionToken() || activeRunStarts.size === 0) return;
+    pollInFlight = true;
+    try {
+      const [accountsRes, jobsRes] = await Promise.all([
+        api("/api/v1/accounts", { timeoutMs: API_DEFAULT_TIMEOUT_MS }),
+        api("/api/v1/jobs", { timeoutMs: API_DEFAULT_TIMEOUT_MS }).catch(() => ({ jobs: null })),
+      ]);
+      pollErrorStreak = 0;
+      const accounts = accountsRes.accounts || [];
+      const { activeCount, completedJobs } = syncActiveRuns(accounts, jobsRes.jobs);
+      renderAccountsList(accounts);
+      ensureElapsedTicker();
+      if (activeCount > 0) {
+        scheduleRunningPoll(POLL_BASE_INTERVAL_MS);
+      } else {
+        stopPolling(false);
+        const summary = formatCompletionSummary(completedJobs);
+        if (summary) accountsMessage.textContent = summary;
+      }
+    } catch (error) {
+      if (setAuthError(error)) {
+        stopPolling(true);
+        return;
+      }
+      pollErrorStreak += 1;
+      const backoff = Math.min(POLL_MAX_BACKOFF_MS, POLL_BASE_INTERVAL_MS * Math.pow(2, Math.min(pollErrorStreak, 3)));
+      accountsMessage.textContent = `签到状态刷新暂时失败（${error.message}），${Math.round(backoff / 1000)}s 后自动重试…`;
+      scheduleRunningPoll(backoff);
+    } finally {
+      pollInFlight = false;
+    }
+  }
+
+  function markAccountsRunningOptimistically(accountIds, jobs = []) {
+    const now = Date.now();
+    const jobByAcc = new Map();
+    for (const j of jobs || []) {
+      if (j && j.account_id) jobByAcc.set(j.account_id, j);
+    }
+    const idSet = new Set(accountIds);
+    for (const id of idSet) {
+      if (!activeRunStarts.has(id)) activeRunStarts.set(id, now);
+      const job = jobByAcc.get(id);
+      if (job?.id) activeJobIDs.set(id, job.id);
+    }
+    if (latestAccounts.length) {
+      const optimistic = latestAccounts.map((acc) => (idSet.has(acc.id) ? { ...acc, status: "running", last_error: "" } : acc));
+      renderAccountsList(optimistic);
+    }
+    ensureElapsedTicker();
+    scheduleRunningPoll(1500);
   }
 
   function setAuthError(error) {
     if (error.status !== 401) return false;
+    stopPolling(true);
     sessionStorage.removeItem(tokenKey);
     if (accountDialog.open) accountDialog.close();
     if (historyDialog.open) historyDialog.close();
@@ -897,10 +1127,14 @@
     subtitle.className = "account-subtitle";
     subtitle.textContent = `${account.site_type.toUpperCase()} · ${account.auth_mode} · ${account.checkin_mode} · 代理 ${account.proxy_name || "直连"}`;
     title.append(name, siteLink, subtitle);
+    const isRunning = account.status === "running" || activeRunStarts.has(account.id);
     const status = document.createElement("span");
-    const statusInfo = accountStatusMeta(account.status);
+    const statusInfo = accountStatusMeta(isRunning ? "running" : account.status);
     status.className = `account-status ${statusInfo.cls}`.trim();
-    status.textContent = statusInfo.label;
+    status.dataset.accountStatus = String(account.id);
+    status.textContent = isRunning
+      ? `执行中 ${formatElapsed(activeRunStarts.get(account.id) || Date.now())}`
+      : statusInfo.label;
     status.title = statusInfo.code;
     header.append(title, status);
     main.append(header);
@@ -934,8 +1168,10 @@
     actions.className = "account-actions account-actions--grid";
     actions.setAttribute("role", "group");
     actions.setAttribute("aria-label", `${account.name} 操作`);
+    const checkinBtn = button(isRunning ? "签到中…" : "立即签到", "button button-primary account-action-primary", () => runCheckin(account.id));
+    if (isRunning) checkinBtn.disabled = true;
     actions.append(
-      button("立即签到", "button button-primary account-action-primary", () => runCheckin(account.id)),
+      checkinBtn,
       button("刷新数据", "button button-quiet", () => refreshAccount(account.id)),
       button("签到历史", "button button-quiet", () => showLogs(account)),
       button("编辑", "button button-quiet", () => editAccount(account)),
@@ -945,18 +1181,35 @@
     return card;
   }
 
+  function renderAccountsList(accounts) {
+    latestAccounts = Array.isArray(accounts) ? accounts : [];
+    accountsList.replaceChildren();
+    if (!latestAccounts.length) {
+      const empty = document.createElement("p");
+      empty.className = "empty-state";
+      empty.textContent = "还没有账号，添加一个 NewAPI 或 Sub2API 账号开始使用。";
+      accountsList.append(empty);
+      return;
+    }
+    for (const account of latestAccounts) accountsList.append(renderAccount(account));
+  }
+
   async function loadAccounts() {
     try {
-      const [result, proxyResult] = await Promise.all([api("/api/v1/accounts"), api("/api/v1/proxies")]);
+      const [result, proxyResult, jobsResult] = await Promise.all([
+        api("/api/v1/accounts"),
+        api("/api/v1/proxies"),
+        api("/api/v1/jobs").catch(() => ({ jobs: null })),
+      ]);
       proxies = proxyResult.proxies || [];
-      accountsList.replaceChildren();
-      if (!result.accounts?.length) {
-        const empty = document.createElement("p");
-        empty.className = "empty-state";
-        empty.textContent = "还没有账号，添加一个 NewAPI 或 Sub2API 账号开始使用。";
-        accountsList.append(empty);
+      const accounts = result.accounts || [];
+      const { activeCount } = syncActiveRuns(accounts, jobsResult.jobs);
+      renderAccountsList(accounts);
+      ensureElapsedTicker();
+      if (activeCount > 0) {
+        scheduleRunningPoll(POLL_BASE_INTERVAL_MS);
       } else {
-        for (const account of result.accounts) accountsList.append(renderAccount(account));
+        stopPolling(false);
       }
     } catch (error) {
       if (!setAuthError(error)) accountsMessage.textContent = error.message;
@@ -1128,27 +1381,20 @@
     accountsMessage.textContent = "正在创建签到任务…";
     try {
       const job = await api(`/api/v1/accounts/${id}/checkin`, { method: "POST" });
-      accountsMessage.textContent = `任务 ${job.id} 已提交。`;
-      const deadline = Date.now() + 330000;
-      for (let i = 0; Date.now() < deadline; i += 1) {
-        const delayMs = i < 15 ? 1000 : (i < 45 ? 2000 : 3000);
-        await new Promise((resolve) => window.setTimeout(resolve, delayMs));
-        const current = await api(`/api/v1/jobs/${encodeURIComponent(job.id)}`);
-        if (["succeeded", "already_checked_in", "unknown", "failed", "challenge_required"].includes(current.status)) {
-          const ev = current.evidence_level && current.evidence_level !== "none" ? `（证据：${current.evidence_level}）` : "";
-          const reward = current.reward ? `，奖励：${current.reward}` : "";
-          if (current.status === "succeeded") {
-            accountsMessage.textContent = `签到成功：${current.message || "已完成"}${reward}${ev}`;
-          } else if (current.status === "already_checked_in") {
-            accountsMessage.textContent = `今日已签：${current.message || "今天已签到"}${reward}${ev}`;
-          } else {
-            accountsMessage.textContent = `签到状态：${accountStatusMeta(current.status).label}。${current.error || current.message || ""}`;
-          }
-          await loadAccounts();
-          return;
+      if (TERMINAL_JOB_STATUSES.has(job.status)) {
+        const ev = job.evidence_level && job.evidence_level !== "none" ? `（证据：${job.evidence_level}）` : "";
+        const reward = job.reward ? `，奖励：${job.reward}` : "";
+        if (job.status === "succeeded") {
+          accountsMessage.textContent = `签到完成：${job.message || "成功"}${reward}${ev}`;
+        } else if (job.status === "already_checked_in") {
+          accountsMessage.textContent = `今日已签：${job.message || "今天已签到"}${reward}${ev}`;
+        } else {
+          accountsMessage.textContent = `签到状态：${accountStatusMeta(job.status).label}。${job.error || job.message || ""}`;
         }
+        await loadAccounts();
+        return;
       }
-      accountsMessage.textContent = `任务 ${job.id} 仍在排队或执行中。`;
+      markAccountsRunningOptimistically([id], [job]);
     } catch (error) {
       if (!setAuthError(error)) accountsMessage.textContent = error.message;
     }
@@ -1157,7 +1403,7 @@
   async function refreshAccount(id) {
     accountsMessage.textContent = "正在更新余额、模型与用量…";
     try {
-      const cache = await api(`/api/v1/accounts/${id}/refresh`, { method: "POST" });
+      const cache = await api(`/api/v1/accounts/${id}/refresh`, { method: "POST", timeoutMs: API_LONG_TIMEOUT_MS });
       if (Array.isArray(cache?.warnings) && cache.warnings.length > 0) {
         accountsMessage.textContent = `账号数据已更新（部分告警：${cache.warnings.join("；")}）`;
       } else {
@@ -1309,8 +1555,14 @@
     accountsMessage.textContent = "正在提交全量签到任务…";
     try {
       const result = await api("/api/v1/checkin/run-all", { method: "POST" });
-      accountsMessage.textContent = `已提交 ${result.jobs?.length || 0} 个签到任务。`;
-      await loadAccounts();
+      const jobs = Array.isArray(result.jobs) ? result.jobs : [];
+      const activeJobs = jobs.filter((job) => job && !TERMINAL_JOB_STATUSES.has(job.status));
+      if (activeJobs.length > 0) {
+        markAccountsRunningOptimistically(activeJobs.map((job) => job.account_id), activeJobs);
+      } else {
+        accountsMessage.textContent = `已提交 ${jobs.length} 个签到任务。`;
+        await loadAccounts();
+      }
     } catch (error) {
       if (!setAuthError(error)) accountsMessage.textContent = error.message;
     }
@@ -1340,8 +1592,9 @@
     void loadUsageSummary(true);
   });
 
-  logoutButton.addEventListener("click", () => { sessionStorage.removeItem(tokenKey); window.dispatchEvent(new Event('ach:expired')); displayLogin(); });
+  logoutButton.addEventListener("click", () => { stopPolling(true); sessionStorage.removeItem(tokenKey); window.dispatchEvent(new Event('ach:expired')); displayLogin(); });
   window.addEventListener('ach:expired', () => { setAuthError({ status: 401 }); });
+  window.addEventListener('beforeunload', () => { stopPolling(false); });
 
   refreshHealth();
   if (sessionToken()) loadDashboard();

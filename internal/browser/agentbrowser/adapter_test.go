@@ -525,3 +525,95 @@ func TestProbeMissingAndRealLocalBinary(t *testing.T) {
 		t.Fatalf("expected live agent-browser probe to succeed, got %+v", live)
 	}
 }
+
+func TestActionTimeoutSeparationAndVerifiedURLDeduplication(t *testing.T) {
+	currentURL := "https://site.test/dashboard"
+	var getURLCalls int
+	runner := &fakeRunner{handler: func(args []string) ([]byte, error) {
+		sub := subcmdFromArgs(args)
+		switch {
+		case len(sub) == 1 && sub[0] == "tab":
+			return json.Marshal(map[string]any{"success": true, "data": map[string]any{"tabs": []map[string]any{{"active": true, "tabId": "t1", "type": "page", "url": currentURL}}}})
+		case len(sub) == 2 && sub[0] == "get" && sub[1] == "url":
+			getURLCalls++
+			return json.Marshal(map[string]any{"success": true, "data": map[string]any{"url": currentURL}})
+		case len(sub) == 2 && sub[0] == "snapshot" && sub[1] == "-i":
+			return json.Marshal(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"origin":   "https://site.test",
+					"snapshot": `- button "立即签到" [ref=e1]`,
+					"refs":     map[string]any{"e1": map[string]any{"role": "button", "name": "立即签到"}},
+				},
+			})
+		case len(sub) == 3 && sub[0] == "get" && sub[1] == "text":
+			return json.Marshal(map[string]any{"success": true, "data": map[string]any{"text": "控制台\n立即签到"}})
+		case len(sub) == 2 && sub[0] == "screenshot":
+			if err := os.WriteFile(sub[1], samplePNG(1280, 900), 0600); err != nil {
+				return nil, err
+			}
+			return json.Marshal(map[string]any{"success": true, "data": map[string]any{"path": sub[1]}})
+		case len(sub) == 2 && sub[0] == "click":
+			return []byte(`{"success":true,"data":{"clicked":true}}`), nil
+		default:
+			return []byte(`{"success":true,"data":{"closed":true}}`), nil
+		}
+	}}
+
+	client, err := Attach(context.Background(), AttachConfig{
+		CDPEndpoint:    "ws://127.0.0.1:9222/devtools/browser/id",
+		ExpectedURL:    currentURL,
+		AllowedOrigins: []string{"https://site.test"},
+		Runner:         runner,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	// Reset counter after Attach; a single serialized step calls CurrentURL once
+	// and reuses verifiedURL for Snapshot, PageText, and Screenshot.
+	getURLCalls = 0
+	verifiedURL, err := client.CurrentURL(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.SnapshotWithVerifiedURL(context.Background(), verifiedURL); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.PageTextWithVerifiedURL(context.Background(), verifiedURL); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := client.ScreenshotWithVerifiedURL(context.Background(), verifiedURL); err != nil {
+		t.Fatal(err)
+	}
+	if getURLCalls != 1 {
+		t.Fatalf("expected exactly 1 `get url` call across Snapshot+PageText+Screenshot, got %d", getURLCalls)
+	}
+
+	// Cross-origin verifiedURL still fails closed without invoking CLI.
+	if _, err := client.SnapshotWithVerifiedURL(context.Background(), "https://evil.test/phish"); !errors.Is(err, ErrOriginViolation) {
+		t.Fatalf("expected ErrOriginViolation for unauthorized verifiedURL, got %v", err)
+	}
+
+	// Interactive click_ref uses tightened defaultActionTimeout (7000ms) while snapshot uses defaultStepTimeout (20000ms).
+	if err := client.Execute(context.Background(), Action{Kind: ActionClickRef, Ref: "@e1"}); err != nil {
+		t.Fatal(err)
+	}
+	var snapshotTimeoutEnv, clickTimeoutEnv string
+	for i, args := range runner.calls {
+		sub := subcmdFromArgs(args)
+		if len(sub) >= 1 && sub[0] == "snapshot" {
+			snapshotTimeoutEnv = strings.Join(runner.envs[i], "\n")
+		}
+		if len(sub) >= 1 && sub[0] == "click" {
+			clickTimeoutEnv = strings.Join(runner.envs[i], "\n")
+		}
+	}
+	if !strings.Contains(snapshotTimeoutEnv, "AGENT_BROWSER_DEFAULT_TIMEOUT=20000") {
+		t.Fatalf("expected snapshot timeout 20000ms, got env:\n%s", snapshotTimeoutEnv)
+	}
+	if !strings.Contains(clickTimeoutEnv, "AGENT_BROWSER_DEFAULT_TIMEOUT=7000") {
+		t.Fatalf("expected click_ref tightened action timeout 7000ms, got env:\n%s", clickTimeoutEnv)
+	}
+}

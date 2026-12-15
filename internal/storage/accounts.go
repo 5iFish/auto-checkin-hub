@@ -193,6 +193,62 @@ func (s *Store) SetAccountStatus(ctx context.Context, id int64, status, lastErro
 	return nil
 }
 
+// RecoverRunningAccounts resets any stale "running" account statuses left behind
+// by an unexpected process restart or OOM kill without overwriting last_checkin_at,
+// updating last_attempt_at and recording failure history for diagnostics.
+func (s *Store) RecoverRunningAccounts(ctx context.Context, reason string) (int64, error) {
+	if reason == "" {
+		reason = "interrupted by server restart"
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("recover running accounts: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM accounts WHERE status='running'`)
+	if err != nil {
+		return 0, fmt.Errorf("recover running accounts: %w", err)
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return 0, fmt.Errorf("recover running accounts: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, fmt.Errorf("recover running accounts: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("recover running accounts: %w", err)
+	}
+	if len(ids) == 0 {
+		if err := tx.Commit(); err != nil {
+			return 0, fmt.Errorf("recover running accounts: %w", err)
+		}
+		return 0, nil
+	}
+	ts := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO checkin_logs(account_id,status,outcome,message,checked_in_at)
+			VALUES(?,?,?,?,?)
+			ON CONFLICT(account_id,checked_in_at) DO UPDATE SET status=excluded.status,outcome=excluded.outcome,message=excluded.message`,
+			id, "failed", "failed", reason, ts); err != nil {
+			return 0, fmt.Errorf("recover running accounts log: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE accounts SET status='failed',last_error=?,last_attempt_at=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='running'`,
+			reason, ts, id); err != nil {
+			return 0, fmt.Errorf("recover running accounts: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("recover running accounts: %w", err)
+	}
+	return int64(len(ids)), nil
+}
+
 func (s *Store) SetAccountPlannedAt(ctx context.Context, id int64, planned time.Time) error {
 	result, err := s.db.ExecContext(ctx, `UPDATE accounts SET planned_at=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`, planned.UTC().Format(time.RFC3339Nano), id)
 	if err != nil {

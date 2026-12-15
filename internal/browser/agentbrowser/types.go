@@ -11,11 +11,12 @@ import (
 )
 
 const (
-	DefaultBinary      = "agent-browser"
-	EnvBinary          = "ACH_AGENT_BROWSER_BIN"
-	EngineName         = "agent-browser"
-	defaultStepTimeout = 20 * time.Second
-	defaultProbeWindow = 4 * time.Second
+	DefaultBinary        = "agent-browser"
+	EnvBinary            = "ACH_AGENT_BROWSER_BIN"
+	EngineName           = "agent-browser"
+	defaultStepTimeout   = 20 * time.Second
+	defaultActionTimeout = 7 * time.Second
+	defaultProbeWindow   = 4 * time.Second
 )
 
 // ErrorCategory classifies agent-browser failures into sanitized, fixed labels
@@ -23,13 +24,13 @@ const (
 type ErrorCategory string
 
 const (
-	CategoryUnavailable         ErrorCategory = "agent_browser_unavailable"
+	CategoryUnavailable          ErrorCategory = "agent_browser_unavailable"
 	CategorySharedCDPUnsupported ErrorCategory = "agent_browser_shared_cdp_unsupported"
-	CategoryTargetBindingFailed ErrorCategory = "agent_browser_target_binding_failed"
-	CategoryOriginViolation     ErrorCategory = "agent_browser_origin_violation"
-	CategoryStaleRef            ErrorCategory = "agent_browser_stale_ref"
-	CategoryActionForbidden     ErrorCategory = "agent_browser_action_forbidden"
-	CategoryCommandFailed       ErrorCategory = "agent_browser_command_failed"
+	CategoryTargetBindingFailed  ErrorCategory = "agent_browser_target_binding_failed"
+	CategoryOriginViolation      ErrorCategory = "agent_browser_origin_violation"
+	CategoryStaleRef             ErrorCategory = "agent_browser_stale_ref"
+	CategoryActionForbidden      ErrorCategory = "agent_browser_action_forbidden"
+	CategoryCommandFailed        ErrorCategory = "agent_browser_command_failed"
 )
 
 // Error is a structured, sanitized agent-browser error that never embeds raw
@@ -187,6 +188,7 @@ type AttachConfig struct {
 	AllowedOrigins   []string
 	SensitiveValues  func() []string
 	StepTimeout      time.Duration
+	ActionTimeout    time.Duration
 	Runner           CommandRunner
 }
 

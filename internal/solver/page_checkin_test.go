@@ -377,3 +377,120 @@ func TestOnlyIdentifiableCheckInControlsQualifyForQuotaDelta(t *testing.T) {
 		}
 	}
 }
+
+func TestPageCheckInSPADelayedRedirectHitsLocalLoginWithoutWastingVLM(t *testing.T) {
+	store, id := testStore(t)
+	observeCalls := 0
+	var vlmCalls atomic.Int32
+	sess := &pageCheckInSession{
+		fakeSession: &fakeSession{
+			state: browser.State{URL: "https://site.test/dashboard", Ready: true},
+		},
+		initialDOM: &browser.DOMSnapshot{
+			URL:      "https://site.test/dashboard",
+			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
+			BodyText: "控制台\n今日已签到",
+		},
+	}
+	sess.observe = func(f *fakeSession) browser.State {
+		observeCalls++
+		// Simulate SPA auth check redirecting /dashboard -> /login after the first passive poll.
+		if observeCalls == 1 {
+			return browser.State{URL: "https://site.test/dashboard", Ready: true}
+		}
+		if len(f.fills) == 0 {
+			f.state = browser.State{URL: "https://site.test/login", Ready: true, LoginRequired: true}
+			return f.state
+		}
+		return f.state
+	}
+	sess.fill = func(f *fakeSession, in browser.LoginInput) {
+		f.state = browser.State{URL: "https://site.test/dashboard", Ready: true, LoginRequired: false}
+	}
+
+	access := baseAccess(id, "browser_action")
+	access.Logins = []Login{{Input: browser.LoginInput{Origin: "https://site.test", Username: "u", Password: "p"}}}
+	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+		vlmCalls.Add(1)
+		return llm.Decision{Action: llm.ActionFailed}, "deepseek", nil
+	}}
+	// Use default PassiveChecks (5) to mirror production behavior where browser_action caps settle checks at 3.
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return sess, nil }}, vision, store, access, func(o *Options) {
+		o.PassiveChecks = 5
+	})
+	res, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{
+		AccountID: id, Site: provider.SiteSub2API, URL: "https://site.test/dashboard",
+		Metadata: map[string]string{"action": "browser_action"},
+	})
+	if err != nil {
+		t.Fatalf("expected SPA delayed login + pre-action verify to succeed, got %v", err)
+	}
+	if res.Solution.ActionOutcome != provider.CheckInOutcomeAlreadyCheckedIn {
+		t.Fatalf("unexpected outcome: %+v", res.Solution)
+	}
+	if len(sess.fills) != 1 {
+		t.Fatalf("expected exactly 1 local_login submission, got %d", len(sess.fills))
+	}
+	if vlmCalls.Load() != 0 {
+		t.Fatalf("expected 0 wasted VLM calls on transitional SPA page, got %d", vlmCalls.Load())
+	}
+}
+
+func TestPageCheckInPostLoginWaitPreventsDuplicateLocalLoginSubmissions(t *testing.T) {
+	store, id := testStore(t)
+	postFillObserves := 0
+	sess := &pageCheckInSession{
+		fakeSession: &fakeSession{
+			state: browser.State{URL: "https://site.test/login", Ready: true, LoginRequired: true},
+		},
+		initialDOM: &browser.DOMSnapshot{
+			URL:      "https://site.test/dashboard",
+			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+			BodyText: "控制台\n立即签到",
+		},
+		stateAfterExec: &browser.State{
+			URL:             "https://site.test/dashboard",
+			Completed:       true,
+			Outcome:         provider.CheckInOutcomeSucceeded,
+			EvidenceLevel:   provider.EvidenceNetwork,
+			EvidenceSummary: "network POST /api/v1/redeem/checkin (200) confirmed check-in success",
+		},
+	}
+	sess.observe = func(f *fakeSession) browser.State {
+		if len(f.fills) > 0 {
+			postFillObserves++
+			// Login API takes 2 poll intervals before SPA navigates away from /login.
+			if postFillObserves < 3 {
+				return browser.State{URL: "https://site.test/login", Ready: true, LoginRequired: true}
+			}
+			f.state = browser.State{URL: "https://site.test/dashboard", Ready: true, LoginRequired: false}
+			if sess.clickedRef != "" && sess.stateAfterExec != nil {
+				f.state = *sess.stateAfterExec
+			}
+			return f.state
+		}
+		return f.state
+	}
+	access := baseAccess(id, "browser_action")
+	access.Logins = []Login{{Input: browser.LoginInput{Origin: "https://site.test", Username: "u", Password: "p"}}}
+	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+		return llm.Decision{Action: llm.ActionClickRef, Ref: "@e1"}, "deepseek", nil
+	}}
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return sess, nil }}, vision, store, access, func(o *Options) {
+		o.PassiveChecks = 5
+		o.MaxSteps = 6
+	})
+	res, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{
+		AccountID: id, Site: provider.SiteSub2API, URL: "https://site.test/dashboard",
+		Metadata: map[string]string{"action": "browser_action"},
+	})
+	if err != nil {
+		t.Fatalf("expected post-login transition wait to succeed, got %v", err)
+	}
+	if res.Solution.ActionOutcome != provider.CheckInOutcomeSucceeded {
+		t.Fatalf("unexpected outcome: %+v", res.Solution)
+	}
+	if len(sess.fills) != 1 {
+		t.Fatalf("expected post-login wait to prevent duplicate login submissions, got %d fills", len(sess.fills))
+	}
+}
