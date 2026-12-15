@@ -21,6 +21,7 @@
   let latestAccounts = [];
   const activeRunStarts = new Map();
   const activeJobIDs = new Map();
+  const finishedRuns = new Map();
   let pollTimer = null;
   let elapsedTimer = null;
   let pollInFlight = false;
@@ -30,7 +31,7 @@
   const API_LONG_TIMEOUT_MS = 125000;
   const POLL_BASE_INTERVAL_MS = 2500;
   const POLL_MAX_BACKOFF_MS = 15000;
-  const TERMINAL_JOB_STATUSES = new Set(["succeeded", "unknown", "failed", "challenge_required"]);
+  const TERMINAL_JOB_STATUSES = new Set(["succeeded", "already_checked_in", "unknown", "failed", "challenge_required"]);
 
   const STATS_COLORS = ["#158058", "#2563eb", "#d97706", "#be185d", "#0891b2", "#7c3aed"];
   const STATS_OTHER_COLOR = "#94a3b8";
@@ -828,7 +829,11 @@
         cache: "no-store",
         signal: controller ? controller.signal : externalSignal,
       });
-      const payload = response.status === 204 ? {} : await response.json().catch(() => ({}));
+      const payload = response.status === 204 ? {} : await response.json().catch((error) => {
+        // An aborted or incomplete response body must not clear the running accounts.
+        if (response.ok || controller?.signal.aborted) throw error;
+        return {};
+      });
       if (!response.ok) {
         const error = new Error(payload.error || `请求失败 (${response.status})`);
         error.status = response.status;
@@ -869,6 +874,7 @@
     if (clearTracking) {
       activeRunStarts.clear();
       activeJobIDs.clear();
+      finishedRuns.clear();
     }
   }
 
@@ -878,6 +884,7 @@
       const badge = accountsList.querySelector(`[data-account-status="${accountId}"]`);
       if (badge) badge.textContent = `执行中 ${formatElapsed(startMs)}`;
     }
+    if (pollErrorStreak > 0) return;
     const oldestStart = Math.min(...activeRunStarts.values());
     if (activeRunStarts.size === 1) {
       const [onlyId] = activeRunStarts.keys();
@@ -923,6 +930,7 @@
       );
       if (acc.status === "running" || jobActive || trackedStillPending) {
         activeAccounts.add(acc.id);
+        finishedRuns.delete(acc.id);
         if (!activeRunStarts.has(acc.id)) {
           const startedRaw = job?.started_at || job?.created_at || acc.updated_at;
           const parsed = startedRaw ? Date.parse(startedRaw) : NaN;
@@ -931,19 +939,21 @@
         if (job?.id) activeJobIDs.set(acc.id, job.id);
       }
     }
-    const completedJobs = [];
     for (const accountId of [...activeRunStarts.keys()]) {
       if (!activeAccounts.has(accountId)) {
         const trackedJobID = activeJobIDs.get(accountId);
         const job = (trackedJobID && Array.isArray(jobs) && jobs.find((item) => item && item.id === trackedJobID))
           || jobByAccount.get(accountId);
         const acc = (accounts || []).find((item) => item.id === accountId);
-        completedJobs.push({ accountId, acc, job });
+        finishedRuns.set(accountId, { accountId, acc, job });
         activeRunStarts.delete(accountId);
         activeJobIDs.delete(accountId);
       }
     }
-    return { activeCount: activeAccounts.size, completedJobs };
+    if (activeAccounts.size > 0) return { activeCount: activeAccounts.size, completedJobs: [] };
+    const completedJobs = [...finishedRuns.values()];
+    finishedRuns.clear();
+    return { activeCount: 0, completedJobs };
   }
 
   function formatCompletionSummary(completedJobs) {
@@ -951,23 +961,17 @@
     if (completedJobs.length === 1) {
       const { acc, job } = completedJobs[0];
       const name = acc?.name ? `「${acc.name}」` : "";
-      if (job && TERMINAL_JOB_STATUSES.has(job.status)) {
-        const ev = job.evidence_level && job.evidence_level !== "none" ? `（证据：${job.evidence_level}）` : "";
-        return job.status === "succeeded"
-          ? `${name}签到完成：${job.message || "成功"}${ev}`
-          : `${name}签到状态：${job.status}。${job.error || job.message || ""}`;
-      }
-      if (acc) {
-        return acc.status === "succeeded"
-          ? `${name}签到完成。`
-          : `${name}签到状态：${acc.status}。${acc.last_error || ""}`;
-      }
+      const status = job?.status || acc?.status || "unknown";
+      const ev = job?.evidence_level && job.evidence_level !== "none" ? `（证据：${job.evidence_level}）` : "";
+      const reward = job?.reward ? `，奖励：${job.reward}` : "";
+      if (status === "succeeded") return `${name}签到完成：${job?.message || "成功"}${reward}${ev}`;
+      if (status === "already_checked_in") return `${name}今日已签：${job?.message || "今天已签到"}${reward}${ev}`;
+      return `${name}签到状态：${status}。${job?.error || job?.message || acc?.last_error || ""}`;
     }
-    const ok = completedJobs.filter((item) => (item.job?.status || item.acc?.status) === "succeeded").length;
-    const failed = completedJobs.length - ok;
-    return failed > 0
-      ? `签到完成：成功 ${ok} 个，异常 ${failed} 个。`
-      : `签到完成：${ok} 个账号均已结束。`;
+    const statuses = completedJobs.map(({ job, acc }) => job?.status || acc?.status);
+    const ok = statuses.filter((status) => status === "succeeded").length;
+    const already = statuses.filter((status) => status === "already_checked_in").length;
+    return `签到完成：成功 ${ok} 个，今日已签 ${already} 个，异常 ${statuses.length - ok - already} 个。`;
   }
 
   function scheduleRunningPoll(delayMs = POLL_BASE_INTERVAL_MS) {

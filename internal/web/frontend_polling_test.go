@@ -306,6 +306,52 @@ async function runScenario(name, fetchHandler) {
   assert.ok(s2.getNode("#accounts-message").textContent.includes("签到完成"), "expected recovery completion after retry, got: " + s2.getNode("#accounts-message").textContent);
   assert.strictEqual(s2.intervals.size, 0, "elapsed timer must stop after recovery");
 
+  // A response can still hang after its headers arrive. Never mistake an aborted body for an empty list.
+  const ok = (data) => ({ ok: true, status: 200, json: async () => data });
+  let phase = 0;
+  const s3 = await runScenario("staggered-batch", async (path, opts) => {
+    if (path === "/api/v1/checkin/run-all") {
+      phase = 1;
+      return ok({ jobs: [1, 2].map((id) => ({ id: "batch-" + id, account_id: id, status: "queued" })) });
+    }
+    if (path === "/api/v1/accounts") {
+      if (phase === 1) {
+        return { ok: true, status: 200, json: () => new Promise((_resolve, reject) => {
+          opts.signal.addEventListener("abort", () => reject(new Error("Body aborted")));
+        }) };
+      }
+      return ok({ accounts: [1, 2].map((id) => ({
+        id, name: "acc-" + id, site_type: "newapi", base_url: "https://site.test",
+        status: phase === 0 ? "pending" : id === 1 ? "failed" : phase === 2 ? "running" : "already_checked_in",
+      })) });
+    }
+    if (path === "/api/v1/jobs") {
+      return ok({ jobs: !phase ? [] : [1, 2].map((id) => ({
+        id: "batch-" + id, account_id: id,
+        status: phase === 1 ? "queued" : id === 1 ? "failed" : phase === 2 ? "running" : "already_checked_in",
+      })) });
+    }
+    return ok({});
+  });
+  const message = s3.getNode("#accounts-message");
+  s3.getNode("#run-all").click();
+  await s3.flushMicrotasks();
+  assert.ok(await s3.runNextTimer((t) => t.delay === 1500));
+  assert.ok(await s3.runNextTimer((t) => t.delay === 15000));
+  assert.match(message.textContent, /请求超时/, "aborted response body must trigger retry");
+  assert.strictEqual(s3.getNode("#accounts-list").children.length, 2, "retain cards through timeout");
+  for (const ticker of s3.intervals.values()) ticker.fn();
+  assert.match(message.textContent, /请求超时/, "ticker must not overwrite the retry notice");
+  phase = 2;
+  assert.ok(await s3.runNextTimer((t) => t.delay === 5000));
+  assert.strictEqual(s3.intervals.size, 1, "continue tracking the second account");
+  phase = 3;
+  assert.ok(await s3.runNextTimer((t) => t.delay === 2500));
+  assert.strictEqual(s3.intervals.size, 0, "already_checked_in is terminal");
+  assert.match(message.textContent, /今日已签 1 个/, "report already checked in separately");
+  assert.match(message.textContent, /异常 1 个/, "retain failed jobs from previous polls");
+  assert.ok(!s3.timers.some((t) => !t.cancelled), "idle after all jobs reach terminal status");
+
   console.log("FRONTEND_POLLING_TESTS_OK");
 })().catch((err) => {
   console.error(err);
