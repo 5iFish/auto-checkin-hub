@@ -198,3 +198,99 @@ func TestSchedulerMiddayScheduleNotSkippedByEarlierMorningCheckIn(t *testing.T) 
 		}
 	})
 }
+
+func TestMigratedLegacyResultGetsOneVerificationAndNoRestartRetry(t *testing.T) {
+	store := testEngineStore(t)
+	ctx := context.Background()
+	id, err := store.CreateAccountWithOptions(ctx, storage.AccountInput{Name: "legacy", SiteType: "sub2api", BaseURL: "https://legacy.test", Enabled: true, CheckInMode: "browser_action", CheckInAt: "12:30", JitterMinutes: 0, Timezone: "Asia/Shanghai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := time.Date(2026, 12, 15, 12, 32, 39, 0, mustLocation("Asia/Shanghai"))
+	if err := store.SaveCheckIn(ctx, id, "succeeded", "legacy no-evidence UI result", last.UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetAccountPlannedAt(ctx, id, time.Date(2026, 12, 16, 12, 30, 0, 0, mustLocation("Asia/Shanghai"))); err != nil {
+		t.Fatal(err)
+	}
+	// Model the narrowly-scoped v6 migration result: preserve the old log,
+	// move its account timestamp to last_attempt_at, and untrust the old state.
+	if _, err := store.DB().ExecContext(ctx, `UPDATE accounts SET status='unknown', last_attempt_at=last_checkin_at, last_checkin_at=NULL, planned_at=NULL WHERE id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 15, 12, 45, 0, 0, mustLocation("Asia/Shanghai"))
+	calls := 0
+	fake := fakeProvider{siteType: provider.SiteSub2API, run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
+		calls++
+		return provider.CheckInResult{Outcome: provider.CheckInOutcomeUnknown, Message: "attempted but unverified"}, nil
+	}}
+	runner := NewRunner(store, provider.NewRegistry(fake), RunnerOptions{Sleeper: noSleep, Random: noRandom})
+	defer runner.Close()
+	scheduler := NewScheduler(store, runner, config.ScheduleConfig{CheckInAt: "09:00", Timezone: "Asia/Shanghai"}, SchedulerOptions{Now: func() time.Time { return now }, Random: noRandom})
+	if err := scheduler.initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acct, err := store.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acct.PlannedAt == nil || !acct.PlannedAt.Equal(now.Add(2*time.Minute)) {
+		t.Fatalf("expected one startup catch-up verification: %v", acct.PlannedAt)
+	}
+	now = now.Add(2 * time.Minute)
+	if err := scheduler.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		jobs := runner.Jobs()
+		if len(jobs) > 0 && jobs[0].Status == JobUnknown {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := scheduler.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acct, err = store.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acct.PlannedAt == nil || !acct.PlannedAt.After(now.Add(12*time.Hour)) {
+		t.Fatalf("attempted unknown result was not scheduled for a future cycle: %v", acct.PlannedAt)
+	}
+	// A process restart and repeated Tick must not turn unknown/attempted into a retry.
+	restarted := NewScheduler(store, runner, config.ScheduleConfig{CheckInAt: "09:00", Timezone: "Asia/Shanghai"}, SchedulerOptions{Now: func() time.Time { return now.Add(time.Minute) }, Random: noRandom})
+	if err := restarted.initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("legacy verification repeated after terminal unknown attempt: calls=%d", calls)
+	}
+}
+func TestSchedulerRestartDoesNotRetryAttemptedUnknownPlan(t *testing.T) {
+	store := testEngineStore(t)
+	ctx := context.Background()
+	id := addTestAccount(t, store)
+	now := time.Date(2026, 12, 15, 13, 0, 0, 0, time.UTC)
+	plan := now.Add(-20 * time.Minute)
+	attempt := now.Add(-10 * time.Minute)
+	if _, err := store.DB().ExecContext(ctx, `UPDATE accounts SET status='unknown',last_attempt_at=?,last_attempt_planned_at=?,planned_at=? WHERE id=?`, attempt.Format(time.RFC3339Nano), plan.Format(time.RFC3339Nano), plan.Format(time.RFC3339Nano), id); err != nil {
+		t.Fatal(err)
+	}
+	s := NewScheduler(store, nil, config.ScheduleConfig{CheckInAt: "09:00", Timezone: "UTC"}, SchedulerOptions{Now: func() time.Time { return now }, Random: noRandom})
+	if err := s.initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a, err := store.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.PlannedAt == nil || !a.PlannedAt.After(now) {
+		t.Fatalf("attempted unknown plan was retried on restart: %v", a.PlannedAt)
+	}
+}

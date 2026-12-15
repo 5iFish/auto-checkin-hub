@@ -368,6 +368,37 @@ async function runScenario(name, fetchHandler) {
   assert.strictEqual(s3Badge2.title, "already_checked_in");
   assert.ok(s3Badge2.className.includes("is-already"), "expected is-already class on already_checked_in badge");
 
+
+  // Scenario 4: logout invalidates an in-flight poll; its stale running response
+  // must neither recreate the elapsed ticker nor schedule another request.
+  let initialAccountRead = 0;
+  let resolveStaleAccounts;
+  let resolveStaleJobs;
+  const s4 = await runScenario("stale-poll-after-logout", (path) => {
+    if (path === "/api/v1/health") return ok({ status: "ok" });
+    if (path === "/api/v1/settings") return ok({ checkin_at: "09:00", jitter_minutes: 0, timezone: "UTC" });
+    if (path === "/api/v1/system/info") return ok({ version: "test", providers: [], browser: {} });
+    if (path === "/api/v1/proxies") return ok({ proxies: [] });
+    if (path.startsWith("/api/v1/usage/summary")) return ok({ totals: {}, accounts: [], models: [], series: [] });
+    if (path === "/api/v1/accounts") {
+      initialAccountRead++;
+      if (initialAccountRead === 1) return ok({ accounts: [{ id: 9, name: "stale", site_type: "newapi", base_url: "https://site.test", status: "running" }] });
+      return new Promise((resolve) => { resolveStaleAccounts = resolve; });
+    }
+    if (path === "/api/v1/jobs") {
+      if (initialAccountRead === 1) return ok({ jobs: [{ id: "j9", account_id: 9, status: "running" }] });
+      return new Promise((resolve) => { resolveStaleJobs = resolve; });
+    }
+    return ok({});
+  });
+  assert.ok(await s4.runNextTimer((t) => t.delay === 2500), "expected poll request");
+  s4.getNode("#logout").click();
+  resolveStaleAccounts(ok({ accounts: [{ id: 9, name: "stale", site_type: "newapi", base_url: "https://site.test", status: "running" }] }));
+  resolveStaleJobs(ok({ jobs: [{ id: "j9", account_id: 9, status: "running" }] }));
+  await s4.flushMicrotasks();
+  assert.strictEqual(s4.intervals.size, 0, "stale response recreated elapsed interval after logout");
+  assert.ok(!s4.timers.some((t) => !t.cancelled), "stale response scheduled a poll after logout");
+
   console.log("FRONTEND_POLLING_TESTS_OK");
 })().catch((err) => {
   console.error(err);

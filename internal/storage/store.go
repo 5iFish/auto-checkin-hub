@@ -13,7 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 5
+const schemaVersion = 6
 
 var ErrVersionConflict = errors.New("stale credential version")
 
@@ -79,6 +79,7 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		{3, schemaV3},
 		{4, schemaV4},
 		{5, schemaV5},
+		{6, schemaV6},
 	}
 	if len(migrations) == 0 || migrations[len(migrations)-1].version != schemaVersion {
 		return errors.New("schema migration list does not match schemaVersion")
@@ -156,6 +157,43 @@ var schemaV5 = []string{
 	     SELECT l.status FROM checkin_logs AS l
 	     WHERE l.account_id = accounts.id AND l.checked_in_at = accounts.last_checkin_at
 	 ), status) IN ('failed','unknown','challenge_required')`,
+}
+
+// schemaV6 repairs only the known legacy browser-action false-success shape:
+// Sub2API account, successful account state, a next-day plan, and a matching
+// old success log with no outcome/evidence. The immutable historical log is
+// retained; its account-level timestamp becomes an attempt so startup can
+// schedule one verification instead of trusting it as this cycle's success.
+var schemaV6 = []string{
+	`ALTER TABLE accounts ADD COLUMN last_attempt_planned_at TEXT`,
+	`UPDATE accounts
+	 SET last_attempt_at = last_checkin_at,
+	     last_checkin_at = NULL,
+	     planned_at = NULL,
+	     status = 'unknown',
+	     last_error = 'Legacy browser check-in lacked verifiable cycle evidence; scheduled for recheck.'
+	 WHERE enabled = 1
+	   AND site_type = 'sub2api'
+	   AND checkin_mode = 'browser_action'
+	   AND status = 'succeeded'
+	   AND last_checkin_at IS NOT NULL
+	   AND planned_at IS NOT NULL
+	   AND date(planned_at) = date(last_checkin_at, '+1 day')
+	   AND EXISTS (
+	       SELECT 1 FROM checkin_logs AS l
+	       WHERE l.account_id = accounts.id
+	         AND l.checked_in_at = accounts.last_checkin_at
+	         AND l.status = 'succeeded'
+	         AND COALESCE(l.outcome, '') = ''
+	         AND COALESCE(l.evidence_level, '') = ''
+	   )
+	   AND NOT EXISTS (
+	       SELECT 1 FROM checkin_logs AS trusted
+	       WHERE trusted.account_id = accounts.id
+	         AND trusted.checked_in_at = accounts.last_checkin_at
+	         AND trusted.status IN ('succeeded','already_checked_in')
+	         AND trusted.evidence_level IN ('network','dom')
+	   )`,
 }
 
 var schemaV1 = []string{

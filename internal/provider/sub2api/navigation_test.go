@@ -103,3 +103,14 @@ func TestInvalidPageRejectedBeforeLogin(t *testing.T) {
 		t.Fatalf("expected invalid page error, got %v", err)
 	}
 }
+
+func TestNegatedClaimTextCannotBeReportedAlreadyCheckedIn(t *testing.T) {
+	for _, text := range []string{"未领取", "尚未领取", "还未领取", "未能领取", "not claimed", "not yet claimed"} {
+		if isAlreadyCheckedInMessage(text) {
+			t.Errorf("%q incorrectly classified as already checked in", text)
+		}
+		if hasCheckInSuccessMessage(text) {
+			t.Errorf("%q incorrectly classified as successful", text)
+		}
+	}
+}

@@ -329,17 +329,24 @@ func hasAlreadyNetworkPhrase(lower string) bool {
 
 func hasAlreadyCheckedInPayload(payload map[string]any) bool {
 	msg := strings.ToLower(extractPayloadMessage(payload))
-	for _, k := range []string{"already_checked_in", "checked_in_today", "signed_today", "already_claimed"} {
-		if v, ok := lookupNestedWithStats(payload, k); ok {
+	// Explicit duplicate/claim outcomes outrank generic current-state echoes
+	// and positive-reward fields, independent of object key order.
+	for _, key := range []string{"already_checked_in", "already_claimed"} {
+		if v, ok := lookupNestedWithStats(payload, key); ok {
 			if b, ok := v.(bool); ok && b {
-				// If a fresh positive reward was also awarded in this exact response,
-				// treat it as a newly succeeded check-in rather than already checked in.
-				if hasPositiveReward(payload) {
-					return false
-				}
-				// A POST check-in response may echo checked_in_today=true/signed_today=true
-				// alongside an explicit success message (without an already phrase).
-				if (k == "checked_in_today" || k == "signed_today") && hasExplicitSuccessMessage(msg) && !hasAlreadyNetworkPhrase(msg) {
+				return true
+			}
+		}
+	}
+	// A fresh positive reward without an explicit duplicate outcome denotes a
+	// newly completed check-in rather than a prior-state echo.
+	if hasPositiveReward(payload) {
+		return false
+	}
+	for _, key := range []string{"checked_in_today", "signed_today"} {
+		if v, ok := lookupNestedWithStats(payload, key); ok {
+			if b, ok := v.(bool); ok && b {
+				if hasExplicitSuccessMessage(msg) && !hasAlreadyNetworkPhrase(msg) {
 					return false
 				}
 				return true
@@ -352,6 +359,7 @@ func hasAlreadyCheckedInPayload(payload map[string]any) bool {
 func isNegatedNetworkMessage(lower string) bool {
 	for _, neg := range []string{
 		"not checked in", "haven't checked in", "have not checked in", "not yet checked in",
+		"not claimed", "not yet claimed", "\u672a\u9886\u53d6", "\u5c1a\u672a\u9886\u53d6", "\u8fd8\u672a\u9886\u53d6", "\u672a\u80fd\u9886\u53d6",
 		"not signed in", "尚未签到", "还未签到", "未签到", "未完成签到", "未能签到", "签到失败",
 		"失败", "fail", "error", "expired", "revoked", "unauthorized", "forbidden", "invalid", "turnstile", "captcha",
 	} {
@@ -367,10 +375,11 @@ func hasNetworkFailureOrBlockedMessage(lower string) bool {
 		return false
 	}
 	for _, bad := range []string{
-		"not checked in", "haven't checked in", "have not checked in", "not yet checked in",
+		"not checked in", "haven't checked in", "have not checked in", "not yet checked in", "not claimed", "not yet claimed",
 		"failed", "fail", "denied", "rejected", "disabled", "expired", "revoked",
 		"unauthorized", "forbidden", "invalid", "not enabled", "captcha", "turnstile",
 		"please login", "login required", "bind phone", "rate limit", "too many",
+		"\u672a\u9886\u53d6", "\u5c1a\u672a\u9886\u53d6", "\u8fd8\u672a\u9886\u53d6", "\u672a\u80fd\u9886\u53d6",
 		"失败", "错误", "拒绝", "未开启", "已关闭", "未满足", "无法", "无效", "过期", "失效",
 		"请先", "需要绑定", "未绑定", "权限不足", "未登录", "请登录", "验证码", "人机", "限流", "频繁",
 		"未签到", "尚未签到", "还未签到", "名额已满", "已抢光", "维护中",
@@ -796,6 +805,7 @@ var alreadyTextPhrases = []string{
 
 func isNegatedOrInstructionalCheckInLine(line string) bool {
 	for _, neg := range []string{
+		"\u4e0d\u53ef\u91cd\u590d\u7b7e\u5230", "\u7981\u6b62\u91cd\u590d\u7b7e\u5230", "\u9886\u53d6\u89c4\u5219", "\u9886\u53d6\u8bf4\u660e", "\u6d3b\u52a8\u8bf4\u660e", "\u8fd8\u672a\u9886\u53d6", "not claimed", "not yet claimed",
 		"尚未签到", "还未签到", "未签到", "未完成签到", "未领取", "尚未领取",
 		"未能签到成功", "未能签到", "签到失败", "打卡失败", "领取失败", "无法领取", "无法签到",
 		"签到未成功", "领取未成功", "未能领取", "签到异常", "领取异常",
@@ -816,6 +826,7 @@ func isNegatedOrInstructionalCheckInLine(line string) bool {
 
 func isDoneButtonLabel(name string) bool {
 	for _, negative := range []string{
+		"\u4e0d\u53ef\u91cd\u590d\u7b7e\u5230", "\u7981\u6b62\u91cd\u590d\u7b7e\u5230", "\u9886\u53d6\u89c4\u5219", "\u9886\u53d6\u8bf4\u660e", "\u6d3b\u52a8\u8bf4\u660e", "\u8fd8\u672a\u9886\u53d6", "not claimed", "not yet claimed",
 		"未签到", "尚未", "失败", "名额已满",
 		"not checked in", "not yet checked in", "haven't checked in", "have not checked in",
 	} {

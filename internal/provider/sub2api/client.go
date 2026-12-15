@@ -340,6 +340,7 @@ func hasCheckInFailureMessage(text string) bool {
 		return false
 	}
 	return containsAny(lower,
+		"not claimed", "not yet claimed", "\u672a\u9886\u53d6", "\u5c1a\u672a\u9886\u53d6", "\u8fd8\u672a\u9886\u53d6", "\u672a\u80fd\u9886\u53d6",
 		"failed", "fail", "error", "denied", "rejected", "disabled", "expired", "revoked",
 		"unauthorized", "forbidden", "invalid", "not enabled", "not checked in",
 		"失败", "错误", "拒绝", "未开启", "关闭", "无效", "无法", "异常", "未满足", "不足", "请先",

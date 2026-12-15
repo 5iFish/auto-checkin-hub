@@ -25,6 +25,10 @@
   let pollTimer = null;
   let elapsedTimer = null;
   let pollInFlight = false;
+  let pollSequence = 0;
+  let pollEpoch = 0;
+  let accountLoadSequence = 0;
+  let accountStateEpoch = 0;
   let pollErrorStreak = 0;
 
   const API_DEFAULT_TIMEOUT_MS = 15000;
@@ -869,7 +873,11 @@
       window.clearInterval(elapsedTimer);
       elapsedTimer = null;
     }
-    pollInFlight = false;
+    pollEpoch += 1;
+    accountLoadSequence += 1;
+    accountStateEpoch += 1;
+    // Do not pretend an in-flight request settled; its identity guard keeps
+    // it from mutating state, and prevents overlapping replacement polls.
     pollErrorStreak = 0;
     if (clearTracking) {
       activeRunStarts.clear();
@@ -984,12 +992,17 @@
 
   async function pollRunningCheckins() {
     if (pollInFlight || !sessionToken() || activeRunStarts.size === 0) return;
-    pollInFlight = true;
+    const requestID = ++pollSequence;
+    const epoch = pollEpoch;
+    const token = sessionToken();
+    const stateEpoch = accountStateEpoch;
+    pollInFlight = requestID;
     try {
       const [accountsRes, jobsRes] = await Promise.all([
         api("/api/v1/accounts", { timeoutMs: API_DEFAULT_TIMEOUT_MS }),
         api("/api/v1/jobs", { timeoutMs: API_DEFAULT_TIMEOUT_MS }).catch(() => ({ jobs: null })),
       ]);
+      if (epoch !== pollEpoch || token !== sessionToken() || stateEpoch !== accountStateEpoch) return;
       pollErrorStreak = 0;
       const accounts = accountsRes.accounts || [];
       const { activeCount, completedJobs } = syncActiveRuns(accounts, jobsRes.jobs);
@@ -1003,6 +1016,7 @@
         if (summary) accountsMessage.textContent = summary;
       }
     } catch (error) {
+      if (epoch !== pollEpoch || token !== sessionToken()) return;
       if (setAuthError(error)) {
         stopPolling(true);
         return;
@@ -1012,11 +1026,12 @@
       accountsMessage.textContent = `签到状态刷新暂时失败（${error.message}），${Math.round(backoff / 1000)}s 后自动重试…`;
       scheduleRunningPoll(backoff);
     } finally {
-      pollInFlight = false;
+      if (pollInFlight === requestID) pollInFlight = false;
     }
   }
 
   function markAccountsRunningOptimistically(accountIds, jobs = []) {
+    accountStateEpoch += 1;
     const now = Date.now();
     const jobByAcc = new Map();
     for (const j of jobs || []) {
@@ -1199,12 +1214,16 @@
   }
 
   async function loadAccounts() {
+    const requestID = ++accountLoadSequence;
+    const token = sessionToken();
+    const stateEpoch = accountStateEpoch;
     try {
       const [result, proxyResult, jobsResult] = await Promise.all([
         api("/api/v1/accounts"),
         api("/api/v1/proxies"),
         api("/api/v1/jobs").catch(() => ({ jobs: null })),
       ]);
+      if (requestID !== accountLoadSequence || token !== sessionToken() || stateEpoch !== accountStateEpoch) return;
       proxies = proxyResult.proxies || [];
       const accounts = result.accounts || [];
       const { activeCount } = syncActiveRuns(accounts, jobsResult.jobs);
@@ -1216,6 +1235,7 @@
         stopPolling(false);
       }
     } catch (error) {
+      if (requestID !== accountLoadSequence || token !== sessionToken()) return;
       if (!setAuthError(error)) accountsMessage.textContent = error.message;
     }
   }

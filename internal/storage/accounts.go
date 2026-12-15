@@ -12,25 +12,26 @@ import (
 var ErrAccountNotFound = errors.New("account not found")
 
 type Account struct {
-	ID            int64      `json:"id"`
-	Name          string     `json:"name"`
-	SiteType      string     `json:"site_type"`
-	BaseURL       string     `json:"base_url"`
-	Enabled       bool       `json:"enabled"`
-	AuthMode      string     `json:"auth_mode"`
-	CheckInMode   string     `json:"checkin_mode"`
-	CheckInAt     string     `json:"checkin_at"`
-	JitterMinutes int        `json:"jitter_minutes"`
-	Timezone      string     `json:"timezone"`
-	ProxyID       int64      `json:"proxy_id,omitempty"`
-	ProxyName     string     `json:"proxy_name,omitempty"`
-	Status        string     `json:"status"`
-	LastError     string     `json:"last_error,omitempty"`
-	LastCheckInAt *time.Time `json:"last_checkin_at,omitempty"`
-	LastAttemptAt *time.Time `json:"last_attempt_at,omitempty"`
-	PlannedAt     *time.Time `json:"planned_at,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
+	ID                   int64      `json:"id"`
+	Name                 string     `json:"name"`
+	SiteType             string     `json:"site_type"`
+	BaseURL              string     `json:"base_url"`
+	Enabled              bool       `json:"enabled"`
+	AuthMode             string     `json:"auth_mode"`
+	CheckInMode          string     `json:"checkin_mode"`
+	CheckInAt            string     `json:"checkin_at"`
+	JitterMinutes        int        `json:"jitter_minutes"`
+	Timezone             string     `json:"timezone"`
+	ProxyID              int64      `json:"proxy_id,omitempty"`
+	ProxyName            string     `json:"proxy_name,omitempty"`
+	Status               string     `json:"status"`
+	LastError            string     `json:"last_error,omitempty"`
+	LastCheckInAt        *time.Time `json:"last_checkin_at,omitempty"`
+	LastAttemptAt        *time.Time `json:"last_attempt_at,omitempty"`
+	LastAttemptPlannedAt *time.Time `json:"-"`
+	PlannedAt            *time.Time `json:"planned_at,omitempty"`
+	CreatedAt            time.Time  `json:"created_at"`
+	UpdatedAt            time.Time  `json:"updated_at"`
 }
 
 type AccountInput struct {
@@ -96,7 +97,7 @@ func (s *Store) DeleteAccount(ctx context.Context, id int64) error {
 	return nil
 }
 
-const accountSelect = `SELECT a.id,a.name,a.site_type,a.base_url,a.enabled,a.auth_mode,a.checkin_mode,a.checkin_at,a.jitter_minutes,a.timezone,a.status,a.last_error,a.last_checkin_at,a.last_attempt_at,a.planned_at,a.proxy_id,COALESCE(p.name,''),a.created_at,a.updated_at FROM accounts a LEFT JOIN proxies p ON p.id=a.proxy_id`
+const accountSelect = `SELECT a.id,a.name,a.site_type,a.base_url,a.enabled,a.auth_mode,a.checkin_mode,a.checkin_at,a.jitter_minutes,a.timezone,a.status,a.last_error,a.last_checkin_at,a.last_attempt_at,a.last_attempt_planned_at,a.planned_at,a.proxy_id,COALESCE(p.name,''),a.created_at,a.updated_at FROM accounts a LEFT JOIN proxies p ON p.id=a.proxy_id`
 
 func (s *Store) GetAccount(ctx context.Context, id int64) (Account, error) {
 	return scanAccount(s.db.QueryRowContext(ctx, accountSelect+` WHERE a.id=?`, id))
@@ -127,10 +128,10 @@ type rowScanner interface{ Scan(...any) error }
 func scanAccount(row rowScanner) (Account, error) {
 	var a Account
 	var enabled int
-	var last, lastAttempt, planned sql.NullString
+	var last, lastAttempt, lastAttemptPlanned, planned sql.NullString
 	var proxyID sql.NullInt64
 	var created, updated string
-	err := row.Scan(&a.ID, &a.Name, &a.SiteType, &a.BaseURL, &enabled, &a.AuthMode, &a.CheckInMode, &a.CheckInAt, &a.JitterMinutes, &a.Timezone, &a.Status, &a.LastError, &last, &lastAttempt, &planned, &proxyID, &a.ProxyName, &created, &updated)
+	err := row.Scan(&a.ID, &a.Name, &a.SiteType, &a.BaseURL, &enabled, &a.AuthMode, &a.CheckInMode, &a.CheckInAt, &a.JitterMinutes, &a.Timezone, &a.Status, &a.LastError, &last, &lastAttempt, &lastAttemptPlanned, &planned, &proxyID, &a.ProxyName, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Account{}, ErrAccountNotFound
 	}
@@ -155,6 +156,9 @@ func scanAccount(row rowScanner) (Account, error) {
 		return Account{}, err
 	}
 	if a.LastAttemptAt, err = parse(lastAttempt); err != nil {
+		return Account{}, err
+	}
+	if a.LastAttemptPlannedAt, err = parse(lastAttemptPlanned); err != nil {
 		return Account{}, err
 	}
 	if a.PlannedAt, err = parse(planned); err != nil {
@@ -319,6 +323,7 @@ func (s *Store) SaveCheckInRecord(ctx context.Context, id int64, record CheckInR
 		SET status=?,
 			last_error=CASE WHEN ? IN ('succeeded','already_checked_in') THEN '' ELSE ? END,
 			last_attempt_at=?,
+			last_attempt_planned_at=planned_at,
 			last_checkin_at=CASE WHEN ? IN ('succeeded','already_checked_in') THEN ? ELSE last_checkin_at END,
 			updated_at=CURRENT_TIMESTAMP
 		WHERE id=?`,

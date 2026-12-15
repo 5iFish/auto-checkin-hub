@@ -369,3 +369,41 @@ func TestEvaluateDOMTransitionMatrix(t *testing.T) {
 		}
 	})
 }
+
+func TestAlreadyPayloadPrefersExplicitAlreadyClaimedOverGenericCurrentStatus(t *testing.T) {
+	for _, payload := range []map[string]any{
+		{"checked_in_today": true, "already_claimed": true},
+		{"already_claimed": true, "checked_in_today": true},
+		{"signed_today": true, "already_checked_in": true},
+		{"checked_in_today": true, "already_claimed": true, "quota_awarded": 100},
+	} {
+		if !hasAlreadyCheckedInPayload(payload) {
+			t.Errorf("expected already-claimed evidence to win regardless of key order: %#v", payload)
+		}
+	}
+}
+
+func TestNegatedClaimMessagesAreNotSuccess(t *testing.T) {
+	for _, message := range []string{"未领取", "尚未领取", "还未领取", "未能领取", "not claimed", "not yet claimed"} {
+		t.Run(message, func(t *testing.T) {
+			body := []byte(`{"success":true,"message":"` + message + `"}`)
+			ev := EvaluateNetworkResponse(Goal{Kind: "browser_action"}, []string{"https://site.test"}, "POST", "https://site.test/api/checkin", 200, body)
+			if ev.Outcome == provider.CheckInOutcomeSucceeded || ev.Outcome == provider.CheckInOutcomeAlreadyCheckedIn {
+				t.Fatalf("negated claim message became success: %+v", ev)
+			}
+		})
+	}
+}
+
+func TestInstructionalDOMTextIsNotAlreadyCheckedIn(t *testing.T) {
+	for _, phrase := range []string{"不可重复签到", "禁止重复签到", "领取规则", "领取说明", "活动说明", "还未领取"} {
+		dom := &DOMSnapshot{CapturedAt: time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC), BodyText: "活动\n" + phrase}
+		if outcome, summary, ok := EvaluateDOMTransition(nil, dom, false, []string{"https://site.test"}); ok {
+			t.Errorf("instructional text %q falsely yielded %q (%s)", phrase, outcome, summary)
+		}
+	}
+	confirmed := &DOMSnapshot{URL: "https://site.test/checkin", CapturedAt: time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC), BodyText: "今日已签到"}
+	if outcome, _, ok := EvaluateDOMTransition(nil, confirmed, false, []string{"https://site.test"}); !ok || outcome != provider.CheckInOutcomeAlreadyCheckedIn {
+		t.Fatalf("real already-checked-in state no longer recognized: %q %v", outcome, ok)
+	}
+}
