@@ -1243,7 +1243,7 @@
         stopPolling(false);
       }
     } catch (error) {
-      if (requestID !== accountLoadSequence || token !== sessionToken()) return;
+      if (requestID !== accountLoadSequence || token !== sessionToken() || stateEpoch !== accountStateEpoch) return;
       if (!setAuthError(error)) accountsMessage.textContent = error.message;
     }
   }

@@ -442,6 +442,30 @@ async function runScenario(name, fetchHandler) {
   assert.ok(s5.timers.some((t) => !t.cancelled && (t.delay === 1500 || t.delay === 2500)), "new run stranded after stale poll catch");
   assert.ok(await s5.runNextTimer((t) => t.delay === 1500 || t.delay === 2500), "new run polling timer did not fire");
   assert.ok(pollAccountReads >= 3, "new run did not issue a follow-up poll");
+  // A stale initial account-load rejection must not overwrite a newer run-all.
+  let rejectInitialAccounts;
+  let bootAccountsReads = 0;
+  const s6 = await runScenario("stale-load-catch-after-run-all", (path) => {
+    if (path === "/api/v1/health") return ok({ status: "ok" });
+    if (path === "/api/v1/settings") return ok({ checkin_at: "09:00", jitter_minutes: 0, timezone: "UTC" });
+    if (path === "/api/v1/system/info") return ok({ version: "test", providers: [], browser: {} });
+    if (path === "/api/v1/proxies") return ok({ proxies: [] });
+    if (path.startsWith("/api/v1/usage/summary")) return ok({ totals: {}, accounts: [], models: [], series: [] });
+    if (path === "/api/v1/checkin/run-all") return ok({ jobs: [{ id: "j11", account_id: 11, status: "queued" }] });
+    if (path === "/api/v1/accounts") {
+      bootAccountsReads++;
+      if (bootAccountsReads === 1) return new Promise((_, reject) => { rejectInitialAccounts = reject; });
+      return ok({ accounts: [{ id: 11, name: "new", site_type: "newapi", base_url: "https://site.test", status: "running" }] });
+    }
+    if (path === "/api/v1/jobs") return ok({ jobs: [{ id: "j11", account_id: 11, status: "running" }] });
+    return ok({});
+  });
+  s6.getNode("#run-all").click();
+  await s6.flushMicrotasks();
+  const newRunMessage = s6.getNode("#accounts-message").textContent;
+  rejectInitialAccounts(new Error("stale load failed"));
+  await s6.flushMicrotasks();
+  assert.strictEqual(s6.getNode("#accounts-message").textContent, newRunMessage, "stale initial load catch overwrote run-all");
   console.log("FRONTEND_POLLING_TESTS_OK");
 })().catch((err) => {
   console.error(err);

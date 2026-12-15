@@ -290,7 +290,7 @@ func TestV6MigrationSchedulesOnlyLegacyBrowserFalseSuccessForRecheck(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		if id == 1 || id == 5 || id == 6 || id == 8 {
+		if id == 5 || id == 6 || id == 8 {
 			wantAttempt := time.Date(2026, 12, 15, 4, 32, 39, 0, time.UTC)
 			if id == 6 {
 				wantAttempt = time.Date(2026, 12, 15, 9, 51, 13, 0, time.UTC)

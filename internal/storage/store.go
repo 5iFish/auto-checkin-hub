@@ -184,7 +184,11 @@ var schemaV6 = []string{
 	       WHERE l.account_id = accounts.id
 	         AND l.checked_in_at = accounts.last_checkin_at
 	         AND l.status = 'succeeded'
-	       AND COALESCE(l.outcome, '') = ''
+	         AND COALESCE(l.outcome, '') = ''
+	         AND l.message = 'already checked in today'
+	         AND COALESCE(l.reward, '') = ''
+	         AND l.quota_before IS NULL
+	         AND l.quota_after IS NULL
 	   )
 	   AND NOT EXISTS (
 	       SELECT 1 FROM checkin_logs AS trusted
