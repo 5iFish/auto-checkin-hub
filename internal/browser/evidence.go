@@ -825,6 +825,8 @@ func isDoneButtonLabel(name string) bool {
 	return false
 }
 
+var informationalControlPattern = regexp.MustCompile(`\b(rules?|history|guides?|instructions?|how[ -]+to)\b`)
+
 // IsCheckInControl identifies an affirmative action label for quota-only
 // verification. Generic navigation and already-complete controls do not qualify.
 func IsCheckInControl(role, label string) bool {
@@ -838,7 +840,7 @@ func IsCheckInControl(role, label string) bool {
 	default:
 		return false
 	}
-	if isDoneButtonLabel(name) || isNegatedOrInstructionalCheckInLine(name) {
+	if isDoneButtonLabel(name) || isNegatedOrInstructionalCheckInLine(name) || informationalControlPattern.MatchString(name) {
 		return false
 	}
 	return isCheckInButtonLabel(name) || name == "claim" || name == "checkin" || name == "claim bonus"

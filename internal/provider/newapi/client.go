@@ -180,21 +180,26 @@ func (c *Client) request(ctx context.Context, base, method, path, token string, 
 	if env.Success == nil || env.Data == nil || string(env.Data) == "null" {
 		return nil, res, errors.New("unsupported NewAPI response envelope")
 	}
-	if method == http.MethodPost && path == "/api/user/checkin" {
+	if path == "/api/user/checkin" && (method == http.MethodGet || method == http.MethodPost) {
 		// Check both layers before discarding the envelope. A refusal takes
 		// precedence even if another field describes a duplicate or a reward.
 		var data map[string]any
-		if json.Unmarshal(env.Data, &data) != nil || hasCheckInFailureMessage(env.Message) || hasNestedCheckInFailure(data) {
+		if json.Unmarshal(env.Data, &data) != nil || hasCheckInResponseFailure(method, env.Message, data) {
 			return nil, res, errors.New("NewAPI check-in rejected")
 		}
-		if isAlreadyCheckedInMessage(env.Message) {
+		if method == http.MethodPost && isAlreadyCheckedInMessage(env.Message) {
 			return nil, res, errAlreadyCheckedIn
 		}
 	}
 	return env.Data, res, nil
 }
 
-func hasNestedCheckInFailure(data map[string]any) bool {
+func hasCheckInResponseFailure(method, outerMessage string, data map[string]any) bool {
+	status, _ := data["status"].(string)
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "fail", "failed", "failure", "error", "rejected", "denied":
+		return true
+	}
 	for _, key := range []string{"success", "succeeded", "ok"} {
 		switch strings.ToLower(strings.TrimSpace(fmt.Sprint(data[key]))) {
 		case "false", "0", "no", "fail", "failed", "error":
@@ -235,7 +240,13 @@ func hasNestedCheckInFailure(data map[string]any) bool {
 		}
 	}
 	message, _ := data["message"].(string)
-	return hasCheckInFailureMessage(message)
+	// "Not checked in" describes a normal negative GET, but contradicts a
+	// positive status or an awarded reward. Other refusal messages still win.
+	stats, _ := data["stats"].(map[string]any)
+	if method == http.MethodGet && stats["checked_in_today"] == false {
+		return hasCheckInRejection(outerMessage) || hasCheckInRejection(message)
+	}
+	return hasCheckInFailureMessage(outerMessage) || hasCheckInFailureMessage(message)
 }
 
 func isChallengePage(raw []byte) bool {
@@ -317,13 +328,17 @@ func isAlreadyCheckedInMessage(text string) bool {
 }
 
 func hasCheckInFailureMessage(text string) bool {
+	return strings.Contains(strings.ToLower(text), "not checked in") || hasCheckInRejection(text)
+}
+
+func hasCheckInRejection(text string) bool {
 	lower := strings.ToLower(strings.TrimSpace(text))
 	if lower == "" {
 		return false
 	}
 	return containsAny(lower,
 		"failed", "fail", "error", "denied", "rejected", "disabled", "expired", "revoked",
-		"unauthorized", "forbidden", "invalid", "not enabled", "not checked in",
+		"unauthorized", "forbidden", "invalid", "not enabled",
 		"失败", "错误", "拒绝", "未开启", "关闭", "无效", "无法", "异常", "未满足", "不足", "请先",
 	)
 }

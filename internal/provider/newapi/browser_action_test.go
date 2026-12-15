@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/5iFish/auto-checkin-hub/internal/browser"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 )
 
@@ -95,6 +96,16 @@ func TestNewAPIBrowserActionMinimalPathStratifiedEvidence(t *testing.T) {
 			name:         "completion flag without a relevant action cannot promote an unrelated increase",
 			quotaAfter:   251000,
 			solution:     provider.ChallengeSolution{ActionCompleted: true, ActionOutcome: provider.CheckInOutcomeUnknown},
+			wantOutcome:  provider.CheckInOutcomeUnknown,
+			wantEvidence: provider.EvidenceNone,
+		},
+		{
+			name:       "Tier 3 ignores unrelated quota increase after opening check-in history",
+			quotaAfter: 251000,
+			solution: provider.ChallengeSolution{
+				ActionExecuted: browser.IsCheckInControl("button", "Check-in history"),
+				ActionOutcome:  provider.CheckInOutcomeUnknown,
+			},
 			wantOutcome:  provider.CheckInOutcomeUnknown,
 			wantEvidence: provider.EvidenceNone,
 		},

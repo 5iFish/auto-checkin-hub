@@ -106,6 +106,73 @@ func TestP0_1_ErrorClassificationAndSecondaryAlreadyVerify(t *testing.T) {
 	})
 }
 
+func TestNewAPICheckInStatusMessagesDescribeCurrentState(t *testing.T) {
+	posts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/user/checkin" {
+			http.NotFound(w, r)
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost:
+			posts++
+			fmt.Fprint(w, `{"success":false,"message":"already checked in"}`)
+		case posts == 0:
+			fmt.Fprint(w, `{"success":true,"message":"not checked in today","data":{"enabled":true,"message":"not checked in today","stats":{"checked_in_today":false}}}`)
+		default:
+			fmt.Fprint(w, `{"success":true,"message":"already checked in","data":{"enabled":true,"stats":{"checked_in_today":true}}}`)
+		}
+	}))
+	defer server.Close()
+	session := testSession(server.URL, provider.Credentials{"user_id": []byte("5"), "access_token": []byte("token")})
+	res, err := New(server.Client()).CheckIn(context.Background(), session)
+	if err != nil || !res.Succeeded || res.Outcome != provider.CheckInOutcomeAlreadyCheckedIn || posts != 1 || res.Reward != "" {
+		t.Fatalf("expected confirmed duplicate after POST: result=%+v posts=%d err=%v", res, posts, err)
+	}
+}
+
+func TestNewAPICheckInStatusRejectsContradictoryData(t *testing.T) {
+	for _, tc := range []struct {
+		key   string
+		value any
+	}{
+		{"success", false},
+		{"code", 500},
+		{"error", "rejected"},
+		{"status", "failed"},
+		{"status", " DENIED "},
+	} {
+		for _, failOnGET := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%s=%v/get%d", tc.key, tc.value, failOnGET), func(t *testing.T) {
+				gets, posts := 0, 0
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != "/api/user/checkin" {
+						http.NotFound(w, r)
+						return
+					}
+					if r.Method == http.MethodPost {
+						posts++
+						fmt.Fprint(w, `{"success":false,"message":"already checked in"}`)
+						return
+					}
+					gets++
+					data := map[string]any{"enabled": true, "stats": map[string]any{"checked_in_today": gets == failOnGET}}
+					if gets == failOnGET {
+						data[tc.key] = tc.value
+					}
+					fmt.Fprint(w, envelopeJSON(data))
+				}))
+				defer server.Close()
+				session := testSession(server.URL, provider.Credentials{"user_id": []byte("5"), "access_token": []byte("token")})
+				res, err := New(server.Client()).CheckIn(context.Background(), session)
+				if err == nil || res.Succeeded || res.Outcome == provider.CheckInOutcomeAlreadyCheckedIn || res.Reward != "" || gets != failOnGET || posts != failOnGET-1 {
+					t.Fatalf("contradictory status: result=%+v gets=%d posts=%d err=%v", res, gets, posts, err)
+				}
+			})
+		}
+	}
+}
+
 func TestP0_3_NewAPIStandardCheckInRequiresStructuredProof(t *testing.T) {
 	cases := []struct {
 		name string
@@ -114,6 +181,7 @@ func TestP0_3_NewAPIStandardCheckInRequiresStructuredProof(t *testing.T) {
 		{"empty data object", map[string]any{}},
 		{"failure message without quota or date", map[string]any{"message": "签到失败，请联系管理员"}},
 		{"failure message even with date", map[string]any{"checkin_date": "2026-12-15", "message": "签到失败，请重试"}},
+		{"failed status with reward and date", map[string]any{"status": "failed", "checkin_date": "2026-12-15", "quota_awarded": 100}},
 		{"negative quota", map[string]any{"checkin_date": "2026-12-15", "quota_awarded": -100}},
 		{"invalid date format", map[string]any{"checkin_date": "not-a-date", "quota_awarded": 100}},
 	}
@@ -138,7 +206,7 @@ func TestP0_3_NewAPIStandardCheckInRequiresStructuredProof(t *testing.T) {
 				"checkin_mode": []byte("api"),
 			})
 			res, err := p.CheckIn(context.Background(), session)
-			if err == nil || res.Succeeded {
+			if err == nil || res.Succeeded || res.Reward != "" {
 				t.Fatalf("case %q must fail, got res=%+v err=%v", tc.name, res, err)
 			}
 		})

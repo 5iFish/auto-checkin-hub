@@ -149,6 +149,24 @@ func TestEvaluateNetworkResponseMatrix(t *testing.T) {
 	}
 }
 
+func TestIsCheckInControlRequiresActionLabel(t *testing.T) {
+	for _, role := range []string{"button", ""} {
+		for _, label := range []string{
+			"Check-in rules", "Check-in history", "Check-in guide", "How to check in",
+			" CHECK  IN  RULES ", "View check in History", "Daily Check - In Guide", "how-to CHECK-IN",
+		} {
+			if IsCheckInControl(role, label) {
+				t.Errorf("role %q: informational label %q qualified as a check-in", role, label)
+			}
+		}
+		for _, label := range []string{"Check in", "CHECK-IN", "Daily check-in", "Check in now", "Claim reward", "立即签到"} {
+			if !IsCheckInControl(role, label) {
+				t.Errorf("role %q: check-in action %q was rejected", role, label)
+			}
+		}
+	}
+}
+
 func TestEvaluateDOMTransitionMatrix(t *testing.T) {
 	origins := []string{"https://site.test"}
 	now := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
