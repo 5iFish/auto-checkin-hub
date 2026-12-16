@@ -404,7 +404,7 @@ func TestOAuthLocalLoginTOTPAndCookieSeparation(t *testing.T) {
 func TestL4ModelAndProxyFailover(t *testing.T) {
 	store, id := testStore(t)
 	ctx := context.Background()
-	_, err = store.CreateProxy(ctx, storage.Proxy{Name: "unbound", URL: "http://127.0.0.1:9000", Enabled: true, Priority: 0})
+	_, err := store.CreateProxy(ctx, storage.Proxy{Name: "unbound", URL: "http://127.0.0.1:9000", Enabled: true, Priority: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
