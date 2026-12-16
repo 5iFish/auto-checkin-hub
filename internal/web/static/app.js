@@ -1114,7 +1114,7 @@
   const statusLabels = {
     succeeded: ["签到成功", "is-good", "check"], failed: ["签到失败", "is-error", "alert"],
     already_checked_in: ["今日已签", "is-already", "check"],
-    challenge_required: ["需要验证", "is-error", "alert"], unknown: ["结果待确认", "is-warn", "alert"],
+    challenge_required: ["待人工验证", "is-warn", "alert"], unknown: ["结果待确认", "is-warn", "alert"],
     pending: ["待签到", "is-muted", "clock"], queued: ["排队中", "is-muted", "clock"], running: ["签到中", "", "clock"],
   };
   function accountStatusMeta(rawStatus) {
@@ -1547,7 +1547,7 @@
         if (log.checked_in_at) time.dateTime = log.checked_in_at;
         const details = el("details");
         const summary = el("summary", log.message || "未提供结果说明");
-        const outcome = log.outcome || log.status || "unknown";
+        const outcome = log.status === "challenge_required" ? log.status : (log.outcome || log.status || "unknown");
         const meta = [`记录 #${log.id}`, `账号 #${log.account_id}`, outcome, log.checked_in_at];
         if (log.reward) meta.push(`奖励 ${log.reward}`);
         const qb = formatLogQuota(log.quota_before, account);

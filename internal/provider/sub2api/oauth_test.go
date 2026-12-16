@@ -88,6 +88,9 @@ func TestOAuthGETPOSTAndCallbackFragmentCompatibility(t *testing.T) {
 				if string(session.Credentials["refresh_token"]) != "oauth-refresh" || !strings.Contains(string(session.Credentials["oauth_cookie"]), "rotated") {
 					t.Fatal("OAuth rotation not retained")
 				}
+				if len(session.Credentials["oauth_state"]) != 0 {
+					t.Fatal("consumed OAuth state was retained and could replay a one-time code")
+				}
 			})
 		}
 	}

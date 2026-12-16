@@ -123,61 +123,169 @@ func answer(w http.ResponseWriter, decision string) {
 
 func TestL2PassThroughNoVisionAndAudit(t *testing.T) {
 	store, id := testStore(t)
-	session := &fakeSession{state: browser.State{Completed: true}}
+	session := &fakeSession{state: browser.State{URL: "https://site.test/", Ready: true, DocumentStatus: http.StatusOK, PageObserved: true}}
 	factory := &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}
 	var calls atomic.Int32
 	vision := visionServer(t, func(w http.ResponseWriter, r *http.Request) { calls.Add(1); answer(w, `{"action":"failed"}`) })
 	s := makeSolver(t, factory, vision, store, baseAccess(id, "waf"), nil)
 	result, err := s.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeWAF, URL: "https://site.test"})
-	if err != nil || result.Cookies["session"] != "site-cookie" || calls.Load() != 0 || !session.closed {
-		t.Fatalf("%+v %v calls=%d closed=%v", result, err, calls.Load(), session.closed)
+	if !errors.Is(err, provider.ErrManualVerificationRequired) || result.ActionCompleted || result.ActionOutcome != "" || (result.EvidenceLevel != "" && result.EvidenceLevel != provider.EvidenceNone) || calls.Load() != 0 || !session.closed || len(factory.opens) != 1 {
+		t.Fatalf("a clean WAF page must remain pending, result=%+v err=%v manual=%v calls=%d closed=%v opens=%d", result, err, errors.Is(err, provider.ErrManualVerificationRequired), calls.Load(), session.closed, len(factory.opens))
 	}
 	traces, err := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
-	if err != nil || len(traces) != 1 || traces[0].Metadata["action"] != "passive" {
+	if err != nil || len(traces) != 1 || traces[0].Status != "manual_verification_required" || traces[0].Metadata["business_confirmation"] != "pending_manual_verification" {
 		t.Fatalf("%+v %v", traces, err)
 	}
 }
 
-func TestL3VisualActionsAndSanitizedAudit(t *testing.T) {
-	for _, action := range []string{`{"action":"click_mark","mark_id":1,"reason":"sensitive-reason"}`, `{"action":"drag","x":100,"y":100,"x2":300,"y2":100}`, `{"action":"type","mark_id":1,"text":"captcha-word"}`} {
-		t.Run(action, func(t *testing.T) {
-			store, id := testStore(t)
-			session := &fakeSession{state: browser.State{Challenge: true, Token: "challenge-token"}}
-			factory := &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}
-			vision := visionServer(t, func(w http.ResponseWriter, r *http.Request) {
-				raw, _ := io.ReadAll(r.Body)
-				for _, secret := range []string{"request-secret", "local-password", "totp-secret"} {
-					if strings.Contains(string(raw), secret) {
-						t.Errorf("模型收到敏感信息 %s", secret)
-					}
-				}
-				answer(w, action)
-			})
-			access := baseAccess(id, "turnstile")
-			access.Logins = []Login{{Input: browser.LoginInput{Origin: "https://identity.test", Password: "local-password"}, TOTPSecret: "totp-secret"}}
-			s := makeSolver(t, factory, vision, store, access, func(o *Options) { o.SaveScreenshots = true })
-			result, err := s.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeTurnstile, URL: "https://site.test", PageText: "request-secret", Metadata: map[string]string{"password": "request-secret"}})
-			if err != nil || result.Token != "challenge-token" || len(session.actions) != 1 {
-				t.Fatalf("%+v %v %+v", result, err, session.actions)
+func TestCollectRejectsVisiblePageWithoutBusinessEvidence(t *testing.T) {
+	access := baseAccess(0, "browser_action")
+	session := &fakeSession{state: browser.State{URL: "https://site.test/console"}}
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, nil, nil, access, nil)
+
+	_, err := s.collect(context.Background(), session, provider.ChallengeRequest{URL: "https://site.test/console"}, access, browser.State{
+		URL:            "https://site.test/console",
+		Ready:          true,
+		DocumentStatus: http.StatusOK,
+		Completed:      true,
+	}, false)
+	if err == nil {
+		t.Fatal("visible HTTP 200 page without network or DOM check-in evidence must not be collected as success")
+	}
+}
+
+func TestDetectedInteractiveChallengeStopsBeforeVisionActions(t *testing.T) {
+	store, id := testStore(t)
+	session := &fakeSession{state: browser.State{URL: "https://site.test/console", Ready: true, Challenge: true, DocumentStatus: http.StatusOK}}
+	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+		t.Error("vision must not be used to interact with a security challenge")
+		return llm.Decision{Action: llm.ActionFailed}, "deepseek", nil
+	}}
+	access := baseAccess(id, "browser_action")
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, vision, store, access, nil)
+	_, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{
+		Site: provider.SiteNewAPI, Type: provider.ChallengeUnknown, URL: "https://site.test/console",
+		Metadata: map[string]string{"action": "browser_action"},
+	})
+	var classified *ClassifiedError
+	if !errors.As(err, &classified) || classified.Category != "manual_verification_required" {
+		t.Fatalf("expected manual verification pending, got %v", err)
+	}
+	if len(session.actions) != 0 || vision.calls != 0 {
+		t.Fatalf("interactive verification must not cause browser or model actions, actions=%v vision_calls=%d", session.actions, vision.calls)
+	}
+	traces, traceErr := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
+	if traceErr != nil || len(traces) == 0 || traces[0].Status != "manual_verification_required" {
+		t.Fatalf("expected persisted manual-verification trace, traces=%+v err=%v", traces, traceErr)
+	}
+}
+
+func TestSecurityChallengeDoesNotUseVisualActions(t *testing.T) {
+	store, id := testStore(t)
+	session := &fakeSession{state: browser.State{Challenge: true, Token: "challenge-token"}}
+	factory := &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}
+	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+		t.Error("security challenges must not be sent to a visual model")
+		return llm.Decision{}, "", nil
+	}}
+	s := makeSolver(t, factory, vision, store, baseAccess(id, "turnstile"), func(o *Options) { o.SaveScreenshots = true })
+	_, err := s.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeTurnstile, URL: "https://site.test"})
+	if !errors.Is(err, provider.ErrManualVerificationRequired) || vision.calls != 0 || len(session.actions) != 0 || len(factory.opens) != 1 || !session.closed {
+		t.Fatalf("interactive security verification must remain pending, err=%v vision_calls=%d actions=%v opens=%d closed=%v", err, vision.calls, session.actions, len(factory.opens), session.closed)
+	}
+	traces, err := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
+	if err != nil || len(traces) != 1 || traces[0].Status != "manual_verification_required" {
+		t.Fatalf("manual verification must be auditable, traces=%+v err=%v", traces, err)
+	}
+}
+
+func TestSecurityChallengeNeverSubmitsLocalLoginOrTOTP(t *testing.T) {
+	for _, state := range []browser.State{
+		{URL: "https://identity.test/login", LoginRequired: true, DocumentStatus: http.StatusOK},
+		{URL: "https://identity.test/totp", TOTPRequired: true, DocumentStatus: http.StatusOK},
+	} {
+		session := &fakeSession{state: state}
+		access := baseAccess(0, "waf")
+		access.Logins = []Login{{Input: browser.LoginInput{Origin: "https://identity.test", Username: "user", Password: "secret"}, TOTPSecret: "JBSWY3DPEHPK3PXP"}}
+		s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, nil, nil, access, func(o *Options) { o.MaxSteps = 1 })
+		_, err := s.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeWAF, URL: state.URL})
+		if !errors.Is(err, provider.ErrManualVerificationRequired) || len(session.fills) != 0 {
+			t.Fatalf("security challenge submitted credentials or returned wrong status: fills=%d err=%v", len(session.fills), err)
+		}
+	}
+}
+
+func TestL3SanitizesVisionAndAuditAndKeepsScreenshotEvidence(t *testing.T) {
+	store, id := testStore(t)
+	session := &fakeSession{state: browser.State{URL: "https://site.test/", Ready: true, DocumentStatus: http.StatusOK}}
+	factory := &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}
+	var requestBody string
+	vision := visionServer(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		requestBody = string(raw)
+		answer(w, `{"action":"retry","reason":"model-private-reason","text":"model-private-text"}`)
+	})
+	access := baseAccess(id, "browser_action")
+	access.Logins = []Login{{Input: browser.LoginInput{Origin: "https://site.test", Username: "local-user-secret", Password: "local-password-secret"}, TOTPSecret: "local-totp-secret"}}
+	s := makeSolver(t, factory, vision, store, access, func(o *Options) { o.SaveScreenshots = true; o.MaxSteps = 1 })
+	_, _ = s.SolveDetailed(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeUnknown, URL: "https://site.test", PageText: "request-private-secret", Metadata: map[string]string{"credential": "request-private-secret"}})
+	for _, secret := range []string{"request-private-secret", "local-user-secret", "local-password-secret", "local-totp-secret"} {
+		if strings.Contains(requestBody, secret) {
+			t.Fatalf("vision request leaked %q", secret)
+		}
+	}
+	for _, secret := range []string{"local-user-secret", "local-password-secret", "local-totp-secret"} {
+		found := false
+		for _, v := range factory.opens[0].SensitiveValues {
+			if v == secret {
+				found = true
 			}
-			traces, err := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
-			if err != nil {
-				t.Fatal(err)
-			}
-			raw, _ := json.Marshal(traces)
-			if strings.Contains(string(raw), "sensitive-reason") || strings.Contains(string(raw), "captcha-word") {
-				t.Fatal("审计保存模型自由文本")
-			}
-			found := false
-			for _, tr := range traces {
-				if len(tr.Evidence) > 0 {
-					found = true
-				}
-			}
-			if !found {
-				t.Fatal("缺少脱敏截图证据")
-			}
-		})
+		}
+		if !found {
+			t.Fatalf("browser redaction did not receive sensitive value %q", secret)
+		}
+	}
+	traces, err := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(traces)
+	for _, secret := range []string{"request-private-secret", "local-user-secret", "local-password-secret", "local-totp-secret", "model-private-reason", "model-private-text"} {
+		if bytes.Contains(raw, []byte(secret)) {
+			t.Fatalf("audit trace leaked %q", secret)
+		}
+	}
+	foundScreenshot := false
+	for _, trace := range traces {
+		if len(trace.Evidence) > 0 {
+			foundScreenshot = true
+			break
+		}
+	}
+	if !foundScreenshot {
+		t.Fatal("screenshot evidence was not retained when enabled")
+	}
+}
+
+func TestAuditMetadataOnlyStoresActionSpecificAllowlistedFields(t *testing.T) {
+	store, id := testStore(t)
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return &fakeSession{}, nil }}, nil, store, baseAccess(id, "browser_action"), nil)
+	decision := &llm.Decision{Action: llm.ActionClickMark, MarkID: 1, Ref: "@e1", Direction: "secret-direction", Key: "secret-key", X: 111, Y: 222, X2: 333, Y2: 444, Confidence: .8, Reason: "free-form secret", Text: "typed secret"}
+	if err := s.trace(context.Background(), provider.ChallengeRequest{}, baseAccess(id, "browser_action"), 1, 1, "click_mark", "executed", "test", time.Now(), decision, []byte("image"), nil); err != nil {
+		t.Fatal(err)
+	}
+	traces, err := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
+	if err != nil || len(traces) != 1 {
+		t.Fatalf("traces=%+v err=%v", traces, err)
+	}
+	metadata := traces[0].Metadata
+	if metadata["mark_id"] != float64(1) || metadata["confidence"] != .8 {
+		t.Fatalf("missing allowlisted action metadata: %v", metadata)
+	}
+	for _, field := range []string{"ref", "direction", "key", "x", "y", "x2", "y2", "reason", "text"} {
+		if _, ok := metadata[field]; ok {
+			t.Fatalf("field %s is not allowed for click_mark action: %v", field, metadata)
+		}
 	}
 }
 
@@ -252,14 +360,18 @@ func TestL4ModelAndProxyFailover(t *testing.T) {
 		t.Fatal(err)
 	}
 	session := &fakeSession{}
+	session.execute = func(f *fakeSession, _ llm.Decision) error {
+		f.state = browser.State{URL: "https://site.test", Ready: true, DocumentStatus: http.StatusOK, Completed: true, Outcome: provider.CheckInOutcomeSucceeded, EvidenceLevel: provider.EvidenceNetwork, EvidenceSummary: "check-in response confirmed"}
+		return nil
+	}
 	factory := &fakeFactory{make: func(round int) (browser.Session, error) {
 		if round == 1 {
 			return nil, errors.New("proxy down with secret password")
 		}
 		return session, nil
 	}}
-	s := makeSolver(t, factory, vision, store, baseAccess(id, "turnstile"), nil)
-	if _, err := s.Solve(ctx, provider.ChallengeRequest{Type: provider.ChallengeTurnstile, URL: "https://site.test"}); err != nil {
+	s := makeSolver(t, factory, vision, store, baseAccess(id, "browser_action"), nil)
+	if _, err := s.Solve(ctx, provider.ChallengeRequest{Type: provider.ChallengeUnknown, URL: "https://site.test"}); err != nil {
 		t.Fatal(err)
 	}
 	if len(factory.opens) != 2 || factory.opens[0].Proxy.URL == factory.opens[1].Proxy.URL {
@@ -289,8 +401,8 @@ func TestFalseDoneIsNotSuccessAndBudgetBound(t *testing.T) {
 	factory := &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}
 	var calls atomic.Int32
 	vision := visionServer(t, func(w http.ResponseWriter, r *http.Request) { calls.Add(1); answer(w, `{"action":"done"}`) })
-	s := makeSolver(t, factory, vision, nil, baseAccess(0, "turnstile"), func(o *Options) { o.MaxSteps = 3 })
-	if _, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test"}); err == nil {
+	s := makeSolver(t, factory, vision, nil, baseAccess(0, "browser_action"), func(o *Options) { o.MaxSteps = 3 })
+	if _, err := s.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeUnknown, URL: "https://site.test"}); err == nil {
 		t.Fatal("错误相信模型 done")
 	}
 	if calls.Load() != 3 || !session.closed {

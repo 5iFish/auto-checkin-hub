@@ -275,7 +275,7 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 		if e.Type == proto.NetworkResourceTypeDocument && e.FrameID == page.FrameID {
 			s.documentStatus = e.Response.Status
 		}
-		if !s.actionArmed || (e.Type != proto.NetworkResourceTypeFetch && e.Type != proto.NetworkResourceTypeXHR) {
+		if !shouldCaptureActionNetworkEvidence(s.actionArmed, e.Type) {
 			return
 		}
 		if e.Response.Status < 200 || e.Response.Status >= 300 || !AllowedURL(e.Response.URL, s.options.AllowedOrigins) {
@@ -336,6 +336,10 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 	})
 	go wait()
 	return s, nil
+}
+
+func shouldCaptureActionNetworkEvidence(actionArmed bool, resourceType proto.NetworkResourceType) bool {
+	return actionArmed && (resourceType == proto.NetworkResourceTypeFetch || resourceType == proto.NetworkResourceTypeXHR)
 }
 
 func closeOtherBlankTargets(b *rod.Browser, keep proto.TargetTargetID) {
@@ -439,15 +443,23 @@ func (s *rodSession) startRequestGuard(ctx context.Context, proxy *Proxy) error 
 	return nil
 }
 
+func (s *rodSession) resetObservedPageEvidence() {
+	s.mu.Lock()
+	s.documentStatus = 0
+	s.actionArmed = false
+	s.networkEvidence = nil
+	s.responses = make(map[proto.NetworkRequestID]responseRecord)
+	s.requestMethods = make(map[proto.NetworkRequestID]string)
+	s.mu.Unlock()
+}
+
 func (s *rodSession) Navigate(ctx context.Context, raw string) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	if !AllowedURL(raw, s.options.AllowedOrigins) {
 		return errors.New("浏览器导航超出授权来源")
 	}
-	s.mu.Lock()
-	s.documentStatus = 0
-	s.mu.Unlock()
+	s.resetObservedPageEvidence()
 	if s.agent != nil {
 		s.agent.InvalidateRefs()
 	}
@@ -598,6 +610,7 @@ func (s *rodSession) Observe(ctx context.Context, goal Goal) (State, error) {
 	if looksLikeWAFInterstitial(inspected.Title, inspected.BodySnippet) {
 		state.Challenge = true
 	}
+	state.PageObserved = isPageObserved(state, inspected.Title, inspected.BodySnippet)
 	if goal.Kind == "oauth" {
 		state.Completed = false
 	}
@@ -622,12 +635,11 @@ func (s *rodSession) Observe(ctx context.Context, goal Goal) (State, error) {
 			state.NetworkEvidence = netEv
 		}
 	}
-	if goal.Kind == "waf" && goal.SuccessSelector == "" {
-		state.Completed = isWAFPassiveComplete(state, inspected.Title, inspected.BodySnippet)
+	if goal.Kind == "waf" || goal.Kind == "turnstile" {
+		// A page observation or a challenge token does not confirm business success.
+		state.Completed = false
 	}
-	if goal.Kind == "turnstile" && state.Token != "" {
-		state.Completed = true
-	}
+	state = MarkAuthenticationComplete(state, goal)
 	if state.Completed && goal.SessionTokenKey != "" && AllowedURL(state.URL, []string{goal.SessionOrigin}) {
 		// 只读取本地明确配置的单个存储键，绝不把 localStorage 或 Token 发送给模型。
 		value, err := s.page.Context(ctx).Eval(`(key) => localStorage.getItem(key) || ''`, goal.SessionTokenKey)
@@ -636,6 +648,32 @@ func (s *rodSession) Observe(ctx context.Context, goal Goal) (State, error) {
 		}
 	}
 	return state, nil
+}
+
+// MarkAuthenticationComplete checks the current document against a submitted login.
+// A form can disappear temporarily while a same-route request is still in flight.
+func MarkAuthenticationComplete(state State, goal Goal) State {
+	if goal.Kind != "login" && goal.Kind != "totp" {
+		return state
+	}
+	if !state.Ready || state.DocumentStatus < 200 || state.DocumentStatus >= 300 || state.Challenge || state.LoginRequired || state.TOTPRequired {
+		state.Completed = false
+		return state
+	}
+	if goal.SuccessSelector != "" {
+		return state
+	}
+	state.Completed = false
+	if goal.AuthSubmittedURL == "" || !state.PageObserved || !AllowedURL(state.URL, []string{goal.SessionOrigin}) {
+		return state
+	}
+	from, err := url.Parse(goal.AuthSubmittedURL)
+	to, toErr := url.Parse(state.URL)
+	if err == nil && toErr == nil && strings.EqualFold(from.Scheme, to.Scheme) && strings.EqualFold(from.Host, to.Host) &&
+		strings.TrimRight(from.Path, "/") != strings.TrimRight(to.Path, "/") {
+		state.Completed = true
+	}
+	return state
 }
 
 func looksLikeWAFInterstitial(title, bodySnippet string) bool {
@@ -667,21 +705,10 @@ func looksLikeWAFInterstitial(title, bodySnippet string) bool {
 	return false
 }
 
-func isWAFPassiveComplete(state State, title, bodySnippet string) bool {
-	if state.DocumentStatus < 200 || state.DocumentStatus >= 300 {
-		return false
-	}
-	if !state.Ready || state.Challenge || state.LoginRequired || state.TOTPRequired {
-		return false
-	}
-	if looksLikeWAFInterstitial(title, bodySnippet) {
-		return false
-	}
-	// An empty 200 document (e.g., JS WAF bootstrap stub) is not proof of WAF clearance.
-	if strings.TrimSpace(title) == "" && strings.TrimSpace(bodySnippet) == "" {
-		return false
-	}
-	return true
+func isPageObserved(state State, title, bodySnippet string) bool {
+	return state.Ready && state.DocumentStatus >= 200 && state.DocumentStatus < 300 &&
+		(strings.TrimSpace(title) != "" || strings.TrimSpace(bodySnippet) != "") &&
+		!state.Challenge && !state.LoginRequired && !state.TOTPRequired
 }
 
 func ParseMarks(data []byte) ([]llm.ElementMark, error) {

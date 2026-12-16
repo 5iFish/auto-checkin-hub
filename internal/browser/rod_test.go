@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/go-rod/rod/lib/launcher"
+	"github.com/go-rod/rod/lib/proto"
 )
 
 func TestBuildLauncherDisablesComponentDownloadsAndPreservesStealth(t *testing.T) {
@@ -32,6 +33,27 @@ func TestBuildLauncherDisablesComponentDownloadsAndPreservesStealth(t *testing.T
 	}
 	if strings.Contains(joined, "enable-automation") {
 		t.Fatalf("stealth mode must remove enable-automation flag: %s", joined)
+	}
+}
+
+func TestResetObservedPageEvidenceDisarmsActionsBeforeNavigationRequests(t *testing.T) {
+	s := &rodSession{actionArmed: true, documentStatus: http.StatusOK, networkEvidence: &NetworkEvidence{Method: http.MethodPost, Path: "/checkin"}}
+	s.resetObservedPageEvidence()
+	if s.actionArmed || s.documentStatus != 0 || s.networkEvidence != nil {
+		t.Fatalf("navigation retained pre-navigation action authorization or evidence: armed=%v status=%d evidence=%+v", s.actionArmed, s.documentStatus, s.networkEvidence)
+	}
+	// XHR/fetch observations from the newly loaded page are ignored until a
+	// fresh user action arms network evidence collection.
+	if s.actionArmed {
+		t.Fatal("automatic post-navigation requests could count as action evidence")
+	}
+	for _, typ := range []proto.NetworkResourceType{proto.NetworkResourceTypeFetch, proto.NetworkResourceTypeXHR} {
+		if shouldCaptureActionNetworkEvidence(s.actionArmed, typ) {
+			t.Fatalf("automatic post-navigation %s must not be captured as action evidence", typ)
+		}
+		if !shouldCaptureActionNetworkEvidence(true, typ) {
+			t.Fatalf("fresh post-action %s should be eligible for evidence", typ)
+		}
 	}
 }
 

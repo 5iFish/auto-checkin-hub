@@ -10,6 +10,7 @@ import (
 )
 
 var ErrChallengeRequired = errors.New("provider requires an interactive challenge")
+var ErrManualVerificationRequired = errors.New("manual verification required")
 
 type challengeContextKey struct{}
 type manualCheckInContextKey struct{}

@@ -23,6 +23,7 @@ type pageCheckInSession struct {
 	domCaptures    int
 	clickedRef     string
 	stateAfterExec *browser.State
+	execStates     []browser.State
 }
 
 func (p *pageCheckInSession) Navigate(ctx context.Context, u string) error {
@@ -66,6 +67,9 @@ func (p *pageCheckInSession) Execute(ctx context.Context, d llm.Decision) error 
 	}
 	if p.stateAfterExec != nil {
 		p.state = *p.stateAfterExec
+	}
+	if len(p.execStates) > len(p.actions)-1 {
+		p.state = p.execStates[len(p.actions)-1]
 	}
 	return nil
 }
@@ -128,6 +132,36 @@ func TestPageCheckInMinimalConfigTier1NetworkSuccess(t *testing.T) {
 	}
 }
 
+func TestPageCheckInClickThenDoneWaitsForDelayedEvidence(t *testing.T) {
+	store, id := testStore(t)
+	var observations atomic.Int32
+	sess := &pageCheckInSession{
+		fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console"}},
+		initialDOM:  &browser.DOMSnapshot{URL: "https://site.test/console", Refs: []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}}, BodyText: "控制台"},
+	}
+	sess.afterDOM = sess.initialDOM
+	sess.observe = func(*fakeSession) browser.State {
+		if observations.Add(1) >= 8 {
+			return browser.State{URL: "https://site.test/console", Ready: true, DocumentStatus: 200, Completed: true, Outcome: provider.CheckInOutcomeSucceeded, EvidenceLevel: provider.EvidenceNetwork, EvidenceSummary: "delayed check-in response confirmed success"}
+		}
+		return browser.State{URL: "https://site.test/console", Ready: true, DocumentStatus: 200}
+	}
+	vision := &scriptedVision{fn: func(call int) (llm.Decision, string, error) {
+		if call == 1 {
+			return llm.Decision{Action: llm.ActionClickRef, Ref: "@e1"}, "deepseek", nil
+		}
+		return llm.Decision{Action: llm.ActionDone}, "deepseek", nil
+	}}
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return sess, nil }}, vision, store, baseAccess(id, "browser_action"), func(o *Options) { o.MaxSteps = 3 })
+	result, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{AccountID: id, URL: "https://site.test/console"})
+	if err != nil {
+		t.Fatalf("delayed site evidence should be observed after click then Done: %v", err)
+	}
+	if result.Solution.ActionOutcome != provider.CheckInOutcomeSucceeded || result.Solution.EvidenceLevel != provider.EvidenceNetwork || !result.Solution.ActionExecuted || len(sess.actions) != 1 || vision.calls != 2 {
+		t.Fatalf("expected one click, one Done, and delayed verified result, got solution=%+v actions=%d calls=%d observations=%d", result.Solution, len(sess.actions), vision.calls, observations.Load())
+	}
+}
+
 func TestPageCheckInTier2DOMTransitionAndPreActionAlreadyCheckedIn(t *testing.T) {
 	t.Run("DOM state transition after click_ref confirms success without ResponseURL", func(t *testing.T) {
 		store, id := testStore(t)
@@ -185,6 +219,43 @@ func TestPageCheckInTier2DOMTransitionAndPreActionAlreadyCheckedIn(t *testing.T)
 	})
 }
 
+func TestPageCheckInFinalActionPreservesOriginServerError(t *testing.T) {
+	store, id := testStore(t)
+	sess := &pageCheckInSession{
+		fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console"}},
+		initialDOM: &browser.DOMSnapshot{
+			URL:      "https://site.test/console",
+			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+			BodyText: "控制台",
+		},
+		stateAfterExec: &browser.State{URL: "https://site.test/console", DocumentStatus: 520},
+	}
+	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+		return llm.Decision{Action: llm.ActionClickRef, Ref: "@e1"}, "deepseek", nil
+	}}
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return sess, nil }}, vision, store, baseAccess(id, "browser_action"), func(o *Options) {
+		o.MaxSteps = 1
+	})
+	_, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{AccountID: id, URL: "https://site.test/console"})
+	var classified *ClassifiedError
+	if !errors.As(err, &classified) || classified.Category != "origin_http_520" {
+		t.Fatalf("final action 520 must remain an origin server error, got %v", err)
+	}
+	traces, traceErr := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
+	if traceErr != nil {
+		t.Fatal(traceErr)
+	}
+	found := false
+	for _, trace := range traces {
+		if trace.Metadata["action"] == "http_5xx" && trace.Status == "failed" && trace.Metadata["error_category"] == "origin_http_520" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected a failed origin_http_520 audit trace, got %+v", traces)
+	}
+}
+
 func TestPageCheckInRejectsModelDoneWithoutLocalEvidence(t *testing.T) {
 	t.Run("model claims done without clicking any control never succeeds", func(t *testing.T) {
 		sess := &pageCheckInSession{
@@ -233,6 +304,53 @@ func TestPageCheckInRejectsModelDoneWithoutLocalEvidence(t *testing.T) {
 			t.Fatalf("expected unknown outcome awaiting Tier 3, got %+v", res.Solution)
 		}
 	})
+}
+
+func TestPageCheckInContinuesAfterFirstClickUntilConfirmationEvidence(t *testing.T) {
+	initial := &browser.DOMSnapshot{URL: "https://site.test/console", Refs: []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}}, BodyText: "控制台"}
+	success := browser.State{URL: "https://site.test/console", Completed: true, Outcome: provider.CheckInOutcomeSucceeded, EvidenceLevel: provider.EvidenceNetwork, EvidenceSummary: "check-in response confirmed"}
+	sess := &pageCheckInSession{fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console", Ready: true, DocumentStatus: 200}}, initialDOM: initial, afterDOM: initial, execStates: []browser.State{{URL: "https://site.test/console"}, success}}
+	vision := &scriptedVision{fn: func(step int) (llm.Decision, string, error) {
+		return llm.Decision{Action: llm.ActionClickRef, Ref: "@e1"}, "deepseek", nil
+	}}
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return sess, nil }}, vision, nil, baseAccess(0, "browser_action"), func(o *Options) { o.MaxSteps = 4 })
+	result, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{URL: "https://site.test/console"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Solution.ActionCompleted || !result.Solution.ActionExecuted || result.Solution.EvidenceLevel != provider.EvidenceNetwork || len(sess.actions) != 2 {
+		t.Fatalf("solver should continue past first click and finish on actual confirmation, result=%+v actions=%v", result.Solution, sess.actions)
+	}
+}
+
+func TestPageCheckInChallengeAfterClickIsTracedAtActualStep(t *testing.T) {
+	store, id := testStore(t)
+	initial := &browser.DOMSnapshot{URL: "https://site.test/console", Refs: []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}}, BodyText: "控制台"}
+	sess := &pageCheckInSession{fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console", Ready: true, DocumentStatus: 200}}, initialDOM: initial, afterDOM: initial, stateAfterExec: &browser.State{URL: "https://site.test/console", Challenge: true, DocumentStatus: 200}}
+	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+		return llm.Decision{Action: llm.ActionClickRef, Ref: "@e1"}, "deepseek", nil
+	}}
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return sess, nil }}, vision, store, baseAccess(id, "browser_action"), nil)
+	_, err := s.Solve(context.Background(), provider.ChallengeRequest{Site: provider.SiteNewAPI, Type: provider.ChallengeUnknown, URL: "https://site.test/console", Metadata: map[string]string{"action": "browser_action"}})
+	if !errors.Is(err, provider.ErrManualVerificationRequired) {
+		t.Fatalf("expected manual verification after post-click challenge, got %v", err)
+	}
+	traces, err := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, trace := range traces {
+		if trace.Status == "manual_verification_required" {
+			found = true
+			if trace.Metadata["phase"] != "post_action_observation" || trace.Metadata["step"] != float64(1) {
+				t.Fatalf("trace should record actual action step and phase, got %+v", trace.Metadata)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("post-click challenge was not audited")
+	}
 }
 
 func TestPageCheckInFatalAgentBrowserErrorsFailClosedImmediately(t *testing.T) {

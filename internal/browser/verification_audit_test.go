@@ -4,6 +4,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-rod/rod/lib/proto"
+
 	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/llm"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
@@ -266,25 +268,97 @@ func TestP1_1_Tier2DOMFalsePositiveHardening(t *testing.T) {
 	})
 }
 
-func TestP2_3_WAFPassiveObservationRejectsUnknownInterstitialAndEmptyPage(t *testing.T) {
+func TestP2_3_PageObservationIsNotBusinessCompletion(t *testing.T) {
 	okState := State{DocumentStatus: 200, Ready: true, Challenge: false}
-	if isWAFPassiveComplete(okState, "Just a moment... Checking your browser before accessing site", "Verify you are human") {
-		t.Fatal("must reject unknown-selector human verification 200 page")
+	if !isPageObserved(okState, "Console", "Welcome") {
+		t.Fatal("a visible 200 application page should be recorded as a page observation")
 	}
-	if isWAFPassiveComplete(okState, "Site", "请完成人机验证后再继续访问") {
-		t.Fatal("must reject Chinese human verification interstitial")
+	if okState.Completed {
+		t.Fatal("page observation must not become business completion")
 	}
-	if isWAFPassiveComplete(okState, "", "   ") {
-		t.Fatal("must reject empty 200 stub page")
+	for name, state := range map[string]State{
+		"WAF challenge":      {DocumentStatus: 200, Ready: true, Challenge: true},
+		"empty response":     {DocumentStatus: 200, Ready: false},
+		"non-success status": {DocumentStatus: 403, Ready: true},
+		"login required":     {DocumentStatus: 200, Ready: true, LoginRequired: true},
+		"TOTP required":      {DocumentStatus: 200, Ready: true, TOTPRequired: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if isPageObserved(state, "Console", "Welcome") {
+				t.Fatalf("state should not count as a clean page observation: %+v", state)
+			}
+		})
 	}
-	if isWAFPassiveComplete(State{DocumentStatus: 200, Ready: true, Challenge: true}, "App", "Welcome to Dashboard") {
-		t.Fatal("must reject when known challenge selector is present")
+}
+
+func TestWAFPassiveObservationRejectsInterstitialEmptyAndChallengePages(t *testing.T) {
+	clean := State{DocumentStatus: 200, Ready: true}
+	if !isPageObserved(clean, "Console", "Dashboard") {
+		t.Fatal("clean application page should remain a passive page observation")
 	}
-	if isWAFPassiveComplete(State{DocumentStatus: 403, Ready: true, Challenge: false}, "App", "Welcome to Dashboard") {
-		t.Fatal("must reject non-2xx document status")
+	for _, tc := range []struct {
+		name        string
+		state       State
+		title, body string
+	}{
+		{"English interstitial", clean, "Just a moment...", "Checking your browser before accessing the site"},
+		{"Chinese interstitial", clean, "网站", "请完成人机验证后再继续访问"},
+		{"empty HTTP 200", clean, "", "   "},
+		{"known challenge", State{DocumentStatus: 200, Ready: true, Challenge: true}, "Console", "Welcome"},
+		{"non-2xx", State{DocumentStatus: 403, Ready: true}, "Console", "Welcome"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := tc.state
+			if looksLikeWAFInterstitial(tc.title, tc.body) {
+				state.Challenge = true
+			}
+			if isPageObserved(state, tc.title, tc.body) {
+				t.Fatalf("must reject page as verified observation: %+v", state)
+			}
+		})
 	}
-	if !isWAFPassiveComplete(okState, "NewAPI Console", "Welcome to Dashboard, Balance $10.00") {
-		t.Fatal("should accept clean loaded application page")
+}
+
+func TestNavigateClearsPriorNetworkEvidence(t *testing.T) {
+	s := &rodSession{networkEvidence: &NetworkEvidence{Matched: true, Outcome: provider.CheckInOutcomeSucceeded}, responses: map[proto.NetworkRequestID]responseRecord{"old": {URL: "https://site.test/checkin"}}, requestMethods: map[proto.NetworkRequestID]string{"old": "POST"}, documentStatus: 200}
+	s.resetObservedPageEvidence()
+	if s.networkEvidence != nil || s.documentStatus != 0 || len(s.responses) != 0 || len(s.requestMethods) != 0 {
+		t.Fatalf("stale evidence survived navigation: %+v", s)
+	}
+
+}
+
+func TestLoginAndTOTPGoalsCompleteOnAuthenticatedPageWithoutOptionalSelector(t *testing.T) {
+	const origin = "https://site.test"
+	base := State{URL: origin + "/home", Ready: true, PageObserved: true, DocumentStatus: 200}
+	for _, kind := range []string{"login", "totp"} {
+		goal := Goal{Kind: kind, SessionOrigin: origin, AuthSubmittedURL: origin + "/login"}
+		if got := MarkAuthenticationComplete(base, goal); !got.Completed {
+			t.Fatalf("%s lost authenticated transition", kind)
+		}
+		if got := MarkAuthenticationComplete(base, Goal{Kind: kind, SessionOrigin: origin}); got.Completed {
+			t.Fatalf("%s accepted a page before submission", kind)
+		}
+		for name, change := range map[string]func(*State){
+			"login":                   func(s *State) { s.LoginRequired = true },
+			"totp":                    func(s *State) { s.TOTPRequired = true },
+			"challenge":               func(s *State) { s.Challenge = true },
+			"error":                   func(s *State) { s.DocumentStatus = 502 },
+			"not ready":               func(s *State) { s.Ready = false },
+			"empty":                   func(s *State) { s.PageObserved = false },
+			"form temporarily hidden": func(s *State) { s.URL = origin + "/login/?pending=1" },
+			"foreign redirect":        func(s *State) { s.URL = "https://other.test/home" },
+		} {
+			state := base
+			change(&state)
+			if got := MarkAuthenticationComplete(state, goal); got.Completed {
+				t.Fatalf("%s accepted %s: %+v", kind, name, got)
+			}
+		}
+		goal.SuccessSelector = "#signedIn"
+		if MarkAuthenticationComplete(base, goal).Completed {
+			t.Fatalf("%s skipped configured selector", kind)
+		}
 	}
 }
 

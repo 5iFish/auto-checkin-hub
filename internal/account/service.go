@@ -20,18 +20,18 @@ import (
 var ErrInvalidAccount = errors.New("invalid account")
 
 type Input struct {
-	Name                    string            `json:"name"`
-	SiteType                provider.SiteType `json:"site_type"`
-	BaseURL                 string            `json:"base_url"`
-	Enabled                 *bool             `json:"enabled,omitempty"`
-	AuthMode                string            `json:"auth_mode"`
-	CheckInMode             string            `json:"checkin_mode"`
-	CheckInAt               string            `json:"checkin_at"`
-	JitterMinutes           int               `json:"jitter_minutes"`
-	Timezone                string            `json:"timezone"`
-	ProxyID                 int64             `json:"proxy_id"`
-	Credentials             map[string]string `json:"credentials,omitempty"`
-	ClearPageCheckInFields  []string          `json:"clear_page_checkin_fields,omitempty"`
+	Name                   string            `json:"name"`
+	SiteType               provider.SiteType `json:"site_type"`
+	BaseURL                string            `json:"base_url"`
+	Enabled                *bool             `json:"enabled,omitempty"`
+	AuthMode               string            `json:"auth_mode"`
+	CheckInMode            string            `json:"checkin_mode"`
+	CheckInAt              string            `json:"checkin_at"`
+	JitterMinutes          int               `json:"jitter_minutes"`
+	Timezone               string            `json:"timezone"`
+	ProxyID                int64             `json:"proxy_id"`
+	Credentials            map[string]string `json:"credentials,omitempty"`
+	ClearPageCheckInFields []string          `json:"clear_page_checkin_fields,omitempty"`
 }
 
 type Cache struct {
@@ -349,7 +349,7 @@ func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultEr
 		})
 		if err == nil {
 			cache.UsageStats = &stats
-		} else if errors.Is(err, provider.ErrChallengeRequired) {
+		} else if errors.Is(err, provider.ErrChallengeRequired) || errors.Is(err, provider.ErrManualVerificationRequired) {
 			return Cache{}, err
 		} else {
 			if hasExisting && existing.UsageStats != nil {
@@ -366,7 +366,7 @@ func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultEr
 		})
 		if err == nil {
 			cache.Models = models
-		} else if errors.Is(err, provider.ErrChallengeRequired) {
+		} else if errors.Is(err, provider.ErrChallengeRequired) || errors.Is(err, provider.ErrManualVerificationRequired) {
 			return Cache{}, err
 		} else {
 			if hasExisting && len(existing.Models) > 0 {
@@ -651,7 +651,11 @@ func runWithChallenge[T any](ctx context.Context, session provider.Session, snap
 	}
 	solution, solveErr := solver.Solve(ctx, request)
 	if solveErr != nil {
-		return value, fmt.Errorf("%w: %s", provider.ErrChallengeRequired, summarizeSolveError(solveErr))
+		message := strings.ReplaceAll(summarizeSolveError(solveErr), "签到结果尚未确认", "刷新结果尚未确认")
+		if errors.Is(solveErr, provider.ErrManualVerificationRequired) {
+			return value, fmt.Errorf("%w: %s", provider.ErrManualVerificationRequired, message)
+		}
+		return value, fmt.Errorf("%w: %s", provider.ErrChallengeRequired, message)
 	}
 	if err := snapshot.Reload(ctx); err != nil {
 		return value, err

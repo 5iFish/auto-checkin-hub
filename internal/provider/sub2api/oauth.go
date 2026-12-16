@@ -208,7 +208,11 @@ func (p *Provider) oauthCallback(ctx context.Context, session provider.Session, 
 			fragment, _ := url.ParseQuery(location.Fragment)
 			if fragment.Get("access_token") != "" {
 				raw, _ := json.Marshal(map[string]string{"access_token": fragment.Get("access_token"), "refresh_token": fragment.Get("refresh_token"), "expires_in": fragment.Get("expires_in")})
-				return sessionBundle(raw, response)
+				bundle, bundleErr := sessionBundle(raw, response)
+				if bundleErr == nil {
+					session.Credentials["oauth_state"] = nil
+				}
+				return bundle, bundleErr
 			}
 			location.Fragment, location.RawQuery = "", ""
 			return nil, oauthChallenge(session, channel, location.String(), state, path)
@@ -222,6 +226,7 @@ func (p *Provider) oauthCallback(ctx context.Context, session provider.Session, 
 	if err != nil {
 		return nil, oauthChallenge(session, channel, session.Account.BaseURL+path, state, path)
 	}
+	session.Credentials["oauth_state"] = nil
 	return bundle, nil
 }
 

@@ -303,7 +303,7 @@ func (p *Provider) authorizedRequest(ctx context.Context, session provider.Sessi
 	request := func() (json.RawMessage, *http.Response, error) {
 		data, res, err := p.client.request(siteChallengeContext(ctx, session), session.Account.BaseURL, method, path, credentialsValue(session, "access_token"), credentialsValue(session, "cookie"), body)
 		if !isChallengeError(err) && (statusCode(err, res)/100 == 3 || errors.Is(err, errUnsupportedResponse) && looksLikeHTML(data)) {
-			return nil, res, newChallenge(siteLoginURL(session.Account.BaseURL), provider.ChallengeUnknown, res, "Unexpected redirect or authentication page requires browser renewal")
+			return nil, res, loginChallenge(session, res, "Unexpected redirect or authentication page requires browser renewal")
 		}
 		return data, res, err
 	}

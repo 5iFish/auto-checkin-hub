@@ -137,7 +137,7 @@ func run(configPath string) error {
 			}
 		},
 		OnAlert: func(ctx context.Context, account storage.Account, message string) {
-			if err := notifications.Send(ctx, fmt.Sprintf("异常告警：账号 %s (#%d) 连续自愈/过检失败：%s", account.Name, account.ID, message)); err != nil {
+			if err := notifications.Send(ctx, fmt.Sprintf("异常告警：账号 %s (#%d)：%s", account.Name, account.ID, message)); err != nil {
 				log.Printf("send check-in alert: %v", err)
 			}
 		},

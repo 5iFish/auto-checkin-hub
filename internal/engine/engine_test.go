@@ -16,6 +16,8 @@ import (
 type fakeProvider struct {
 	run      func(context.Context, provider.Session) (provider.CheckInResult, error)
 	siteType provider.SiteType
+	profile  func(context.Context, provider.Session) (provider.AccountProfile, error)
+	usage    func(context.Context, provider.Session) (provider.UsageSnapshot, error)
 }
 
 func (p fakeProvider) Type() provider.SiteType {
@@ -31,13 +33,19 @@ func (fakeProvider) Validate(context.Context, provider.SiteAccount) error { retu
 func (fakeProvider) TestConnection(context.Context, provider.Session) (provider.ConnectionInfo, error) {
 	return provider.ConnectionInfo{}, nil
 }
-func (fakeProvider) GetProfile(context.Context, provider.Session) (provider.AccountProfile, error) {
+func (p fakeProvider) GetProfile(ctx context.Context, session provider.Session) (provider.AccountProfile, error) {
+	if p.profile != nil {
+		return p.profile(ctx, session)
+	}
 	return provider.AccountProfile{}, nil
 }
 func (p fakeProvider) CheckIn(ctx context.Context, session provider.Session) (provider.CheckInResult, error) {
 	return p.run(ctx, session)
 }
-func (fakeProvider) GetUsage(context.Context, provider.Session) (provider.UsageSnapshot, error) {
+func (p fakeProvider) GetUsage(ctx context.Context, session provider.Session) (provider.UsageSnapshot, error) {
+	if p.usage != nil {
+		return p.usage(ctx, session)
+	}
 	return provider.UsageSnapshot{}, nil
 }
 
@@ -161,7 +169,7 @@ func TestRunnerHandsChallengeToSolverAndRecordsWithoutSolver(t *testing.T) {
 	p := fakeProvider{run: func(ctx context.Context, _ provider.Session) (provider.CheckInResult, error) {
 		solution, ok := provider.ChallengeFromContext(ctx)
 		if !ok {
-			return provider.CheckInResult{}, testChallenge{}
+			return provider.CheckInResult{}, typedTestChallenge{typeOf: provider.ChallengeOAuth}
 		}
 		if solution.Token != "solved-token" {
 			t.Errorf("wrong solution: %+v", solution)
@@ -252,7 +260,7 @@ func TestRunnerPreservesSanitizedSolverErrorSummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
-		return provider.CheckInResult{}, testChallenge{}
+		return provider.CheckInResult{}, typedTestChallenge{typeOf: provider.ChallengeWAF}
 	}}
 	s := failingClassifiedSolver{err: classifiedTestErr{category: "vlm_max_tokens_exhausted", msg: "视觉模型输出被 max_tokens 截断"}}
 	r := newTestRunner(store, p, s)
