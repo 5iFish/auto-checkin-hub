@@ -319,25 +319,6 @@ func TestWAFPassiveObservationRejectsInterstitialEmptyAndChallengePages(t *testi
 	}
 }
 
-func TestWAFInterstitialAndEmpty200AreNotPageObservations(t *testing.T) {
-	for _, tc := range []struct{ name, title, body string }{
-		{"English interstitial", "Just a moment...", "Checking your browser before accessing the site"},
-		{"Chinese interstitial", "网站", "请完成人机验证后继续访问"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if !looksLikeWAFInterstitial(tc.title, tc.body) {
-				t.Fatal("known WAF interstitial should be detected")
-			}
-		})
-	}
-	if isPageObserved(State{Ready: true, DocumentStatus: 200}, "  ", "\n") {
-		t.Fatal("empty HTTP 200 bootstrap must not be observed as an application page")
-	}
-	if !isPageObserved(State{Ready: true, DocumentStatus: 200}, "Console", "Dashboard") {
-		t.Fatal("visible application page should be observed")
-	}
-}
-
 func TestNavigateClearsPriorNetworkEvidence(t *testing.T) {
 	s := &rodSession{networkEvidence: &NetworkEvidence{Matched: true, Outcome: provider.CheckInOutcomeSucceeded}, responses: map[proto.NetworkRequestID]responseRecord{"old": {URL: "https://site.test/checkin"}}, requestMethods: map[proto.NetworkRequestID]string{"old": "POST"}, documentStatus: 200}
 	s.resetObservedPageEvidence()

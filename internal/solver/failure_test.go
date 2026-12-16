@@ -21,6 +21,25 @@ type brokenSession struct {
 	count int
 }
 
+type observeErrorSession struct {
+	*fakeSession
+	observeCount int
+	failAt       int
+	err          error
+}
+
+type typedObserveError struct{ message string }
+
+func (e *typedObserveError) Error() string { return e.message }
+
+func (s *observeErrorSession) Observe(ctx context.Context, goal browser.Goal) (browser.State, error) {
+	s.observeCount++
+	if s.observeCount == s.failAt {
+		return browser.State{}, s.err
+	}
+	return s.fakeSession.Observe(ctx, goal)
+}
+
 func (b *brokenSession) Observe(ctx context.Context, g browser.Goal) (browser.State, error) {
 	b.count++
 	if b.fail == "observe" && b.count <= 2 {
@@ -96,7 +115,9 @@ func TestRetryTransientStepAndTerminalPaths(t *testing.T) {
 }
 
 func TestConfigurationExpiryPersistenceAndAuditFailures(t *testing.T) {
-	factory := &fakeFactory{make: func(int) (browser.Session, error) { return &fakeSession{}, nil }}
+	factory := &fakeFactory{make: func(int) (browser.Session, error) {
+		return &fakeSession{state: browser.State{URL: "https://site.test", Ready: true, PageObserved: true, DocumentStatus: http.StatusOK, Challenge: true}}, nil
+	}}
 	for _, options := range []Options{{Browser: factory, MaxSteps: 31}, {Browser: factory, PassiveChecks: -1}, {Browser: factory, MaxProxyAttempts: 6}} {
 		if _, err := New(options); err == nil {
 			t.Fatal("非法配置")
@@ -115,12 +136,19 @@ func TestConfigurationExpiryPersistenceAndAuditFailures(t *testing.T) {
 	if _, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test", ExpiresAt: time.Now().Add(-time.Hour)}); err == nil {
 		t.Fatal("过期请求")
 	}
+	persistFailure := errors.New("disk")
+	persistCalls := 0
+	completed := &fakeSession{state: browser.State{URL: "https://site.test", Ready: true, DocumentStatus: http.StatusOK, Completed: true, Outcome: provider.CheckInOutcomeSucceeded, EvidenceLevel: provider.EvidenceNetwork}}
+	factory = &fakeFactory{make: func(int) (browser.Session, error) { return completed, nil }}
 	a := baseAccess(0, "browser_action")
 	s = makeSolver(t, factory, nil, nil, a, func(o *Options) {
-		o.Persist = func(context.Context, Access, Result) error { return errors.New("disk") }
+		o.Persist = func(context.Context, Access, Result) error { persistCalls++; return persistFailure }
 	})
-	if _, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test"}); err == nil {
-		t.Fatal("持久化错误未上报")
+	if _, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test"}); !errors.Is(err, persistFailure) {
+		t.Fatalf("持久化错误未保留: %v", err)
+	}
+	if persistCalls != 1 {
+		t.Fatalf("Persist 调用次数 = %d, want 1", persistCalls)
 	}
 	store, _ := testStore(t)
 	a.AccountID = 99999
@@ -130,6 +158,54 @@ func TestConfigurationExpiryPersistenceAndAuditFailures(t *testing.T) {
 	if !errors.As(err, &audit) {
 		t.Fatalf("审计失败类型 %v", err)
 	}
+}
+
+func TestSecurityChallengeObserveErrorsArePreserved(t *testing.T) {
+	t.Run("passive origin failure", func(t *testing.T) {
+		originErr := &typedObserveError{message: "outside allowed origin"}
+		session := &observeErrorSession{fakeSession: &fakeSession{}, failAt: 1, err: originErr}
+		s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, nil, nil, baseAccess(0, "waf"), nil)
+		_, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test", Type: provider.ChallengeWAF})
+		var gotOriginErr *typedObserveError
+		if !errors.As(err, &gotOriginErr) || gotOriginErr != originErr || errors.Is(err, provider.ErrManualVerificationRequired) {
+			t.Fatalf("passive Observe error misclassified: %v", err)
+		}
+	})
+	t.Run("final context cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		session := &observeErrorSession{fakeSession: &fakeSession{state: browser.State{URL: "https://site.test", Ready: true, DocumentStatus: 520}}, failAt: 3, err: context.Canceled}
+		s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, nil, nil, baseAccess(0, "waf"), func(o *Options) { o.MaxSteps = 1 })
+		_, err := s.Solve(ctx, provider.ChallengeRequest{URL: "https://site.test", Type: provider.ChallengeWAF})
+		if !errors.Is(err, context.Canceled) || errors.Is(err, provider.ErrManualVerificationRequired) {
+			t.Fatalf("final Observe cancellation misclassified: %v", err)
+		}
+	})
+	t.Run("final classified challenge", func(t *testing.T) {
+		session := &observeErrorSession{fakeSession: &fakeSession{state: browser.State{URL: "https://site.test", Ready: true, DocumentStatus: 520}}, failAt: 99}
+		// Passive and step observations encounter 5xx, then the final observation
+		// reports the actual challenge after the bounded reload budget.
+		session.observe = func(f *fakeSession) browser.State {
+			if session.observeCount >= 3 {
+				return browser.State{URL: "https://site.test", Ready: true, DocumentStatus: http.StatusOK, Challenge: true}
+			}
+			return browser.State{URL: "https://site.test", Ready: true, DocumentStatus: 520}
+		}
+		s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, nil, nil, baseAccess(0, "waf"), func(o *Options) { o.MaxSteps = 1 })
+		_, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test", Type: provider.ChallengeWAF})
+		if !errors.Is(err, provider.ErrManualVerificationRequired) {
+			t.Fatalf("final observed challenge not classified for manual verification: %v", err)
+		}
+	})
+	t.Run("step network failure", func(t *testing.T) {
+		stepErr := errors.New("CDP evaluation failed")
+		session := &observeErrorSession{fakeSession: &fakeSession{state: browser.State{URL: "https://site.test", Ready: true, DocumentStatus: 520}}, failAt: 2, err: stepErr}
+		s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, nil, nil, baseAccess(0, "turnstile"), func(o *Options) { o.MaxSteps = 2 })
+		_, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test", Type: provider.ChallengeTurnstile})
+		if !errors.Is(err, stepErr) || errors.Is(err, provider.ErrManualVerificationRequired) {
+			t.Fatalf("step Observe error misclassified: %v", err)
+		}
+	})
 }
 
 func TestLoginSafetyAndNoProxyBypass(t *testing.T) {
@@ -291,7 +367,7 @@ func TestVLMTransientRetriesClassifiedTraceTimeoutAndHTTP5xxReload(t *testing.T)
 	turnstileSess := &fakeSession{observe: func(f *fakeSession) browser.State {
 		checks++
 		if checks >= 10 {
-			return browser.State{URL: "https://site.test", Completed: true, DocumentStatus: 200}
+			return browser.State{URL: "https://site.test", Ready: true, PageObserved: true, Completed: true, DocumentStatus: 200}
 		}
 		return browser.State{URL: "https://site.test", Challenge: true, DocumentStatus: 403}
 	}}
@@ -312,7 +388,7 @@ func TestVLMTransientRetriesClassifiedTraceTimeoutAndHTTP5xxReload(t *testing.T)
 	if _, err := sTurnstile.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeWAF, URL: "https://site.test"}); !errors.Is(err, provider.ErrManualVerificationRequired) {
 		t.Fatalf("WAF verification should stop for manual handling: %v (checks=%d)", err, checks)
 	}
-	if checks != 12 || neverVision.calls != 0 {
+	if checks != 10 || neverVision.calls != 0 {
 		t.Fatalf("WAF handling should wait passively and never interact with the challenge page: checks=%d vlmCalls=%d", checks, neverVision.calls)
 	}
 

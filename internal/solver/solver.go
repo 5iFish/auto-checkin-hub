@@ -135,6 +135,10 @@ func isSecurityChallengeGoal(kind string) bool {
 	return kind == string(provider.ChallengeWAF) || kind == string(provider.ChallengeTurnstile)
 }
 
+func isManualVerificationState(state browser.State) bool {
+	return state.Challenge || state.LoginRequired || state.TOTPRequired || pageObserved(state)
+}
+
 func pageObserved(state browser.State) bool {
 	return state.PageObserved && state.DocumentStatus >= http.StatusOK && state.DocumentStatus < http.StatusMultipleChoices &&
 		!state.Challenge && !state.LoginRequired && !state.TOTPRequired
@@ -330,7 +334,7 @@ func (s *Solver) SolveDetailed(ctx context.Context, request provider.ChallengeRe
 			}
 			if s.options.Persist != nil {
 				if err := s.options.Persist(ctx, access, result); err != nil {
-					return Result{}, errors.New("无法持久化浏览器登录态")
+					return Result{}, fmt.Errorf("无法持久化浏览器登录态: %w", err)
 				}
 			}
 			return result, nil
@@ -520,11 +524,15 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	var prevBrowserActionURL string
 	browserActionStableCount := 0
 	var lastPassiveState browser.State
+	var lastPassiveErr error
 	for i := 0; i < passiveLimit; i++ {
 		state, err := session.Observe(ctx, a.Goal)
 		if err != nil {
 			if ctx.Err() != nil {
 				return Result{}, ctx.Err()
+			}
+			if isSecurityChallengeGoal(a.Goal.Kind) {
+				lastPassiveErr = err
 			}
 			break
 		}
@@ -587,7 +595,10 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			}
 		}
 	}
-	if isSecurityChallengeGoal(a.Goal.Kind) && lastPassiveState.DocumentStatus < 500 {
+	if lastPassiveErr != nil {
+		return Result{}, lastPassiveErr
+	}
+	if isSecurityChallengeGoal(a.Goal.Kind) && lastPassiveState.DocumentStatus < 500 && isManualVerificationState(lastPassiveState) {
 		return Result{}, manualVerification(0, "page_observation")
 	}
 	passiveStatus := "pending_interaction"
@@ -626,6 +637,12 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		if err != nil {
 			if e := s.trace(ctx, request, a, round, step, "observe", "failed", "", start, nil, nil, nil); e != nil {
 				return Result{}, e
+			}
+			if isSecurityChallengeGoal(a.Goal.Kind) {
+				if ctx.Err() != nil {
+					return Result{}, ctx.Err()
+				}
+				return Result{}, err
 			}
 			if err := s.options.Sleep(ctx, s.options.PollInterval); err != nil {
 				return Result{}, err
@@ -766,10 +783,10 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			continue
 		}
 		if isSecurityChallengeGoal(a.Goal.Kind) {
-			if pageObserved(state) {
+			if isManualVerificationState(state) {
 				return Result{}, manualVerification(step, "page_observation")
 			}
-			return Result{}, manualVerification(step, "page_observation")
+			return Result{}, errors.New("安全挑战状态未能确认")
 		}
 		if s.options.Vision == nil {
 			return Result{}, errors.New("页面需要视觉模型但未配置")
@@ -1031,6 +1048,12 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		}
 	} else {
 		state, err := session.Observe(ctx, a.Goal)
+		if err != nil {
+			if ctx.Err() != nil {
+				return Result{}, ctx.Err()
+			}
+			return Result{}, err
+		}
 		if err == nil {
 			if isSecurityChallengeGoal(a.Goal.Kind) {
 				state.Completed = false
@@ -1050,9 +1073,6 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			if state.Challenge {
 				return Result{}, manualVerification(s.options.MaxSteps, "final_observation")
 			}
-			if isSecurityChallengeGoal(a.Goal.Kind) {
-				return Result{}, manualVerification(s.options.MaxSteps, "final_observation")
-			}
 			if state.Completed {
 				extra := evidenceTraceExtra(state, agentbrowser.EngineName)
 				if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "verify", "done", "", s.options.Now(), nil, nil, extra); err != nil {
@@ -1061,9 +1081,6 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				return s.collect(ctx, session, request, a, state, actionExecuted)
 			}
 		}
-	}
-	if isSecurityChallengeGoal(a.Goal.Kind) {
-		return Result{}, manualVerification(s.options.MaxSteps, "final_observation")
 	}
 	if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "budget", "exhausted", "", s.options.Now(), nil, nil, map[string]any{"engine": agentbrowser.EngineName}); err != nil {
 		return Result{}, err

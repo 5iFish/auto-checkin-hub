@@ -496,7 +496,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 			} else {
 				// A successful solve makes earlier solver failures irrelevant to
 				// any later challenge in this check-in sequence.
-				lastSolverErr, lastSolverCategory = nil, ""
+				lastSolverErr, lastSolverCategory, lastSolverKey = nil, "", ""
 				solvedChallengeKey = challengeKey + "|" + challenge.Metadata["state"]
 				if solution.ActionOutcome == "" && solution.EvidenceLevel == provider.EvidenceNone {
 					log.Printf("checkin page_observed job=%s account=%d attempt=%d duration_ms=%d business_confirmation=pending evidence=none", jobID, account.ID, retry+1, time.Since(solveStart).Milliseconds())
