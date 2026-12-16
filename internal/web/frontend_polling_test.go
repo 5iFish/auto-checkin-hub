@@ -144,7 +144,9 @@ async function runScenario(name, fetchHandler) {
       createElementNS: (_ns, tag) => makeNode(tag),
     },
     window: null,
-    fetch: (path, opts) => fetchHandler(path, opts, { timers, ctx }),
+    fetch: (path, opts) => path === "/api/v1/preferences"
+      ? { ok: true, status: 200, json: async () => ({ retain_redacted_screenshots: false, auto_refresh_seconds: 0 }) }
+      : fetchHandler(path, opts, { timers, ctx }),
   };
   ctx.window = {
     innerWidth: 1280,
