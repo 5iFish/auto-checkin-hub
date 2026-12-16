@@ -26,6 +26,7 @@ type observeErrorSession struct {
 	observeCount int
 	failAt       int
 	err          error
+	onFail       func()
 }
 
 type typedObserveError struct{ message string }
@@ -35,6 +36,9 @@ func (e *typedObserveError) Error() string { return e.message }
 func (s *observeErrorSession) Observe(ctx context.Context, goal browser.Goal) (browser.State, error) {
 	s.observeCount++
 	if s.observeCount == s.failAt {
+		if s.onFail != nil {
+			s.onFail()
+		}
 		return browser.State{}, s.err
 	}
 	return s.fakeSession.Observe(ctx, goal)
@@ -174,11 +178,56 @@ func TestSecurityChallengeObserveErrorsArePreserved(t *testing.T) {
 	t.Run("final context cancellation", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		session := &observeErrorSession{fakeSession: &fakeSession{state: browser.State{URL: "https://site.test", Ready: true, DocumentStatus: 520}}, failAt: 3, err: context.Canceled}
+		session := &observeErrorSession{fakeSession: &fakeSession{state: browser.State{URL: "https://site.test", Ready: true, DocumentStatus: 520}}, failAt: 3, err: context.Canceled, onFail: cancel}
 		s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, nil, nil, baseAccess(0, "waf"), func(o *Options) { o.MaxSteps = 1 })
 		_, err := s.Solve(ctx, provider.ChallengeRequest{URL: "https://site.test", Type: provider.ChallengeWAF})
 		if !errors.Is(err, context.Canceled) || errors.Is(err, provider.ErrManualVerificationRequired) {
 			t.Fatalf("final Observe cancellation misclassified: %v", err)
+		}
+	})
+	t.Run("recovery after 5xx reload", func(t *testing.T) {
+		for _, goalKind := range []string{"waf", "turnstile"} {
+			for _, recovered := range []struct {
+				name   string
+				state  browser.State
+				manual bool
+			}{
+				{name: "page observed", state: browser.State{PageObserved: true}, manual: true},
+				{name: "login required", state: browser.State{LoginRequired: true}, manual: true},
+				{name: "totp required", state: browser.State{TOTPRequired: true}, manual: true},
+				{name: "unconfirmed", state: browser.State{}, manual: false},
+			} {
+				t.Run(goalKind+"/"+recovered.name, func(t *testing.T) {
+					session := &observeErrorSession{fakeSession: &fakeSession{}, failAt: 99}
+					session.observe = func(*fakeSession) browser.State {
+						state := browser.State{URL: "https://site.test/", Ready: true, DocumentStatus: 520}
+						if session.observeCount >= 3 {
+							state.DocumentStatus = http.StatusOK
+							state.PageObserved = recovered.state.PageObserved
+							state.LoginRequired = recovered.state.LoginRequired
+							state.TOTPRequired = recovered.state.TOTPRequired
+						}
+						return state
+					}
+					s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, nil, nil, baseAccess(0, goalKind), func(o *Options) { o.MaxSteps = 1 })
+					_, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test/", Type: provider.ChallengeWAF})
+					if recovered.manual {
+						if !errors.Is(err, provider.ErrManualVerificationRequired) {
+							t.Fatalf("recovered state should require manual verification, got %v", err)
+						}
+					} else if err == nil || errors.Is(err, provider.ErrManualVerificationRequired) || err.Error() != "安全挑战状态未能确认" {
+						t.Fatalf("unconfirmed security state should use explicit fallback, got %v", err)
+					}
+				})
+			}
+		}
+	})
+	t.Run("passive observed page requires manual verification", func(t *testing.T) {
+		session := &fakeSession{state: browser.State{URL: "https://site.test/", Ready: true, DocumentStatus: http.StatusOK, PageObserved: true}}
+		s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, nil, nil, baseAccess(0, "waf"), nil)
+		_, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test/", Type: provider.ChallengeWAF})
+		if !errors.Is(err, provider.ErrManualVerificationRequired) {
+			t.Fatalf("passive observed page should require manual verification, got %v", err)
 		}
 	})
 	t.Run("final classified challenge", func(t *testing.T) {

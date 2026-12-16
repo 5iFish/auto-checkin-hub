@@ -1054,32 +1054,36 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			}
 			return Result{}, err
 		}
-		if err == nil {
-			if isSecurityChallengeGoal(a.Goal.Kind) {
-				state.Completed = false
-				state.Token = ""
+		if isSecurityChallengeGoal(a.Goal.Kind) {
+			state.Completed = false
+			state.Token = ""
+		}
+		if err := checkDocument(state, "final", s.options.MaxSteps); err != nil {
+			return Result{}, err
+		}
+		if state.DocumentStatus >= 500 {
+			category := fmt.Sprintf("origin_http_%d", state.DocumentStatus)
+			extra := map[string]any{"error_category": category, "http_status": state.DocumentStatus, "retry_count": serverErrRetries}
+			if traceErr := s.trace(ctx, request, a, round, s.options.MaxSteps, "http_5xx", "failed", "", start, nil, nil, extra); traceErr != nil {
+				return Result{}, errors.Join(&ClassifiedError{Category: category, Message: fmt.Sprintf("目标站点持续返回 HTTP %d", state.DocumentStatus)}, traceErr)
 			}
-			if err := checkDocument(state, "final", s.options.MaxSteps); err != nil {
+			return Result{}, &ClassifiedError{Category: category, Message: fmt.Sprintf("目标站点持续返回 HTTP %d", state.DocumentStatus)}
+		}
+		if state.Challenge {
+			return Result{}, manualVerification(s.options.MaxSteps, "final_observation")
+		}
+		if state.Completed {
+			extra := evidenceTraceExtra(state, agentbrowser.EngineName)
+			if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "verify", "done", "", s.options.Now(), nil, nil, extra); err != nil {
 				return Result{}, err
 			}
-			if state.DocumentStatus >= 500 {
-				category := fmt.Sprintf("origin_http_%d", state.DocumentStatus)
-				extra := map[string]any{"error_category": category, "http_status": state.DocumentStatus, "retry_count": serverErrRetries}
-				if traceErr := s.trace(ctx, request, a, round, s.options.MaxSteps, "http_5xx", "failed", "", start, nil, nil, extra); traceErr != nil {
-					return Result{}, errors.Join(&ClassifiedError{Category: category, Message: fmt.Sprintf("目标站点持续返回 HTTP %d", state.DocumentStatus)}, traceErr)
-				}
-				return Result{}, &ClassifiedError{Category: category, Message: fmt.Sprintf("目标站点持续返回 HTTP %d", state.DocumentStatus)}
-			}
-			if state.Challenge {
+			return s.collect(ctx, session, request, a, state, actionExecuted)
+		}
+		if isSecurityChallengeGoal(a.Goal.Kind) {
+			if isManualVerificationState(state) {
 				return Result{}, manualVerification(s.options.MaxSteps, "final_observation")
 			}
-			if state.Completed {
-				extra := evidenceTraceExtra(state, agentbrowser.EngineName)
-				if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "verify", "done", "", s.options.Now(), nil, nil, extra); err != nil {
-					return Result{}, err
-				}
-				return s.collect(ctx, session, request, a, state, actionExecuted)
-			}
+			return Result{}, errors.New("安全挑战状态未能确认")
 		}
 	}
 	if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "budget", "exhausted", "", s.options.Now(), nil, nil, map[string]any{"engine": agentbrowser.EngineName}); err != nil {
