@@ -598,7 +598,7 @@ func (s *rodSession) Observe(ctx context.Context, goal Goal) (State, error) {
 	if looksLikeWAFInterstitial(inspected.Title, inspected.BodySnippet) {
 		state.Challenge = true
 	}
-	state.PageObserved = isPageObserved(state)
+	state.PageObserved = isPageObserved(state, inspected.Title, inspected.BodySnippet)
 	if goal.Kind == "oauth" {
 		state.Completed = false
 	}
@@ -666,8 +666,9 @@ func looksLikeWAFInterstitial(title, bodySnippet string) bool {
 	return false
 }
 
-func isPageObserved(state State) bool {
+func isPageObserved(state State, title, bodySnippet string) bool {
 	return state.Ready && state.DocumentStatus >= 200 && state.DocumentStatus < 300 &&
+		(strings.TrimSpace(title) != "" || strings.TrimSpace(bodySnippet) != "") &&
 		!state.Challenge && !state.LoginRequired && !state.TOTPRequired
 }
 

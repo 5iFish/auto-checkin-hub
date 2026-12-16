@@ -255,8 +255,8 @@ func TestRunnerDoesNotSolveChallengeWhenNoProviderRetryRemains(t *testing.T) {
 		t.Fatal(err)
 	}
 	finished := awaitJob(t, r, job.ID)
-	if finished.Status != JobNeedsChallenge || providerCalls.Load() != maxRetries+1 || solverCalls.Load() != 0 {
-		t.Fatalf("must not spend a solver action without a remaining provider retry, job=%+v provider_calls=%d solver_calls=%d", finished, providerCalls.Load(), solverCalls.Load())
+	if finished.Status != JobFailed || providerCalls.Load() != maxRetries+1 || solverCalls.Load() != 0 {
+		t.Fatalf("retry exhaustion without an interactive verification must fail without a manual-verification label, job=%+v provider_calls=%d solver_calls=%d", finished, providerCalls.Load(), solverCalls.Load())
 	}
 }
 
@@ -282,6 +282,50 @@ func TestRunnerDoesNotRepeatSolverAfterProviderRepeatsChallenge(t *testing.T) {
 	finished := awaitJob(t, r, job.ID)
 	if finished.Status != JobNeedsChallenge || providerCalls.Load() != 2 || solverCalls.Load() != 1 {
 		t.Fatalf("a repeated challenge after one solution must stop for manual verification, job=%+v provider_calls=%d solver_calls=%d", finished, providerCalls.Load(), solverCalls.Load())
+	}
+}
+
+type metadataTestChallenge struct{ request provider.ChallengeRequest }
+
+func (metadataTestChallenge) Error() string                                 { return "interactive challenge required" }
+func (metadataTestChallenge) Is(err error) bool                             { return err == provider.ErrChallengeRequired }
+func (e metadataTestChallenge) ChallengeRequest() provider.ChallengeRequest { return e.request }
+
+func TestRunnerSolvesOAuthThenBrowserActionAsDistinctStages(t *testing.T) {
+	store := testEngineStore(t)
+	id := addTestAccount(t, store)
+	var providerCalls, solverCalls atomic.Int32
+	p := fakeProvider{run: func(ctx context.Context, _ provider.Session) (provider.CheckInResult, error) {
+		switch providerCalls.Add(1) {
+		case 1:
+			return provider.CheckInResult{}, metadataTestChallenge{provider.ChallengeRequest{Site: provider.SiteNewAPI, Type: provider.ChallengeOAuth, URL: "https://idp.test/auth", Metadata: map[string]string{"action": "oauth", "provider": "github"}}}
+		case 2:
+			return provider.CheckInResult{}, metadataTestChallenge{provider.ChallengeRequest{Site: provider.SiteNewAPI, Type: provider.ChallengeUnknown, URL: "https://site.test/checkin", Metadata: map[string]string{"action": "browser_action"}}}
+		default:
+			return provider.CheckInResult{Succeeded: true, Message: "confirmed"}, nil
+		}
+	}}
+	s := solverFunc(func(_ context.Context, req provider.ChallengeRequest) (provider.ChallengeSolution, error) {
+		solverCalls.Add(1)
+		switch req.Metadata["action"] {
+		case "oauth":
+			return provider.ChallengeSolution{Code: "oauth-code"}, nil
+		case "browser_action":
+			return provider.ChallengeSolution{ActionExecuted: true, ActionOutcome: provider.CheckInOutcomeUnknown, EvidenceLevel: provider.EvidenceNone}, nil
+		default:
+			t.Fatalf("unexpected challenge stage %+v", req)
+			return provider.ChallengeSolution{}, nil
+		}
+	})
+	r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{ChallengeSolver: s, Sleeper: noSleep, Random: noRandom})
+	defer r.Close()
+	job, err := r.Enqueue(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := awaitJob(t, r, job.ID)
+	if finished.Status != JobSucceeded || providerCalls.Load() != 3 || solverCalls.Load() != 2 {
+		t.Fatalf("OAuth and browser_action must both be solved before provider completion, job=%+v provider_calls=%d solver_calls=%d", finished, providerCalls.Load(), solverCalls.Load())
 	}
 }
 

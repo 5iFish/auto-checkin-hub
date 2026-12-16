@@ -119,6 +119,9 @@ func StoreResolver(store *storage.Store) func(context.Context, provider.Challeng
 		}
 
 		kind := string(request.Type)
+		if action := request.Metadata["action"]; action == "login" || action == "totp" {
+			kind = action
+		}
 		if kind == "" || kind == string(provider.ChallengeUnknown) {
 			kind = "waf"
 		}
@@ -163,7 +166,7 @@ func StoreResolver(store *storage.Store) func(context.Context, provider.Challeng
 			}
 			access.Goal = browser.Goal{Kind: "oauth", CallbackURL: callback, OAuthState: text["oauth_state"]}
 		case "login", "totp":
-			access.Goal.Kind = "waf"
+			access.Goal.Kind = request.Metadata["action"]
 		}
 		access.Goal.SessionOrigin = siteOrigin
 		access.Goal.SessionTokenKey = text["browser_token_storage_key"]

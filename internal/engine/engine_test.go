@@ -252,7 +252,7 @@ func TestRunnerPreservesSanitizedSolverErrorSummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
-		return provider.CheckInResult{}, typedTestChallenge{typeOf: provider.ChallengeOAuth}
+		return provider.CheckInResult{}, typedTestChallenge{typeOf: provider.ChallengeWAF}
 	}}
 	s := failingClassifiedSolver{err: classifiedTestErr{category: "vlm_max_tokens_exhausted", msg: "视觉模型输出被 max_tokens 截断"}}
 	r := newTestRunner(store, p, s)

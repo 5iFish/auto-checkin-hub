@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -57,6 +58,11 @@ func (b *claimBrowser) FillLogin(context.Context, browser.LoginInput) (bool, err
 	b.signedIn = true
 	b.state = browser.State{URL: b.site + "/home", Ready: true}
 	return true, nil
+}
+
+func (b *claimBrowser) Cookies(context.Context, []string) ([]browser.Cookie, error) {
+	u, _ := url.Parse(b.site)
+	return []browser.Cookie{{Name: "clearance", Value: "rotated-clearance", Domain: u.Hostname(), Path: "/"}}, nil
 }
 
 func TestScheduledSub2APIPageNavigation(t *testing.T) {

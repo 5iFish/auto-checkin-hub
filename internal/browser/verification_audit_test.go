@@ -268,7 +268,7 @@ func TestP1_1_Tier2DOMFalsePositiveHardening(t *testing.T) {
 
 func TestP2_3_PageObservationIsNotBusinessCompletion(t *testing.T) {
 	okState := State{DocumentStatus: 200, Ready: true, Challenge: false}
-	if !isPageObserved(okState) {
+	if !isPageObserved(okState, "Console", "Welcome") {
 		t.Fatal("a visible 200 application page should be recorded as a page observation")
 	}
 	if okState.Completed {
@@ -282,10 +282,29 @@ func TestP2_3_PageObservationIsNotBusinessCompletion(t *testing.T) {
 		"TOTP required":      {DocumentStatus: 200, Ready: true, TOTPRequired: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if isPageObserved(state) {
+			if isPageObserved(state, "Console", "Welcome") {
 				t.Fatalf("state should not count as a clean page observation: %+v", state)
 			}
 		})
+	}
+}
+
+func TestWAFInterstitialAndEmpty200AreNotPageObservations(t *testing.T) {
+	for _, tc := range []struct{ name, title, body string }{
+		{"English interstitial", "Just a moment...", "Checking your browser before accessing the site"},
+		{"Chinese interstitial", "网站", "请完成人机验证后继续访问"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !looksLikeWAFInterstitial(tc.title, tc.body) {
+				t.Fatal("known WAF interstitial should be detected")
+			}
+		})
+	}
+	if isPageObserved(State{Ready: true, DocumentStatus: 200}, "  ", "\n") {
+		t.Fatal("empty HTTP 200 bootstrap must not be observed as an application page")
+	}
+	if !isPageObserved(State{Ready: true, DocumentStatus: 200}, "Console", "Dashboard") {
+		t.Fatal("visible application page should be observed")
 	}
 }
 

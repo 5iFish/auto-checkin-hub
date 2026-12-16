@@ -23,6 +23,7 @@ type pageCheckInSession struct {
 	domCaptures    int
 	clickedRef     string
 	stateAfterExec *browser.State
+	execStates     []browser.State
 }
 
 func (p *pageCheckInSession) Navigate(ctx context.Context, u string) error {
@@ -66,6 +67,9 @@ func (p *pageCheckInSession) Execute(ctx context.Context, d llm.Decision) error 
 	}
 	if p.stateAfterExec != nil {
 		p.state = *p.stateAfterExec
+	}
+	if len(p.execStates) > len(p.actions)-1 {
+		p.state = p.execStates[len(p.actions)-1]
 	}
 	return nil
 }
@@ -233,6 +237,23 @@ func TestPageCheckInRejectsModelDoneWithoutLocalEvidence(t *testing.T) {
 			t.Fatalf("expected unknown outcome awaiting Tier 3, got %+v", res.Solution)
 		}
 	})
+}
+
+func TestPageCheckInContinuesAfterFirstClickUntilConfirmationEvidence(t *testing.T) {
+	initial := &browser.DOMSnapshot{URL: "https://site.test/console", Refs: []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}}, BodyText: "控制台"}
+	success := browser.State{URL: "https://site.test/console", Completed: true, Outcome: provider.CheckInOutcomeSucceeded, EvidenceLevel: provider.EvidenceNetwork, EvidenceSummary: "check-in response confirmed"}
+	sess := &pageCheckInSession{fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console", Ready: true, DocumentStatus: 200}}, initialDOM: initial, afterDOM: initial, execStates: []browser.State{{URL: "https://site.test/console"}, success}}
+	vision := &scriptedVision{fn: func(step int) (llm.Decision, string, error) {
+		return llm.Decision{Action: llm.ActionClickRef, Ref: "@e1"}, "deepseek", nil
+	}}
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return sess, nil }}, vision, nil, baseAccess(0, "browser_action"), func(o *Options) { o.MaxSteps = 4 })
+	result, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{URL: "https://site.test/console"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Solution.ActionCompleted || !result.Solution.ActionExecuted || result.Solution.EvidenceLevel != provider.EvidenceNetwork || len(sess.actions) != 2 {
+		t.Fatalf("solver should continue past first click and finish on actual confirmation, result=%+v actions=%v", result.Solution, sess.actions)
+	}
 }
 
 func TestPageCheckInFatalAgentBrowserErrorsFailClosedImmediately(t *testing.T) {

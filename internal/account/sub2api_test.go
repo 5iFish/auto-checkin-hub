@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
+	"github.com/5iFish/auto-checkin-hub/internal/provider/newapi"
 	"github.com/5iFish/auto-checkin-hub/internal/provider/sub2api"
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
 )
@@ -28,6 +30,35 @@ func testSub2Store(t *testing.T) *storage.Store {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	return store
+}
+
+type manualRefreshSolver struct{}
+
+func (manualRefreshSolver) Solve(context.Context, provider.ChallengeRequest) (provider.ChallengeSolution, error) {
+	return provider.ChallengeSolution{}, fmt.Errorf("%w: manual interaction", provider.ErrManualVerificationRequired)
+}
+
+func TestRefreshPreservesManualVerificationErrorClassification(t *testing.T) {
+	ctx := context.Background()
+	store := testSub2Store(t)
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("cf-chl challenge-platform"))
+	}))
+	defer site.Close()
+	id, err := store.CreateAccountWithOptions(ctx, storage.AccountInput{Name: "refresh", SiteType: string(provider.SiteNewAPI), BaseURL: site.URL, Enabled: true, AuthMode: "token", CheckInMode: "api"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PutCredential(ctx, id, "access_token", []byte("local-access-token"), 0); err != nil {
+		t.Fatal(err)
+	}
+	service := NewService(store, provider.NewRegistry(newapi.New(nil)), nil, nil)
+	service.SetChallengeSolver(manualRefreshSolver{})
+	_, err = service.Refresh(ctx, id)
+	if !errors.Is(err, provider.ErrManualVerificationRequired) || strings.Contains(err.Error(), "签到结果尚未确认") {
+		t.Fatalf("refresh should retain manual-verification classification without check-in messaging: %v", err)
+	}
 }
 
 func TestSub2APICredentialsCASPersistEvenAfterDownstreamFailure(t *testing.T) {

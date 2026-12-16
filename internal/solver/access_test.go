@@ -60,6 +60,75 @@ func TestAccountResolverIsolationAndCAS(t *testing.T) {
 	}
 }
 
+func TestStoreResolverKeepsSub2APILoginAndTOTPGoals(t *testing.T) {
+	ctx := context.Background()
+	v, _ := storage.NewVault(bytes.Repeat([]byte{3}, 32))
+	s, err := storage.Open(t.TempDir(), v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	id, err := s.CreateAccountWithOptions(ctx, storage.AccountInput{Name: "login", SiteType: "sub2api", BaseURL: "https://site.example", Enabled: true, AuthMode: "password", CheckInMode: "api"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, val := range map[string]string{"email": "user@example.com", "password": "local-secret", "totp_secret": "JBSWY3DPEHPK3PXP"} {
+		if _, err := s.PutCredential(ctx, id, k, []byte(val), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resolve := StoreResolver(s)
+	for _, action := range []string{"login", "totp"} {
+		access, err := resolve(ctx, provider.ChallengeRequest{AccountID: id, Site: provider.SiteSub2API, Type: provider.ChallengeUnknown, URL: "https://site.example/login", Metadata: map[string]string{"action": action}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if access.Goal.Kind != action || len(access.Logins) != 1 || access.Logins[0].TOTPSecret == "" {
+			t.Fatalf("action %s lost local login configuration: %+v", action, access)
+		}
+	}
+}
+
+func TestSub2APILoginGoalPersistsNewSessionCredentials(t *testing.T) {
+	ctx := context.Background()
+	v, _ := storage.NewVault(bytes.Repeat([]byte{5}, 32))
+	s, err := storage.Open(t.TempDir(), v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	id, err := s.CreateAccountWithOptions(ctx, storage.AccountInput{Name: "login", SiteType: "sub2api", BaseURL: "https://site.test", Enabled: true, AuthMode: "password", CheckInMode: "api"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, val := range map[string]string{"email": "user@example.com", "password": "local-secret", "browser_token_storage_key": "session-token"} {
+		if _, err := s.PutCredential(ctx, id, k, []byte(val), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	session := &fakeSession{state: browser.State{URL: "https://site.test/login", Ready: true, LoginRequired: true}}
+	session.fill = func(f *fakeSession, _ browser.LoginInput) {
+		f.state = browser.State{URL: "https://site.test/home", Ready: true, Completed: true, SiteToken: "fresh-session-token"}
+	}
+	factory := &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}
+	challengeSolver, err := New(Options{Browser: factory, Resolve: StoreResolver(s), Persist: StorePersister(s), PassiveChecks: 1, PollInterval: time.Millisecond, Sleep: func(context.Context, time.Duration) error { return nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = challengeSolver.SolveDetailed(ctx, provider.ChallengeRequest{AccountID: id, Site: provider.SiteSub2API, Type: provider.ChallengeUnknown, URL: "https://site.test/login", Metadata: map[string]string{"action": "login"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := s.GetCredential(ctx, id, "access_token")
+	if err != nil || string(token.Value) != "fresh-session-token" {
+		t.Fatalf("fresh login session token was not persisted: value=%q err=%v", token.Value, err)
+	}
+	cookie, err := s.GetCredential(ctx, id, "cookie")
+	if err != nil || !strings.Contains(string(cookie.Value), "session=site-cookie") {
+		t.Fatalf("fresh login cookie was not persisted: value=%q err=%v", cookie.Value, err)
+	}
+}
+
 func TestStoreResolverOAuthLoginsAndPersisterCookieIsolation(t *testing.T) {
 	ctx := context.Background()
 	v, _ := storage.NewVault(bytes.Repeat([]byte{7}, 32))

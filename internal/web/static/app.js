@@ -1547,7 +1547,7 @@
         if (log.checked_in_at) time.dateTime = log.checked_in_at;
         const details = el("details");
         const summary = el("summary", log.message || "未提供结果说明");
-        const outcome = log.outcome || log.status || "unknown";
+        const outcome = log.status === "challenge_required" ? log.status : (log.outcome || log.status || "unknown");
         const meta = [`记录 #${log.id}`, `账号 #${log.account_id}`, outcome, log.checked_in_at];
         if (log.reward) meta.push(`奖励 ${log.reward}`);
         const qb = formatLogQuota(log.quota_before, account);

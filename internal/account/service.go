@@ -20,18 +20,18 @@ import (
 var ErrInvalidAccount = errors.New("invalid account")
 
 type Input struct {
-	Name                    string            `json:"name"`
-	SiteType                provider.SiteType `json:"site_type"`
-	BaseURL                 string            `json:"base_url"`
-	Enabled                 *bool             `json:"enabled,omitempty"`
-	AuthMode                string            `json:"auth_mode"`
-	CheckInMode             string            `json:"checkin_mode"`
-	CheckInAt               string            `json:"checkin_at"`
-	JitterMinutes           int               `json:"jitter_minutes"`
-	Timezone                string            `json:"timezone"`
-	ProxyID                 int64             `json:"proxy_id"`
-	Credentials             map[string]string `json:"credentials,omitempty"`
-	ClearPageCheckInFields  []string          `json:"clear_page_checkin_fields,omitempty"`
+	Name                   string            `json:"name"`
+	SiteType               provider.SiteType `json:"site_type"`
+	BaseURL                string            `json:"base_url"`
+	Enabled                *bool             `json:"enabled,omitempty"`
+	AuthMode               string            `json:"auth_mode"`
+	CheckInMode            string            `json:"checkin_mode"`
+	CheckInAt              string            `json:"checkin_at"`
+	JitterMinutes          int               `json:"jitter_minutes"`
+	Timezone               string            `json:"timezone"`
+	ProxyID                int64             `json:"proxy_id"`
+	Credentials            map[string]string `json:"credentials,omitempty"`
+	ClearPageCheckInFields []string          `json:"clear_page_checkin_fields,omitempty"`
 }
 
 type Cache struct {
@@ -651,6 +651,9 @@ func runWithChallenge[T any](ctx context.Context, session provider.Session, snap
 	}
 	solution, solveErr := solver.Solve(ctx, request)
 	if solveErr != nil {
+		if errors.Is(solveErr, provider.ErrManualVerificationRequired) {
+			return value, fmt.Errorf("%w: %s", provider.ErrManualVerificationRequired, summarizeSolveError(solveErr))
+		}
 		return value, fmt.Errorf("%w: %s", provider.ErrChallengeRequired, summarizeSolveError(solveErr))
 	}
 	if err := snapshot.Reload(ctx); err != nil {

@@ -302,8 +302,8 @@ func TestVLMTransientRetriesClassifiedTraceTimeoutAndHTTP5xxReload(t *testing.T)
 	if _, err := sTurnstile.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeWAF, URL: "https://site.test"}); !errors.Is(err, provider.ErrManualVerificationRequired) {
 		t.Fatalf("WAF verification should stop for manual handling: %v (checks=%d)", err, checks)
 	}
-	if checks != 1 || neverVision.calls != 0 {
-		t.Fatalf("WAF handling must not observe or interact with the challenge page: checks=%d vlmCalls=%d", checks, neverVision.calls)
+	if checks != 5 || neverVision.calls != 0 {
+		t.Fatalf("WAF handling should wait passively and never interact with the challenge page: checks=%d vlmCalls=%d", checks, neverVision.calls)
 	}
 
 	// 5. Main document HTTP 520 skips VLM, performs bounded backoff reloads, and returns origin_http_520 if persistent.
@@ -343,4 +343,27 @@ func (c *countingNavSession) Navigate(ctx context.Context, u string) error {
 		c.onNav(u)
 	}
 	return c.fakeSession.Navigate(ctx, u)
+}
+
+func TestWAFGoalRetriesOrigin520InsteadOfManualVerification(t *testing.T) {
+	store, id := testStore(t)
+	base := &fakeSession{}
+	base.observe = func(*fakeSession) browser.State {
+		return browser.State{URL: "https://site.test/claim", DocumentStatus: 520}
+	}
+	navigations := 0
+	session := &countingNavSession{fakeSession: base, onNav: func(string) { navigations++ }}
+	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+		t.Fatal("origin 520 must not reach visual interaction")
+		return llm.Decision{}, "", nil
+	}}
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, vision, store, baseAccess(id, "waf"), func(o *Options) { o.MaxSteps = 5 })
+	_, err := s.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeWAF, URL: "https://site.test/claim"})
+	var classified *ClassifiedError
+	if !errors.As(err, &classified) || classified.Category != "origin_http_520" {
+		t.Fatalf("expected bounded origin_http_520, got %v", err)
+	}
+	if navigations != 3 || vision.calls != 0 {
+		t.Fatalf("expected two bounded reloads without model use, navigations=%d vlm=%d", navigations, vision.calls)
+	}
 }
