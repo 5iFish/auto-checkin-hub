@@ -479,6 +479,10 @@ func (s *Server) probeProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	if in.ProxyID < 0 {
+		writeError(w, http.StatusBadRequest, "invalid proxy_id")
+		return
+	}
 	if in.ProxyID > 0 {
 		proxy, err := s.store.GetProxy(ctx, in.ProxyID)
 		if err != nil {

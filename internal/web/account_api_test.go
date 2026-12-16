@@ -98,6 +98,10 @@ func TestAccountCRUDCheckinProbeAndRefreshAPI(t *testing.T) {
 	if probe.Code != http.StatusOK || !strings.Contains(probe.Body.String(), `"check_in":true`) {
 		t.Fatalf("probe failed: %d %s", probe.Code, probe.Body.String())
 	}
+	badProbe := doRequest(handler, http.MethodPost, "/api/v1/providers/probe", login.Token, []byte(fmt.Sprintf(`{"site_type":"newapi","base_url":%q,"proxy_id":-1}`, site.URL)))
+	if badProbe.Code != http.StatusBadRequest {
+		t.Fatalf("probe with negative proxy_id should fail with 400: %d %s", badProbe.Code, badProbe.Body.String())
+	}
 	checkin := doRequest(handler, http.MethodPost, fmt.Sprintf("/api/v1/accounts/%d/checkin", id), login.Token, nil)
 	if checkin.Code != http.StatusAccepted {
 		t.Fatalf("checkin enqueue: %d %s", checkin.Code, checkin.Body.String())

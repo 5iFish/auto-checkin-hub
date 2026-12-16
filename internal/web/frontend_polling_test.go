@@ -585,3 +585,15 @@ async function runScenario(name, fetchHandler) {
 		t.Fatalf("unexpected node output: %s", string(out))
 	}
 }
+
+func TestFrontendJSUnitTests(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	cmd := exec.Command(nodeBin, "--test", "account-format.test.js", "admin-proxy.test.js")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node --test failed: %v\noutput:\n%s", err, string(out))
+	}
+}

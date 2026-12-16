@@ -154,3 +154,91 @@ func TestAdminVisualAndNotificationTests(t *testing.T) {
 		t.Fatalf("cleanup=%d %v", removed, err)
 	}
 }
+
+func TestProxyAPIScopeAndLegacyAccountIDCompatibility(t *testing.T) {
+	handler, store := adminHandler(t)
+	ctx := context.Background()
+
+	// Creating a proxy without account_id stores AccountID==0 (unbound, never global).
+	created := doRequest(handler, http.MethodPost, "/api/v1/proxies", "test-administrator", []byte(`{"name":"pool-a","url":"http://127.0.0.1:7892","enabled":true}`))
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create unbound proxy: %d %s", created.Code, created.Body.String())
+	}
+	var poolProxy storage.Proxy
+	if err := json.Unmarshal(created.Body.Bytes(), &poolProxy); err != nil {
+		t.Fatal(err)
+	}
+	if poolProxy.AccountID != 0 {
+		t.Fatalf("expected unbound AccountID=0, got %+v", poolProxy)
+	}
+
+	// Negative account_id must be rejected on create and update.
+	if bad := doRequest(handler, http.MethodPost, "/api/v1/proxies", "test-administrator", []byte(`{"name":"neg","url":"http://127.0.0.1:7892","account_id":-1,"enabled":true}`)); bad.Code != http.StatusBadRequest {
+		t.Fatalf("negative account_id create should return 400, got %d %s", bad.Code, bad.Body.String())
+	}
+
+	// Legacy per-account proxy keeps AccountID when omitted on update, and clears when explicitly set to 0.
+	legacyRes := doRequest(handler, http.MethodPost, "/api/v1/proxies", "test-administrator", []byte(`{"name":"legacy","url":"http://127.0.0.1:7893","account_id":7,"enabled":true}`))
+	if legacyRes.Code != http.StatusCreated {
+		t.Fatalf("create legacy proxy: %d %s", legacyRes.Code, legacyRes.Body.String())
+	}
+	var legacyProxy storage.Proxy
+	if err := json.Unmarshal(legacyRes.Body.Bytes(), &legacyProxy); err != nil {
+		t.Fatal(err)
+	}
+	if legacyProxy.AccountID != 7 {
+		t.Fatalf("expected legacy AccountID=7, got %+v", legacyProxy)
+	}
+
+	if badUpd := doRequest(handler, http.MethodPut, fmt.Sprintf("/api/v1/proxies/%d", legacyProxy.ID), "test-administrator", []byte(`{"name":"legacy","url":"http://127.0.0.1:7893","account_id":-1,"enabled":true}`)); badUpd.Code != http.StatusBadRequest {
+		t.Fatalf("negative account_id update should return 400, got %d %s", badUpd.Code, badUpd.Body.String())
+	}
+
+	keepRes := doRequest(handler, http.MethodPut, fmt.Sprintf("/api/v1/proxies/%d", legacyProxy.ID), "test-administrator", []byte(`{"name":"legacy-renamed","url":"http://127.0.0.1:7893","enabled":true}`))
+	if keepRes.Code != http.StatusOK {
+		t.Fatalf("update legacy proxy without account_id: %d %s", keepRes.Code, keepRes.Body.String())
+	}
+	stored, err := store.GetProxy(ctx, legacyProxy.ID)
+	if err != nil || stored.AccountID != 7 || stored.Name != "legacy-renamed" {
+		t.Fatalf("omitting account_id on update must preserve legacy AccountID=7: %+v err=%v", stored, err)
+	}
+
+	clearRes := doRequest(handler, http.MethodPut, fmt.Sprintf("/api/v1/proxies/%d", legacyProxy.ID), "test-administrator", []byte(`{"name":"legacy-unbound","url":"http://127.0.0.1:7893","account_id":0,"enabled":true}`))
+	if clearRes.Code != http.StatusOK {
+		t.Fatalf("clear legacy account_id: %d %s", clearRes.Code, clearRes.Body.String())
+	}
+	stored, err = store.GetProxy(ctx, legacyProxy.ID)
+	if err != nil || stored.AccountID != 0 {
+		t.Fatalf("explicit account_id=0 must clear legacy binding: %+v err=%v", stored, err)
+	}
+
+	// List endpoint reports bound_accounts strictly from accounts.proxy_id.
+	if _, err := store.CreateAccountWithOptions(ctx, storage.AccountInput{
+		Name: "bound-acc", SiteType: "newapi", BaseURL: "https://bound.example", Enabled: true,
+		AuthMode: "token", CheckInMode: "api", CheckInAt: "09:00", Timezone: "Asia/Shanghai", ProxyID: poolProxy.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateAccount(ctx, "direct-acc", "sub2api", "https://direct.example"); err != nil {
+		t.Fatal(err)
+	}
+	listed := doRequest(handler, http.MethodGet, "/api/v1/proxies", "test-administrator", nil)
+	if listed.Code != http.StatusOK {
+		t.Fatalf("list proxies: %d %s", listed.Code, listed.Body.String())
+	}
+	var payload struct {
+		Proxies []storage.Proxy `json:"proxies"`
+	}
+	if err := json.Unmarshal(listed.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	var foundPool *storage.Proxy
+	for i := range payload.Proxies {
+		if payload.Proxies[i].ID == poolProxy.ID {
+			foundPool = &payload.Proxies[i]
+		}
+	}
+	if foundPool == nil || len(foundPool.BoundAccounts) != 1 || foundPool.BoundAccounts[0] != "bound-acc" {
+		t.Fatalf("unexpected bound_accounts for pool proxy: %+v", foundPool)
+	}
+}

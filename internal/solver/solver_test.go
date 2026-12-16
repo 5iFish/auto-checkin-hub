@@ -404,11 +404,15 @@ func TestOAuthLocalLoginTOTPAndCookieSeparation(t *testing.T) {
 func TestL4ModelAndProxyFailover(t *testing.T) {
 	store, id := testStore(t)
 	ctx := context.Background()
+	_, err = store.CreateProxy(ctx, storage.Proxy{Name: "unbound", URL: "http://127.0.0.1:9000", Enabled: true, Priority: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
 	firstID, err := store.CreateProxy(ctx, storage.Proxy{Name: "one", URL: "http://127.0.0.1:9001", AccountID: id, Enabled: true, Priority: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = store.CreateProxy(ctx, storage.Proxy{Name: "two", URL: "http://127.0.0.1:9002", Enabled: true, Priority: 2})
+	_, err = store.CreateProxy(ctx, storage.Proxy{Name: "two", URL: "http://127.0.0.1:9002", AccountID: id, Enabled: true, Priority: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -435,8 +439,8 @@ func TestL4ModelAndProxyFailover(t *testing.T) {
 	if _, err := s.Solve(ctx, provider.ChallengeRequest{Type: provider.ChallengeUnknown, URL: "https://site.test"}); err != nil {
 		t.Fatal(err)
 	}
-	if len(factory.opens) != 2 || factory.opens[0].Proxy.URL == factory.opens[1].Proxy.URL {
-		t.Fatal("代理未切换")
+	if len(factory.opens) != 2 || factory.opens[0].Proxy == nil || factory.opens[1].Proxy == nil || factory.opens[0].Proxy.URL != "http://127.0.0.1:9001" || factory.opens[1].Proxy.URL != "http://127.0.0.1:9002" {
+		t.Fatalf("代理未按账号绑定切换: %+v", factory.opens)
 	}
 	first, err := store.GetProxy(ctx, firstID)
 	if err != nil || first.FailureCount != 1 {

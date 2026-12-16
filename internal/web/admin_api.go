@@ -131,7 +131,7 @@ type proxyInput struct {
 	URL       string `json:"url"`
 	Username  string `json:"username"`
 	Password  string `json:"password"`
-	AccountID int64  `json:"account_id"`
+	AccountID *int64 `json:"account_id,omitempty"`
 	Priority  int    `json:"priority"`
 	Enabled   *bool  `json:"enabled"`
 }
@@ -141,7 +141,11 @@ func (in proxyInput) record(id int64) storage.Proxy {
 	if in.Enabled != nil {
 		enabled = *in.Enabled
 	}
-	return storage.Proxy{ID: id, Name: in.Name, URL: in.URL, Username: in.Username, Password: in.Password, AccountID: in.AccountID, Priority: in.Priority, Enabled: enabled, Healthy: true}
+	var accountID int64
+	if in.AccountID != nil {
+		accountID = *in.AccountID
+	}
+	return storage.Proxy{ID: id, Name: in.Name, URL: in.URL, Username: in.Username, Password: in.Password, AccountID: accountID, Priority: in.Priority, Enabled: enabled, Healthy: true}
 }
 
 func (s *Server) listProxies(w http.ResponseWriter, r *http.Request) {
@@ -210,6 +214,10 @@ func (s *Server) updateProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	if input.URL == "" {
 		input.URL = current.URL
+	}
+	if input.AccountID == nil {
+		accountID := current.AccountID
+		input.AccountID = &accountID
 	}
 	if input.Enabled == nil {
 		value := current.Enabled

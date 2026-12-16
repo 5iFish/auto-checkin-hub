@@ -55,7 +55,7 @@ func TestMissingMainDocumentStopsJob(t *testing.T) {
 	id := addTestAccount(t, store)
 	// A missing page should consume neither another proxy nor another job attempt.
 	for _, name := range []string{"first", "second"} {
-		if _, err := store.CreateProxy(ctx, storage.Proxy{Name: name, URL: "http://" + name + ".test:8080", Enabled: true, Healthy: true}); err != nil {
+		if _, err := store.CreateProxy(ctx, storage.Proxy{Name: name, URL: "http://" + name + ".test:8080", AccountID: id, Enabled: true, Healthy: true}); err != nil {
 			t.Fatal(err)
 		}
 	}

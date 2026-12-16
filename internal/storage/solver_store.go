@@ -251,7 +251,7 @@ type Proxy struct {
 	URL          string `json:"url"`
 	Username     string `json:"-"`
 	Password     string `json:"-"`
-	AccountID    int64  `json:"account_id,omitempty"` // zero means default
+	AccountID    int64  `json:"account_id,omitempty"` // legacy per-account binding; zero means unbound (never global)
 	Priority     int    `json:"priority"`
 	Enabled      bool   `json:"enabled"`
 	Healthy      bool   `json:"healthy"`
@@ -392,7 +392,14 @@ func (s *Store) AccountProxy(ctx context.Context, accountID int64) (Proxy, bool,
 	return proxy, true, nil
 }
 
+// SelectProxy returns a healthy proxy explicitly bound to accountID (via
+// accounts.proxy_id or legacy proxies.account_id > 0). Unbound proxies
+// (AccountID == 0) never apply globally; accounts with no explicit proxy
+// binding return sql.ErrNoRows so callers connect directly.
 func (s *Store) SelectProxy(ctx context.Context, accountID int64) (Proxy, error) {
+	if accountID <= 0 {
+		return Proxy{}, sql.ErrNoRows
+	}
 	if proxy, bound, err := s.AccountProxy(ctx, accountID); err != nil {
 		return Proxy{}, err
 	} else if bound {
@@ -405,15 +412,26 @@ func (s *Store) SelectProxy(ctx context.Context, accountID int64) (Proxy, error)
 	if err != nil {
 		return Proxy{}, err
 	}
+	hasUnhealthy := false
+	hasDisabled := false
 	for _, p := range proxies {
-		if p.AccountID == accountID && p.Enabled && p.Healthy {
+		if p.AccountID != accountID {
+			continue
+		}
+		if !p.Enabled {
+			hasDisabled = true
+			continue
+		}
+		if p.Healthy {
 			return p, nil
 		}
+		hasUnhealthy = true
 	}
-	for _, p := range proxies {
-		if p.AccountID == 0 && p.Enabled && p.Healthy {
-			return p, nil
-		}
+	if hasUnhealthy {
+		return Proxy{}, errors.New("bound proxy is unhealthy")
+	}
+	if hasDisabled {
+		return Proxy{}, errors.New("bound proxy is disabled")
 	}
 	return Proxy{}, sql.ErrNoRows
 }
@@ -513,6 +531,9 @@ func normalizeProxy(proxy Proxy) (Proxy, error) {
 		parsed.User = nil
 	}
 	proxy.URL = parsed.String()
+	if proxy.AccountID < 0 {
+		return Proxy{}, errors.New("proxy account_id must not be negative")
+	}
 	if proxy.FailureCount < 0 {
 		return Proxy{}, errors.New("proxy failure count must not be negative")
 	}

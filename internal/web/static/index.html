@@ -115,7 +115,7 @@
     </section>
     <section id="proxies-panel" class="tab-panel" hidden>
       <div class="section-heading"><div><p class="eyebrow">NETWORK</p><h2>代理池配置</h2></div><button class="button button-primary" data-add="proxies" type="button">添加代理</button></div>
-      <p class="lead">支持 HTTP / HTTPS / SOCKS5（含用户名密码认证）。在账号编辑页为每个公益站绑定专属代理后，该账号的探测、余额/用量/模型刷新、签到、OAuth 回放与浏览器过检均强制走该代理；连续三次连接失败标记不健康，可编辑保存后恢复。</p>
+      <p class="lead">支持 HTTP / HTTPS / SOCKS5（含用户名密码认证）。代理不会全局生效，仅对在账号编辑页显式绑定的账号生效；未绑定代理的账号一律直连。已绑定账号的探测、余额/用量/模型刷新、签到、OAuth 回放与浏览器过检均强制走该代理，代理停用或不健康时报错并禁止静默直连；连续三次连接失败标记不健康，可编辑保存后恢复。</p>
       <p class="form-message" id="proxies-message" role="status"></p><div id="proxies-list" class="accounts-list"></div>
     </section>
     <section id="notify-panel" class="tab-panel" hidden>
@@ -171,7 +171,7 @@
             <details class="advanced-panel field-wide" id="site-options">
               <summary>专属代理与浏览器设置</summary>
               <div class="editor-grid">
-                <label class="field field-wide"><span>专属代理（留空直连）</span><select name="proxy_id"><option value="">直连（不使用代理）</option></select></label>
+                <label class="field field-wide"><span>专属代理（留空直连，不会全局生效）</span><select name="proxy_id"><option value="">直连（不使用代理）</option></select></label>
                 <label class="field"><span>浏览器会话 Token 存储键（可选）</span><input name="browser_token_storage_key" placeholder="例如 access_token，仅按站点实际配置"></label>
                 <label class="field"><span>过检成功选择器（可选）</span><input name="challenge_success_selector" placeholder="例如 [data-user-profile]"></label>
               </div>
