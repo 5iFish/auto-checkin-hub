@@ -598,6 +598,7 @@ func (s *rodSession) Observe(ctx context.Context, goal Goal) (State, error) {
 	if looksLikeWAFInterstitial(inspected.Title, inspected.BodySnippet) {
 		state.Challenge = true
 	}
+	state.PageObserved = isPageObserved(state)
 	if goal.Kind == "oauth" {
 		state.Completed = false
 	}
@@ -622,11 +623,9 @@ func (s *rodSession) Observe(ctx context.Context, goal Goal) (State, error) {
 			state.NetworkEvidence = netEv
 		}
 	}
-	if goal.Kind == "waf" && goal.SuccessSelector == "" {
-		state.Completed = isWAFPassiveComplete(state, inspected.Title, inspected.BodySnippet)
-	}
-	if goal.Kind == "turnstile" && state.Token != "" {
-		state.Completed = true
+	if goal.Kind == "waf" || goal.Kind == "turnstile" {
+		// A page observation or a challenge token does not confirm business success.
+		state.Completed = false
 	}
 	if state.Completed && goal.SessionTokenKey != "" && AllowedURL(state.URL, []string{goal.SessionOrigin}) {
 		// 只读取本地明确配置的单个存储键，绝不把 localStorage 或 Token 发送给模型。
@@ -667,21 +666,9 @@ func looksLikeWAFInterstitial(title, bodySnippet string) bool {
 	return false
 }
 
-func isWAFPassiveComplete(state State, title, bodySnippet string) bool {
-	if state.DocumentStatus < 200 || state.DocumentStatus >= 300 {
-		return false
-	}
-	if !state.Ready || state.Challenge || state.LoginRequired || state.TOTPRequired {
-		return false
-	}
-	if looksLikeWAFInterstitial(title, bodySnippet) {
-		return false
-	}
-	// An empty 200 document (e.g., JS WAF bootstrap stub) is not proof of WAF clearance.
-	if strings.TrimSpace(title) == "" && strings.TrimSpace(bodySnippet) == "" {
-		return false
-	}
-	return true
+func isPageObserved(state State) bool {
+	return state.Ready && state.DocumentStatus >= 200 && state.DocumentStatus < 300 &&
+		!state.Challenge && !state.LoginRequired && !state.TOTPRequired
 }
 
 func ParseMarks(data []byte) ([]llm.ElementMark, error) {

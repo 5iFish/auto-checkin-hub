@@ -87,6 +87,7 @@ type DOMSnapshot struct {
 type State struct {
 	URL             string
 	Ready           bool
+	PageObserved    bool
 	Challenge       bool
 	LoginRequired   bool
 	TOTPRequired    bool

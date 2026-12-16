@@ -146,7 +146,7 @@ func TestRunnerCapsRetriesOnSolverTimeout(t *testing.T) {
 	var solverCalls atomic.Int32
 	p := fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
 		providerCalls.Add(1)
-		return provider.CheckInResult{}, testChallenge{}
+		return provider.CheckInResult{}, typedTestChallenge{typeOf: provider.ChallengeOAuth}
 	}}
 	timeoutSolver := failingClassifiedSolver{err: context.DeadlineExceeded}
 	countingSolver := solverFunc(func(ctx context.Context, req provider.ChallengeRequest) (provider.ChallengeSolution, error) {
@@ -179,6 +179,109 @@ func TestRunnerCapsRetriesOnSolverTimeout(t *testing.T) {
 	acc, err := store.GetAccount(context.Background(), id)
 	if err != nil || acc.Status != "failed" {
 		t.Fatalf("expected failed account status in DB, got acc=%+v err=%v", acc, err)
+	}
+}
+
+type typedTestChallenge struct {
+	typeOf provider.ChallengeType
+}
+
+func (typedTestChallenge) Error() string     { return "interactive challenge required" }
+func (typedTestChallenge) Is(err error) bool { return err == provider.ErrChallengeRequired }
+func (e typedTestChallenge) ChallengeRequest() provider.ChallengeRequest {
+	return provider.ChallengeRequest{Site: provider.SiteNewAPI, Type: e.typeOf, URL: "https://site.test/checkin"}
+}
+
+func TestRunnerWAFChallengeIsPersistedPendingManual(t *testing.T) {
+	store := testEngineStore(t)
+	id := addTestAccount(t, store)
+	var providerCalls, solverCalls atomic.Int32
+	p := fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
+		providerCalls.Add(1)
+		return provider.CheckInResult{}, typedTestChallenge{typeOf: provider.ChallengeWAF}
+	}}
+	solver := solverFunc(func(context.Context, provider.ChallengeRequest) (provider.ChallengeSolution, error) {
+		solverCalls.Add(1)
+		return provider.ChallengeSolution{}, provider.ErrManualVerificationRequired
+	})
+	r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{ChallengeSolver: solver, Sleeper: noSleep, Random: noRandom})
+	defer r.Close()
+
+	job, err := r.Enqueue(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := awaitJob(t, r, job.ID)
+	if finished.Status != JobNeedsChallenge || providerCalls.Load() != 1 || solverCalls.Load() != 1 {
+		t.Fatalf("interactive WAF challenge should stop after one manual-verification result, job=%+v provider_calls=%d solver_calls=%d", finished, providerCalls.Load(), solverCalls.Load())
+	}
+	if !strings.Contains(finished.Error, "人工") || !strings.Contains(finished.Error, "未确认") {
+		t.Fatalf("job status must say manual verification is pending and check-in unconfirmed, got %q", finished.Error)
+	}
+	account, err := store.GetAccount(context.Background(), id)
+	if err != nil || account.Status != "challenge_required" || !strings.Contains(account.LastError, "未确认") {
+		t.Fatalf("account state must remain pending manual verification, account=%+v err=%v", account, err)
+	}
+	logs, err := store.ListCheckInLogs(context.Background(), id, time.Time{})
+	if err != nil || len(logs) != 1 || logs[0].Status != "challenge_required" || logs[0].Outcome != string(provider.CheckInOutcomeUnknown) || logs[0].EvidenceLevel != "none" || !strings.Contains(logs[0].Message, "未确认") {
+		t.Fatalf("expected unconfirmed pending record, logs=%+v err=%v", logs, err)
+	}
+	traces, err := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
+	if err != nil || len(traces) != 1 || traces[0].Status != "manual_verification_required" || traces[0].ChallengeType != string(provider.ChallengeWAF) {
+		t.Fatalf("expected manual verification audit trace, traces=%+v err=%v", traces, err)
+	}
+}
+
+func TestRunnerDoesNotSolveChallengeWhenNoProviderRetryRemains(t *testing.T) {
+	store := testEngineStore(t)
+	id := addTestAccount(t, store)
+	var providerCalls, solverCalls atomic.Int32
+	p := fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
+		call := providerCalls.Add(1)
+		if call <= maxRetries {
+			return provider.CheckInResult{}, errors.New("temporary upstream failure")
+		}
+		return provider.CheckInResult{}, typedTestChallenge{typeOf: provider.ChallengeOAuth}
+	}}
+	solver := solverFunc(func(context.Context, provider.ChallengeRequest) (provider.ChallengeSolution, error) {
+		solverCalls.Add(1)
+		return provider.ChallengeSolution{Code: "unused"}, nil
+	})
+	r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{ChallengeSolver: solver, Sleeper: noSleep, Random: noRandom})
+	defer r.Close()
+
+	job, err := r.Enqueue(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := awaitJob(t, r, job.ID)
+	if finished.Status != JobNeedsChallenge || providerCalls.Load() != maxRetries+1 || solverCalls.Load() != 0 {
+		t.Fatalf("must not spend a solver action without a remaining provider retry, job=%+v provider_calls=%d solver_calls=%d", finished, providerCalls.Load(), solverCalls.Load())
+	}
+}
+
+func TestRunnerDoesNotRepeatSolverAfterProviderRepeatsChallenge(t *testing.T) {
+	store := testEngineStore(t)
+	id := addTestAccount(t, store)
+	var providerCalls, solverCalls atomic.Int32
+	p := fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
+		providerCalls.Add(1)
+		return provider.CheckInResult{}, typedTestChallenge{typeOf: provider.ChallengeOAuth}
+	}}
+	solver := solverFunc(func(context.Context, provider.ChallengeRequest) (provider.ChallengeSolution, error) {
+		solverCalls.Add(1)
+		return provider.ChallengeSolution{Code: "one-use"}, nil
+	})
+	r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{ChallengeSolver: solver, Sleeper: noSleep, Random: noRandom})
+	defer r.Close()
+
+	job, err := r.Enqueue(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := awaitJob(t, r, job.ID)
+	if finished.Status != JobNeedsChallenge || providerCalls.Load() != 2 || solverCalls.Load() != 1 {
+		t.Fatalf("a repeated challenge after one solution must stop for manual verification, job=%+v provider_calls=%d solver_calls=%d", finished, providerCalls.Load(), solverCalls.Load())
 	}
 }
 

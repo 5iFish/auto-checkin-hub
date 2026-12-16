@@ -103,6 +103,8 @@ type Runner struct {
 	closed          bool
 }
 
+const manualVerificationMessage = "网站交互验证待人工处理，签到结果尚未确认"
+
 func NewRunner(store *storage.Store, registry *provider.Registry, options RunnerOptions) *Runner {
 	sleep := options.Sleeper
 	if sleep == nil {
@@ -312,7 +314,10 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 	}
 	var lastErr error
 	var lastCategory string
+	var lastSolverErr error
+	var lastSolverCategory string
 	timeoutRetries := 0
+	challengeSolved := false
 	for retry := 0; retry <= maxRetries; retry++ {
 		r.updateJob(jobID, func(j *Job) { j.Attempts = retry + 1 })
 		attemptStart := time.Now()
@@ -359,7 +364,8 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 			}
 			quotaBefore := result.QuotaBefore
 			quotaAfter := result.QuotaAfter
-			if outcome == provider.CheckInOutcomeSucceeded || outcome == provider.CheckInOutcomeAlreadyCheckedIn {
+			canRefreshUsage := account.CheckInMode != "browser_action" || account.AuthMode == "token" || account.AuthMode == "oauth" || len(creds["cookie"]) > 0
+			if (outcome == provider.CheckInOutcomeSucceeded || outcome == provider.CheckInOutcomeAlreadyCheckedIn) && canRefreshUsage {
 				refreshedProfile, refreshErr := r.refreshUsageCacheAfterCheckIn(ctx, account, p, session)
 				if refreshErr != nil {
 					log.Printf("post-checkin usage refresh failed for account %d (%s): %v", account.ID, account.Name, redactMessage(refreshErr.Error(), creds))
@@ -429,51 +435,55 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 		lastCategory = classifyErrorLabel(runErr)
 		timedOut := isTimeoutError(runErr)
 		if errors.Is(runErr, provider.ErrChallengeRequired) {
-			if r.solver == nil {
-				saveCtx, saveCancel := r.terminalContext()
-				if err := r.store.SaveCheckInRecord(saveCtx, account.ID, storage.CheckInRecord{
-					AttemptedPlanAt: attemptedPlan,
-					Status:          "challenge_required",
-					Outcome:         "challenge_required",
-					Message:         "interactive challenge required",
-					CheckedInAt:     r.now().UTC(),
-				}); err != nil {
-					log.Printf("checkin job=%s account=%d persist challenge_required log failed: %v", jobID, account.ID, err)
-					if statusErr := r.store.SetAccountStatus(saveCtx, account.ID, "challenge_required", "interactive challenge required"); statusErr != nil {
-						log.Printf("checkin job=%s account=%d persist challenge_required status failed: %v", jobID, account.ID, statusErr)
-					}
-				}
-				r.notifyAlert(saveCtx, account, "interactive challenge required")
-				saveCancel()
-				log.Printf("checkin done job=%s account=%d status=%s attempts=%d duration_ms=%d", jobID, account.ID, JobNeedsChallenge, retry+1, time.Since(wallStart).Milliseconds())
-				r.finish(jobID, JobNeedsChallenge, "", "interactive challenge required")
+			if challengeErr == nil {
+				r.finishManualVerification(jobID, account, attemptedPlan, retry+1, provider.ChallengeRequest{}, lastCategory, wallStart)
 				return
 			}
-			if challengeErr != nil {
-				solveStart := time.Now()
-				solution, solveErr := r.solver.Solve(ctx, challenge)
-				if solveErr != nil {
-					timedOut = timedOut || isTimeoutError(solveErr)
-					lastCategory = classifyErrorLabel(solveErr)
-					log.Printf("checkin solve_failed job=%s account=%d attempt=%d duration_ms=%d category=%s", jobID, account.ID, retry+1, time.Since(solveStart).Milliseconds(), lastCategory)
-					lastErr = errors.New(summarizeSolveError(solveErr))
-					var permanent interface{ NonRetryable() bool }
-					if errors.As(solveErr, &permanent) && permanent.NonRetryable() {
-						break
-					}
-				} else {
-					log.Printf("checkin solve_ok job=%s account=%d attempt=%d duration_ms=%d outcome=%s evidence=%s", jobID, account.ID, retry+1, time.Since(solveStart).Milliseconds(), solution.ActionOutcome, solution.EvidenceLevel)
-					if err := snapshot.Reload(ctx); err != nil {
-						r.fail(jobID, account.ID, errors.New("failed to reload browser credentials"), attemptedPlan)
-						return
-					}
-					ctx = provider.ContextWithChallenge(ctx, solution)
-					if retry < maxRetries {
-						continue
-					}
+			if challengeSolved {
+				r.finishManualVerification(jobID, account, attemptedPlan, retry+1, challenge, lastCategory, wallStart)
+				return
+			}
+			if retry == maxRetries {
+				if challenge.Type == provider.ChallengeWAF || challenge.Type == provider.ChallengeTurnstile || lastSolverErr == nil {
+					r.finishManualVerification(jobID, account, attemptedPlan, retry+1, challenge, lastCategory, wallStart)
+					return
+				}
+				lastErr, lastCategory = lastSolverErr, lastSolverCategory
+				break
+			}
+			if r.solver == nil {
+				r.finishManualVerification(jobID, account, attemptedPlan, retry+1, challenge, lastCategory, wallStart)
+				return
+			}
+			solveStart := time.Now()
+			solution, solveErr := r.solver.Solve(ctx, challenge)
+			if solveErr != nil {
+				timedOut = timedOut || isTimeoutError(solveErr)
+				if errors.Is(solveErr, provider.ErrManualVerificationRequired) {
+					r.finishManualVerification(jobID, account, attemptedPlan, retry+1, challenge, lastCategory, wallStart)
+					return
+				}
+				lastCategory = classifyErrorLabel(solveErr)
+				lastSolverErr, lastSolverCategory = errors.New(summarizeSolveError(solveErr)), lastCategory
+				log.Printf("checkin solve_failed job=%s account=%d attempt=%d duration_ms=%d category=%s", jobID, account.ID, retry+1, time.Since(solveStart).Milliseconds(), lastCategory)
+				lastErr = lastSolverErr
+				var permanent interface{ NonRetryable() bool }
+				if errors.As(solveErr, &permanent) && permanent.NonRetryable() {
+					break
 				}
 			} else {
-				lastErr = errors.New("provider returned an unsupported challenge")
+				challengeSolved = true
+				if solution.ActionOutcome == "" && solution.EvidenceLevel == provider.EvidenceNone {
+					log.Printf("checkin page_observed job=%s account=%d attempt=%d duration_ms=%d business_confirmation=pending evidence=none", jobID, account.ID, retry+1, time.Since(solveStart).Milliseconds())
+				} else {
+					log.Printf("checkin solve_ok job=%s account=%d attempt=%d duration_ms=%d outcome=%s evidence=%s", jobID, account.ID, retry+1, time.Since(solveStart).Milliseconds(), solution.ActionOutcome, solution.EvidenceLevel)
+				}
+				if err := snapshot.Reload(ctx); err != nil {
+					r.fail(jobID, account.ID, errors.New("failed to reload browser credentials"), attemptedPlan)
+					return
+				}
+				ctx = provider.ContextWithChallenge(ctx, solution)
+				continue
 			}
 		} else {
 			log.Printf("checkin attempt_failed job=%s account=%d attempt=%d duration_ms=%d category=%s", jobID, account.ID, retry+1, time.Since(attemptStart).Milliseconds(), lastCategory)
@@ -526,6 +536,55 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 	saveCancel()
 	log.Printf("checkin done job=%s account=%d status=%s duration_ms=%d category=%s", jobID, account.ID, JobFailed, time.Since(wallStart).Milliseconds(), lastCategory)
 	r.finish(jobID, JobFailed, "", message)
+}
+
+func (r *Runner) finishManualVerification(jobID string, account storage.Account, attemptedPlan *time.Time, attempts int, challenge provider.ChallengeRequest, errorCategory string, wallStart time.Time) {
+	challengeType := strings.TrimSpace(string(challenge.Type))
+	if challengeType == "" {
+		challengeType = string(provider.ChallengeUnknown)
+	}
+	if errorCategory == "" {
+		errorCategory = "challenge_required"
+	}
+	saveCtx, saveCancel := r.terminalContext()
+	defer saveCancel()
+	if _, err := r.store.SaveChallengeTrace(saveCtx, storage.ChallengeTrace{
+		AccountID:     account.ID,
+		ChallengeType: challengeType,
+		Status:        "manual_verification_required",
+		Metadata: map[string]any{
+			"phase":                 "interaction",
+			"business_confirmation": "pending_manual_verification",
+			"error_category":        errorCategory,
+			"outcome":               string(provider.CheckInOutcomeUnknown),
+			"evidence_level":        string(provider.EvidenceNone),
+			"attempts":              attempts,
+		},
+		CreatedAt: r.now().UTC(),
+	}); err != nil {
+		log.Printf("checkin job=%s account=%d persist manual-verification trace failed: %v", jobID, account.ID, err)
+	}
+	if err := r.store.SaveCheckInRecord(saveCtx, account.ID, storage.CheckInRecord{
+		AttemptedPlanAt: attemptedPlan,
+		Status:          string(JobNeedsChallenge),
+		Outcome:         string(provider.CheckInOutcomeUnknown),
+		Message:         manualVerificationMessage,
+		EvidenceLevel:   string(provider.EvidenceNone),
+		CheckedInAt:     r.now().UTC(),
+	}); err != nil {
+		log.Printf("checkin job=%s account=%d persist challenge_required log failed: %v", jobID, account.ID, err)
+		if statusErr := r.store.SetAccountStatus(saveCtx, account.ID, string(JobNeedsChallenge), manualVerificationMessage); statusErr != nil {
+			log.Printf("checkin job=%s account=%d fallback set challenge_required status failed: %v", jobID, account.ID, statusErr)
+		}
+	}
+	r.notifyAlert(saveCtx, account, manualVerificationMessage)
+	r.updateJob(jobID, func(j *Job) {
+		j.Outcome = provider.CheckInOutcomeUnknown
+		j.EvidenceLevel = provider.EvidenceNone
+		j.EvidenceSummary = "business check-in confirmation is pending manual verification"
+	})
+	log.Printf("checkin pending_manual_verification job=%s account=%d challenge_type=%s source_error_category=%s attempts=%d duration_ms=%d business_confirmation=pending evidence=none", jobID, account.ID, challengeType, errorCategory, attempts, time.Since(wallStart).Milliseconds())
+	r.finish(jobID, JobNeedsChallenge, "", manualVerificationMessage)
 }
 
 // refreshUsageCacheAfterCheckIn performs a lightweight Profile + Usage refresh

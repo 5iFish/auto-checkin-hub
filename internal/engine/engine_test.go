@@ -161,7 +161,7 @@ func TestRunnerHandsChallengeToSolverAndRecordsWithoutSolver(t *testing.T) {
 	p := fakeProvider{run: func(ctx context.Context, _ provider.Session) (provider.CheckInResult, error) {
 		solution, ok := provider.ChallengeFromContext(ctx)
 		if !ok {
-			return provider.CheckInResult{}, testChallenge{}
+			return provider.CheckInResult{}, typedTestChallenge{typeOf: provider.ChallengeOAuth}
 		}
 		if solution.Token != "solved-token" {
 			t.Errorf("wrong solution: %+v", solution)
@@ -252,7 +252,7 @@ func TestRunnerPreservesSanitizedSolverErrorSummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
-		return provider.CheckInResult{}, testChallenge{}
+		return provider.CheckInResult{}, typedTestChallenge{typeOf: provider.ChallengeOAuth}
 	}}
 	s := failingClassifiedSolver{err: classifiedTestErr{category: "vlm_max_tokens_exhausted", msg: "视觉模型输出被 max_tokens 截断"}}
 	r := newTestRunner(store, p, s)

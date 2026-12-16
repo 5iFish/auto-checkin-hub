@@ -9,8 +9,8 @@
 1. **控制台 / HTTP API**：独立管理员 Bearer 鉴权；站点账号与管理员身份完全分离。
 2. **Account Service / Scheduler → Runner**：每日排程、抖动、重启补查、单账号任务去重、全局请求间隔；最多 3 次重试。
 3. **NewAPI / Sub2API Provider**：优先 HTTP，自动刷新 Token、查询余额/订阅/模型/健康度，执行 API 或登录签到。
-4. **ChallengeSolver**：HTTP 返回挑战后，使用可信账号 ID 从 Vault 恢复 Cookie/Profile；本地登录和 TOTP → 被动等待 → 脱敏截图 VLM 决策 → 代理容错。模型 `done` 不算成功，必须由页面/网络证据确认。
-5. **Vault CAS → Provider 重试**：先保存 HTTP 轮换态，再保存浏览器 Cookie/Token，重新加载版本后继续签到；并发修改不会被旧结果覆盖。OAuth code 在浏览器回调请求发出前截获，由 Provider 兑换，避免二次消费。
+4. **ChallengeSolver**：HTTP 返回挑战后，使用可信账号 ID 从 Vault 恢复授权配置。WAF 或 Turnstile 交互验证只做被动观察并转为待人工处理，不自动解题或提取挑战会话凭据。普通登录流程仍可使用本地登录和 TOTP。页面观察、待交互、业务确认分别记录，页面可见或 HTTP 200 不代表签到成功。
+5. **Vault CAS → Provider 重试**：保存 HTTP 轮换态并重新加载版本后继续签到；并发修改不会被旧结果覆盖。浏览器签到只依据站点网络或 DOM 业务结果确认成功或已签，缺少业务确认时保留待确认状态。OAuth code 在浏览器回调请求发出前截获，由 Provider 兑换，避免二次消费。
 6. **通知 / 审计**：批次结束发送成功/已签/失败与奖励明细，重试耗尽发告警；轨迹加密截图默认关闭，启动及每天清理 7 天前记录。
 
 `internal/` 按 `account`、`engine`、`provider`、`solver`、`browser`、`llm`、`notify`、`storage`、`auth`、`web` 分层。测试使用本地 Mock HTTP/浏览器，不会自动调用真实第三方站点或付费模型。

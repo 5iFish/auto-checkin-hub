@@ -115,6 +115,60 @@ func (e *ClassifiedError) ErrorCategory() string {
 	return e.Category
 }
 
+func (e *ClassifiedError) Unwrap() error {
+	if e != nil && e.Category == "manual_verification_required" {
+		return provider.ErrManualVerificationRequired
+	}
+	return nil
+}
+
+func hasVerifiedCheckInEvidence(state browser.State) bool {
+	if state.Outcome != provider.CheckInOutcomeSucceeded && state.Outcome != provider.CheckInOutcomeAlreadyCheckedIn {
+		return false
+	}
+	return state.EvidenceLevel == provider.EvidenceNetwork || state.EvidenceLevel == provider.EvidenceDOMState
+}
+
+func isSecurityChallengeGoal(kind string) bool {
+	return kind == string(provider.ChallengeWAF) || kind == string(provider.ChallengeTurnstile)
+}
+
+func pageObserved(state browser.State) bool {
+	return state.PageObserved || (state.Ready && state.DocumentStatus >= http.StatusOK && state.DocumentStatus < http.StatusMultipleChoices &&
+		!state.Challenge && !state.LoginRequired && !state.TOTPRequired)
+}
+
+func pageObservationTraceExtra(state browser.State) map[string]any {
+	return map[string]any{
+		"phase":                 "page_observation",
+		"http_status":           state.DocumentStatus,
+		"business_confirmation": "pending",
+		"outcome":               string(provider.CheckInOutcomeUnknown),
+		"evidence_level":        string(provider.EvidenceNone),
+	}
+}
+
+func (s *Solver) manualVerificationRequired(ctx context.Context, request provider.ChallengeRequest, a Access, round, step int, phase string) error {
+	failure := &ClassifiedError{
+		Category:  "manual_verification_required",
+		Message:   "网站交互验证待人工处理，签到结果尚未确认",
+		permanent: true,
+	}
+	extra := map[string]any{
+		"phase":                 phase,
+		"challenge_type":        string(request.Type),
+		"error_category":        failure.Category,
+		"business_confirmation": "pending_manual_verification",
+		"outcome":               string(provider.CheckInOutcomeUnknown),
+		"evidence_level":        string(provider.EvidenceNone),
+	}
+	log.Printf("solver manual_verification_required account=%d goal=%s round=%d step=%d phase=%s challenge_type=%s business_confirmation=pending", a.AccountID, visualCategory(a.Goal.Kind), round, step, phase, request.Type)
+	if err := s.trace(ctx, request, a, round, step, "challenge", "manual_verification_required", "", s.options.Now(), nil, nil, extra); err != nil {
+		return errors.Join(failure, err)
+	}
+	return failure
+}
+
 // ErrorSummary returns a concise, sanitized description of a solver failure.
 func ErrorSummary(err error) string {
 	if err == nil {
@@ -453,6 +507,9 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		}
 		return failure
 	}
+	manualVerification := func(step int, phase string) error {
+		return s.manualVerificationRequired(ctx, request, a, round, step, phase)
+	}
 	// L2：只使用本地观测和等待，不调用视觉模型；检测到 Turnstile/Cloudflare 质询时适当延长被动等待。
 	// 对 browser_action 进行有界 SPA 稳定探测（最多 3 次，约 2-3s），等待前端路由从 /dashboard 跳到 /login 或挂载稳定，
 	// 避免第 0 轮即退入 Step 1 在过渡页白耗一轮 VLM 推理与失效点击。
@@ -465,18 +522,32 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	}
 	var prevBrowserActionURL string
 	browserActionStableCount := 0
+	var lastPassiveState browser.State
+	var lastPassiveErr error
 	for i := 0; i < passiveLimit; i++ {
 		state, err := session.Observe(ctx, a.Goal)
 		if err != nil {
+			lastPassiveErr = err
 			if ctx.Err() != nil {
 				return Result{}, ctx.Err()
 			}
 			break
 		}
+		if isSecurityChallengeGoal(a.Goal.Kind) {
+			state.Completed = false
+			state.Token = ""
+		}
 		if err := checkDocument(state, "passive", 0); err != nil {
 			return Result{}, err
 		}
+		lastPassiveState = state
+		if state.Challenge {
+			return Result{}, manualVerification(0, "passive_observation")
+		}
 		if state.Completed {
+			if a.Goal.Kind == "browser_action" && !hasVerifiedCheckInEvidence(state) {
+				continue
+			}
 			if err := s.trace(ctx, request, a, round, 0, "passive", "done", "", start, nil, nil, nil); err != nil {
 				return Result{}, err
 			}
@@ -511,8 +582,34 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			}
 		}
 	}
-	if err := s.trace(ctx, request, a, round, 0, "passive", "pending", "", start, nil, nil, nil); err != nil {
+	if isSecurityChallengeGoal(a.Goal.Kind) && !lastPassiveState.LoginRequired && !lastPassiveState.TOTPRequired {
+		if pageObserved(lastPassiveState) {
+			extra := pageObservationTraceExtra(lastPassiveState)
+			if err := s.trace(ctx, request, a, round, 0, "passive", "page_observed", "", s.options.Now(), nil, nil, extra); err != nil {
+				return Result{}, err
+			}
+			return s.collectPageObservation(ctx, request, a, lastPassiveState)
+		}
+		if lastPassiveErr != nil {
+			return Result{}, lastPassiveErr
+		}
+		return Result{}, manualVerification(0, "page_observation")
+	}
+	passiveStatus := "pending_interaction"
+	passiveExtra := map[string]any{
+		"phase":                 "page_observation",
+		"business_confirmation": "pending",
+		"outcome":               string(provider.CheckInOutcomeUnknown),
+		"evidence_level":        string(provider.EvidenceNone),
+	}
+	if pageObserved(lastPassiveState) {
+		passiveStatus = "page_observed"
+	}
+	if err := s.trace(ctx, request, a, round, 0, "passive", passiveStatus, "", start, nil, nil, passiveExtra); err != nil {
 		return Result{}, err
+	}
+	if pageObserved(lastPassiveState) {
+		log.Printf("solver page_observed account=%d goal=%s round=%d phase=page_observation http_status=%d business_confirmation=pending", a.AccountID, visualCategory(a.Goal.Kind), round, lastPassiveState.DocumentStatus)
 	}
 	loginAttempts := map[string]int{}
 	modelOffset := 0
@@ -540,15 +637,26 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			}
 			continue
 		}
+		if isSecurityChallengeGoal(a.Goal.Kind) {
+			state.Completed = false
+			state.Token = ""
+		}
 		if err := checkDocument(state, "observe", step); err != nil {
 			return Result{}, err
 		}
+		if state.Challenge {
+			return Result{}, manualVerification(step, "step_observation")
+		}
 		if state.Completed {
-			extra := evidenceTraceExtra(state, "")
-			if err := s.trace(ctx, request, a, round, step, "observe", "done", "", start, nil, nil, extra); err != nil {
-				return Result{}, err
+			if a.Goal.Kind == "browser_action" && !hasVerifiedCheckInEvidence(state) {
+				// The page is observable, but no site check-in result was confirmed.
+			} else {
+				extra := evidenceTraceExtra(state, "")
+				if err := s.trace(ctx, request, a, round, step, "observe", "done", "", start, nil, nil, extra); err != nil {
+					return Result{}, err
+				}
+				return s.collect(ctx, session, request, a, state, actionExecuted)
 			}
-			return s.collect(ctx, session, request, a, state, actionExecuted)
 		}
 		if !browser.AllowedURL(state.URL, a.AllowedOrigins) {
 			return Result{}, errors.New("页面跳转超出授权来源")
@@ -649,6 +757,16 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			actionExecuted, domAction = false, false
 			consecutiveUnverifiedDone = 0
 			continue
+		}
+		if isSecurityChallengeGoal(a.Goal.Kind) {
+			if pageObserved(state) {
+				extra := pageObservationTraceExtra(state)
+				if e := s.trace(ctx, request, a, round, step, "observe", "page_observed", "", start, nil, nil, extra); e != nil {
+					return Result{}, e
+				}
+				return s.collectPageObservation(ctx, request, a, state)
+			}
+			return Result{}, manualVerification(step, "page_observation")
 		}
 		if s.options.Vision == nil {
 			return Result{}, errors.New("页面需要视觉模型但未配置")
@@ -822,6 +940,9 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				return Result{}, err
 			}
 			if verifyErr != nil {
+				if errors.Is(verifyErr, provider.ErrManualVerificationRequired) {
+					return Result{}, verifyErr
+				}
 				if classified := classifyFatalAgentBrowserError(verifyErr); classified != nil {
 					return Result{}, classified
 				}
@@ -835,12 +956,13 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			}
 			// 若模型声称 done 但本地 Tier 1 / Tier 2 均未命中，且确实执行过交互动作，
 			// 则交由上层 Provider 结合 Tier 3 额度增量作最终有界裁决（绝不凭模型口头 done 判成功）。
-			if decision.Action == llm.ActionDone && actionExecuted {
+			if actionExecuted {
 				extra := map[string]any{
-					"engine":           engineName,
-					"outcome":          string(provider.CheckInOutcomeUnknown),
-					"evidence_level":   string(provider.EvidenceNone),
-					"evidence_summary": "model reported done without verified network or DOM evidence",
+					"engine":                engineName,
+					"outcome":               string(provider.CheckInOutcomeUnknown),
+					"evidence_level":        string(provider.EvidenceNone),
+					"business_confirmation": "pending",
+					"evidence_summary":      "check-in action executed without immediate network or DOM confirmation",
 				}
 				if e := s.trace(ctx, request, a, round, step, "verify", "unknown", model, s.options.Now(), nil, nil, extra); e != nil {
 					return Result{}, e
@@ -880,6 +1002,9 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			return Result{}, err
 		}
 		if verifyErr != nil {
+			if errors.Is(verifyErr, provider.ErrManualVerificationRequired) {
+				return Result{}, verifyErr
+			}
 			if classified := classifyFatalAgentBrowserError(verifyErr); classified != nil {
 				return Result{}, classified
 			}
@@ -909,13 +1034,20 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		if err := checkDocument(state, "final", s.options.MaxSteps); err != nil {
 			return Result{}, err
 		}
+		if state.Challenge {
+			return Result{}, manualVerification(s.options.MaxSteps, "final_observation")
+		}
 	}
 	if err == nil && state.Completed {
-		extra := evidenceTraceExtra(state, agentbrowser.EngineName)
-		if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "verify", "done", "", s.options.Now(), nil, nil, extra); err != nil {
-			return Result{}, err
+		if a.Goal.Kind == "browser_action" && !hasVerifiedCheckInEvidence(state) {
+			// A visible or ready document remains pending without site evidence.
+		} else {
+			extra := evidenceTraceExtra(state, agentbrowser.EngineName)
+			if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "verify", "done", "", s.options.Now(), nil, nil, extra); err != nil {
+				return Result{}, err
+			}
+			return s.collect(ctx, session, request, a, state, actionExecuted)
 		}
-		return s.collect(ctx, session, request, a, state, actionExecuted)
 	}
 	if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "budget", "exhausted", "", s.options.Now(), nil, nil, map[string]any{"engine": agentbrowser.EngineName}); err != nil {
 		return Result{}, err
@@ -1052,14 +1184,14 @@ func (s *Solver) verifyPageCheckIn(ctx context.Context, session browser.Session,
 		// Let the caller record the navigation failure before evaluating DOM evidence.
 		return state, false, nil
 	}
+	if state.Challenge {
+		return state, false, &ClassifiedError{Category: "manual_verification_required", Message: "网站交互验证待人工处理，签到结果尚未确认", permanent: true}
+	}
 	if state.Completed {
-		if state.Outcome == "" {
-			state.Outcome = provider.CheckInOutcomeSucceeded
+		if hasVerifiedCheckInEvidence(state) {
+			return state, true, nil
 		}
-		if state.EvidenceLevel == "" {
-			state.EvidenceLevel = provider.EvidenceNetwork
-		}
-		return state, true, nil
+		return state, false, nil
 	}
 	if capturer, ok := session.(browser.DOMStateCapturer); ok {
 		afterDOM, domErr := capturer.CaptureDOMState(ctx, a.Goal)
@@ -1076,6 +1208,23 @@ func (s *Solver) verifyPageCheckIn(ctx context.Context, session browser.Session,
 		}
 	}
 	return state, false, nil
+}
+
+func (s *Solver) collectPageObservation(ctx context.Context, request provider.ChallengeRequest, a Access, state browser.State) (Result, error) {
+	if !pageObserved(state) || !browser.AllowedURL(state.URL, a.AllowedOrigins) {
+		return Result{}, errors.New("无有效的授权页面观察")
+	}
+	summary := "page observed; business check-in confirmation pending"
+	result := Result{
+		Solution: provider.ChallengeSolution{
+			Engine:          agentbrowser.EngineName,
+			EvidenceLevel:   provider.EvidenceNone,
+			EvidenceSummary: summary,
+			Cookies:         map[string]string{},
+			ExpiresAt:       request.ExpiresAt,
+		},
+	}
+	return result, nil
 }
 
 func (s *Solver) collectUnknown(ctx context.Context, session browser.Session, request provider.ChallengeRequest, a Access, state browser.State, engine string) (Result, error) {
@@ -1209,6 +1358,9 @@ func (s *Solver) collect(ctx context.Context, session browser.Session, request p
 	if !state.Completed || !browser.AllowedURL(state.URL, a.AllowedOrigins) {
 		return Result{}, errors.New("无可信的授权页面成功证据")
 	}
+	if a.Goal.Kind == "browser_action" && !hasVerifiedCheckInEvidence(state) {
+		return Result{}, errors.New("缺少可信的业务签到确认")
+	}
 	if a.Goal.Kind == "oauth" {
 		current, err := url.Parse(state.URL)
 		expected, expectedErr := url.Parse(a.Goal.CallbackURL)
@@ -1241,9 +1393,6 @@ func (s *Solver) collect(ctx context.Context, session browser.Session, request p
 	result.Solution.Engine = agentbrowser.EngineName
 	if a.Goal.Kind == "browser_action" {
 		outcome := state.Outcome
-		if outcome == "" && state.Completed {
-			outcome = provider.CheckInOutcomeSucceeded
-		}
 		result.Solution.ActionOutcome = outcome
 		result.Solution.EvidenceLevel = state.EvidenceLevel
 		result.Solution.EvidenceSummary = state.EvidenceSummary

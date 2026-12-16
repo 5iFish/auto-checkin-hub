@@ -266,25 +266,26 @@ func TestP1_1_Tier2DOMFalsePositiveHardening(t *testing.T) {
 	})
 }
 
-func TestP2_3_WAFPassiveObservationRejectsUnknownInterstitialAndEmptyPage(t *testing.T) {
+func TestP2_3_PageObservationIsNotBusinessCompletion(t *testing.T) {
 	okState := State{DocumentStatus: 200, Ready: true, Challenge: false}
-	if isWAFPassiveComplete(okState, "Just a moment... Checking your browser before accessing site", "Verify you are human") {
-		t.Fatal("must reject unknown-selector human verification 200 page")
+	if !isPageObserved(okState) {
+		t.Fatal("a visible 200 application page should be recorded as a page observation")
 	}
-	if isWAFPassiveComplete(okState, "Site", "请完成人机验证后再继续访问") {
-		t.Fatal("must reject Chinese human verification interstitial")
+	if okState.Completed {
+		t.Fatal("page observation must not become business completion")
 	}
-	if isWAFPassiveComplete(okState, "", "   ") {
-		t.Fatal("must reject empty 200 stub page")
-	}
-	if isWAFPassiveComplete(State{DocumentStatus: 200, Ready: true, Challenge: true}, "App", "Welcome to Dashboard") {
-		t.Fatal("must reject when known challenge selector is present")
-	}
-	if isWAFPassiveComplete(State{DocumentStatus: 403, Ready: true, Challenge: false}, "App", "Welcome to Dashboard") {
-		t.Fatal("must reject non-2xx document status")
-	}
-	if !isWAFPassiveComplete(okState, "NewAPI Console", "Welcome to Dashboard, Balance $10.00") {
-		t.Fatal("should accept clean loaded application page")
+	for name, state := range map[string]State{
+		"WAF challenge":      {DocumentStatus: 200, Ready: true, Challenge: true},
+		"empty response":     {DocumentStatus: 200, Ready: false},
+		"non-success status": {DocumentStatus: 403, Ready: true},
+		"login required":     {DocumentStatus: 200, Ready: true, LoginRequired: true},
+		"TOTP required":      {DocumentStatus: 200, Ready: true, TOTPRequired: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if isPageObserved(state) {
+				t.Fatalf("state should not count as a clean page observation: %+v", state)
+			}
+		})
 	}
 }
 

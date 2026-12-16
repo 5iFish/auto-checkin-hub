@@ -73,8 +73,8 @@ func TestRetryTransientStepAndTerminalPaths(t *testing.T) {
 			case "missing":
 				vision = nil
 			}
-			s := makeSolver(t, factory, vision, nil, baseAccess(0, "turnstile"), nil)
-			_, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test"})
+			s := makeSolver(t, factory, vision, nil, baseAccess(0, "page_interaction"), nil)
+			_, err := s.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeUnknown, URL: "https://site.test"})
 			if mode == "observe" {
 				if err != nil {
 					t.Fatal(err)
@@ -103,13 +103,13 @@ func TestConfigurationExpiryPersistenceAndAuditFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test", Type: provider.ChallengeWAF}); err != nil {
-		t.Fatal(err)
+	if _, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test", Type: provider.ChallengeWAF}); !errors.Is(err, provider.ErrManualVerificationRequired) {
+		t.Fatalf("WAF verification should remain pending for a person, got %v", err)
 	}
 	if _, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test", ExpiresAt: time.Now().Add(-time.Hour)}); err == nil {
 		t.Fatal("过期请求")
 	}
-	a := baseAccess(0, "waf")
+	a := baseAccess(0, "page_interaction")
 	s = makeSolver(t, factory, nil, nil, a, func(o *Options) {
 		o.Persist = func(context.Context, Access, Result) error { return errors.New("disk") }
 	})
@@ -173,6 +173,10 @@ func TestStoreGatewayAndBrowserAction(t *testing.T) {
 		t.Fatal(err)
 	}
 	session := &fakeSession{}
+	session.execute = func(f *fakeSession, _ llm.Decision) error {
+		f.state = browser.State{URL: "https://site.test/", Completed: true, Outcome: provider.CheckInOutcomeSucceeded, EvidenceLevel: provider.EvidenceNetwork}
+		return nil
+	}
 	factory := &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}
 	access := baseAccess(id, "browser_action")
 	access.Goal.ResponseURL = "https://site.test/check"
@@ -216,7 +220,7 @@ func TestVLMTransientRetriesClassifiedTraceTimeoutAndHTTP5xxReload(t *testing.T)
 	// 2. Single-step VLM transient failures retry without destroying browser session,
 	// and traces record real model name + sanitized error_category.
 	store, id := testStore(t)
-	session := &fakeSession{state: browser.State{Challenge: true}}
+	session := &fakeSession{}
 	factory := &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}
 	vision := &scriptedVision{fn: func(call int) (llm.Decision, string, error) {
 		switch call {
@@ -228,8 +232,8 @@ func TestVLMTransientRetriesClassifiedTraceTimeoutAndHTTP5xxReload(t *testing.T)
 			return llm.Decision{Action: llm.ActionClickMark, MarkID: 1}, "deepseek", nil
 		}
 	}}
-	s := makeSolver(t, factory, vision, store, baseAccess(id, "turnstile"), func(o *Options) { o.MaxSteps = 6 })
-	if _, err := s.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeTurnstile, URL: "https://site.test"}); err != nil {
+	s := makeSolver(t, factory, vision, store, baseAccess(id, "page_interaction"), func(o *Options) { o.MaxSteps = 6 })
+	if _, err := s.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeUnknown, URL: "https://site.test"}); err != nil {
 		t.Fatalf("transient VLM errors should retry and succeed on same session: %v", err)
 	}
 	if len(factory.opens) != 1 || vision.calls != 3 {
@@ -262,8 +266,8 @@ func TestVLMTransientRetriesClassifiedTraceTimeoutAndHTTP5xxReload(t *testing.T)
 	failVision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
 		return llm.Decision{}, "deepseek", &llm.CallError{Provider: "deepseek", Model: "deepseek-v4-1-flash", Category: llm.ErrCategoryMaxTokensExhausted, Err: llm.ErrMaxTokensExhausted}
 	}}
-	s2 := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return &fakeSession{}, nil }}, failVision, store2, baseAccess(id2, "turnstile"), func(o *Options) { o.MaxSteps = 10 })
-	_, err = s2.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeTurnstile, URL: "https://site.test"})
+	s2 := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return &fakeSession{}, nil }}, failVision, store2, baseAccess(id2, "page_interaction"), func(o *Options) { o.MaxSteps = 10 })
+	_, err = s2.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeUnknown, URL: "https://site.test"})
 	var classified *ClassifiedError
 	if !errors.As(err, &classified) || classified.Category != string(llm.ErrCategoryMaxTokensExhausted) {
 		t.Fatalf("expected ClassifiedError(vlm_max_tokens_exhausted), got %v", err)
@@ -272,7 +276,7 @@ func TestVLMTransientRetriesClassifiedTraceTimeoutAndHTTP5xxReload(t *testing.T)
 		t.Fatalf("expected abort after 3 consecutive VLM failures, got %d calls", failVision.calls)
 	}
 
-	// 4. Turnstile extended passive wait resolves on check #10 without invoking VLM.
+	// 4. WAF requests stop before browser observation or model interaction.
 	checks := 0
 	turnstileSess := &fakeSession{observe: func(f *fakeSession) browser.State {
 		checks++
@@ -295,11 +299,11 @@ func TestVLMTransientRetriesClassifiedTraceTimeoutAndHTTP5xxReload(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sTurnstile.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeWAF, URL: "https://site.test"}); err != nil {
-		t.Fatalf("extended Turnstile passive wait failed: %v (checks=%d)", err, checks)
+	if _, err := sTurnstile.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeWAF, URL: "https://site.test"}); !errors.Is(err, provider.ErrManualVerificationRequired) {
+		t.Fatalf("WAF verification should stop for manual handling: %v (checks=%d)", err, checks)
 	}
-	if checks != 10 || neverVision.calls != 0 {
-		t.Fatalf("unexpected Turnstile passive wait behavior: checks=%d vlmCalls=%d", checks, neverVision.calls)
+	if checks != 1 || neverVision.calls != 0 {
+		t.Fatalf("WAF handling must not observe or interact with the challenge page: checks=%d vlmCalls=%d", checks, neverVision.calls)
 	}
 
 	// 5. Main document HTTP 520 skips VLM, performs bounded backoff reloads, and returns origin_http_520 if persistent.
@@ -314,8 +318,8 @@ func TestVLMTransientRetriesClassifiedTraceTimeoutAndHTTP5xxReload(t *testing.T)
 		t.Error("VLM must be skipped on HTTP 520 error page")
 		return llm.Decision{Action: llm.ActionFailed}, "deepseek", nil
 	}}
-	s520 := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return navWrapper, nil }}, vlm520, store520, baseAccess(id520, "waf"), func(o *Options) { o.MaxSteps = 6 })
-	_, err = s520.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeWAF, URL: "https://site.test/oauth2/authorize"})
+	s520 := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return navWrapper, nil }}, vlm520, store520, baseAccess(id520, "page_interaction"), func(o *Options) { o.MaxSteps = 6 })
+	_, err = s520.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeUnknown, URL: "https://site.test/oauth2/authorize"})
 	if !errors.As(err, &classified) || classified.Category != "origin_http_520" {
 		t.Fatalf("expected ClassifiedError(origin_http_520), got %v", err)
 	}

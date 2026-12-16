@@ -1114,7 +1114,7 @@
   const statusLabels = {
     succeeded: ["签到成功", "is-good", "check"], failed: ["签到失败", "is-error", "alert"],
     already_checked_in: ["今日已签", "is-already", "check"],
-    challenge_required: ["需要验证", "is-error", "alert"], unknown: ["结果待确认", "is-warn", "alert"],
+    challenge_required: ["待人工验证", "is-warn", "alert"], unknown: ["结果待确认", "is-warn", "alert"],
     pending: ["待签到", "is-muted", "clock"], queued: ["排队中", "is-muted", "clock"], running: ["签到中", "", "clock"],
   };
   function accountStatusMeta(rawStatus) {
