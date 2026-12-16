@@ -2,9 +2,12 @@
 package solver
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	"image/png"
 	"log"
 	"net/http"
 	"net/url"
@@ -1509,12 +1512,48 @@ func (s *Solver) trace(ctx context.Context, request provider.ChallengeRequest, a
 	}
 	// Persist only the screenshot returned by the existing redaction pipeline.
 	// Explicit saved preferences override the legacy environment default.
-	if retainScreenshots && len(image) > 0 && len(image) <= 2<<20 && (configured || s.options.SaveScreenshots) {
-		evidence = image
+	if retainScreenshots && len(image) > 0 && (configured || s.options.SaveScreenshots) {
+		// Keep evidence within the storage/API limit. The browser has already
+		// applied its privacy overlay before producing this PNG. Decode and
+		// re-encode only pixels, then downsample if needed.
+		evidence = compactRedactedPNG(image, 2<<20)
 	}
 	_, err := s.options.Store.SaveChallengeTrace(ctx, storage.ChallengeTrace{AccountID: a.AccountID, ChallengeType: visualCategory(a.Goal.Kind), Status: status, Metadata: metadata, Evidence: evidence, CreatedAt: s.options.Now()})
 	if err != nil {
 		return &auditError{err}
+	}
+	return nil
+}
+
+func compactRedactedPNG(raw []byte, maxBytes int) []byte {
+	if len(raw) == 0 || len(raw) <= maxBytes {
+		return raw
+	}
+	decoded, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil
+	}
+	current := decoded
+	for i := 0; i < 8; i++ {
+		bounds := current.Bounds()
+		w, h := max(1, bounds.Dx()/2), max(1, bounds.Dy()/2)
+		scaled := image.NewRGBA(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				sx := bounds.Min.X + x*bounds.Dx()/w
+				sy := bounds.Min.Y + y*bounds.Dy()/h
+				scaled.Set(x, y, current.At(sx, sy))
+			}
+		}
+		var out bytes.Buffer
+		encoder := png.Encoder{CompressionLevel: png.BestCompression}
+		if encoder.Encode(&out, scaled) != nil {
+			return nil
+		}
+		if out.Len() <= maxBytes {
+			return out.Bytes()
+		}
+		current = scaled
 	}
 	return nil
 }

@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +22,25 @@ import (
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
 )
+
+func TestCompactRedactedPNGBoundsOversizedEvidence(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 64, 64))
+	for y := 0; y < 64; y++ {
+		for x := 0; x < 64; x++ {
+			img.Set(x, y, color.RGBA{R: uint8(x), G: uint8(y), A: 255})
+		}
+	}
+	var encoded bytes.Buffer
+	if err := png.Encode(&encoded, img); err != nil { t.Fatal(err) }
+	oversized := append(append([]byte(nil), encoded.Bytes()...), bytes.Repeat([]byte{1}, (2<<20)+1)...)
+	result := compactRedactedPNG(oversized, 2<<20)
+	if len(result) == 0 || len(result) > 2<<20 {
+		t.Fatalf("compacted evidence size=%d", len(result))
+	}
+	if _, err := png.Decode(bytes.NewReader(result)); err != nil {
+		t.Fatalf("invalid compacted PNG: %v", err)
+	}
+}
 
 type fakeFactory struct {
 	opens []browser.OpenOptions
