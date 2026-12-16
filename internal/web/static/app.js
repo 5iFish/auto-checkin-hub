@@ -1482,7 +1482,8 @@
     for (const proxy of proxies) {
       const option = document.createElement("option");
       option.value = String(proxy.id);
-      option.textContent = `${proxy.name}${proxy.enabled === false ? "（已禁用）" : ""}`;
+      const suffix = proxy.enabled === false ? "（已停用）" : proxy.healthy === false ? "（连接异常）" : "";
+      option.textContent = `${proxy.name}${suffix}`;
       select.append(option);
     }
     const wanted = selected ? String(selected) : "";
@@ -1817,6 +1818,15 @@
 
   logoutButton.addEventListener("click", () => { authEpoch += 1; stopPolling(true); sessionStorage.removeItem(tokenKey); window.dispatchEvent(new Event('ach:expired')); displayLogin(); });
   window.addEventListener('ach:expired', () => { setAuthError({ status: 401 }); });
+  window.addEventListener('ach:proxies-updated', () => {
+    const epoch = authEpoch;
+    const token = sessionToken();
+    if (!token) return;
+    void api("/api/v1/proxies").then((res) => {
+      if (epoch !== authEpoch || token !== sessionToken()) return;
+      proxies = res.proxies || [];
+    }).catch(() => {});
+  });
   window.addEventListener('beforeunload', () => { stopPolling(false); if (dashboardRefreshTimer) window.clearInterval(dashboardRefreshTimer); });
 
   refreshHealth();

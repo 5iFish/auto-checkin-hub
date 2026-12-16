@@ -157,6 +157,10 @@ func TestProxyCRUDEncryptionSelectionAndHealth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	unboundAccountID, err := store.CreateAccount(ctx, "direct-account", "newapi", "https://direct.example")
+	if err != nil {
+		t.Fatal(err)
+	}
 	accountProxyID, err := store.CreateProxy(ctx, Proxy{
 		Name: "account", URL: "http://proxyuser:proxypass@127.0.0.1:9000", AccountID: accountID,
 		Priority: 1, Enabled: true,
@@ -169,6 +173,12 @@ func TestProxyCRUDEncryptionSelectionAndHealth(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := store.SelectProxy(ctx, unboundAccountID); err != sql.ErrNoRows {
+		t.Fatalf("unbound account must connect directly instead of inheriting AccountID==0 proxy: %v", err)
+	}
+	if _, err := store.SelectProxy(ctx, 0); err != sql.ErrNoRows {
+		t.Fatalf("accountID=0 must not select AccountID==0 proxy: %v", err)
 	}
 	var rawURL string
 	var ciphertext []byte
@@ -191,9 +201,11 @@ func TestProxyCRUDEncryptionSelectionAndHealth(t *testing.T) {
 	if err != nil || proxy.Healthy || proxy.FailureCount != proxyFailureThreshold {
 		t.Fatalf("proxy failure health was not updated: %#v, %v", proxy, err)
 	}
-	fallback, err := store.SelectProxy(ctx, accountID)
-	if err != nil || fallback.ID != defaultID {
-		t.Fatalf("default proxy was not selected after account proxy failure: %#v, %v", fallback, err)
+	if fallback, err := store.SelectProxy(ctx, accountID); err == nil || err == sql.ErrNoRows {
+		t.Fatalf("unhealthy account proxy must fail instead of falling back to unbound proxy or direct: %#v, %v", fallback, err)
+	}
+	if _, err := store.SelectProxy(ctx, unboundAccountID); err != sql.ErrNoRows {
+		t.Fatalf("unbound account must stay direct when another account's proxy is unhealthy: %v", err)
 	}
 	if err := store.ReportProxyResult(ctx, accountProxyID, true); err != nil {
 		t.Fatal(err)
@@ -323,5 +335,104 @@ func TestStoreSupportsSOCKS5hProxyURL(t *testing.T) {
 	}
 	if got.URL != "socks5h://127.0.0.1:1080" || got.Username != "s5user" || got.Password != "s5pass" {
 		t.Fatalf("unexpected normalized socks5h proxy: %+v", got)
+	}
+}
+
+func TestProxyScopeStrictPerAccountBinding(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+
+	unboundID, err := store.CreateAccount(ctx, "unbound", "sub2api", "https://unbound.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	boundHealthyID, err := store.CreateAccount(ctx, "bound-healthy", "newapi", "https://healthy.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	boundUnhealthyID, err := store.CreateAccount(ctx, "bound-unhealthy", "newapi", "https://unhealthy.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	boundDisabledID, err := store.CreateAccount(ctx, "bound-disabled", "newapi", "https://disabled.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyDisabledID, err := store.CreateAccount(ctx, "legacy-disabled", "newapi", "https://legacy.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unhealthyUnboundProxyID, err := store.CreateProxy(ctx, Proxy{
+		Name: "unhealthy-unbound", URL: "http://127.0.0.1:7892", Enabled: true, FailureCount: proxyFailureThreshold, Healthy: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthyUnboundProxyID, err := store.CreateProxy(ctx, Proxy{
+		Name: "healthy-unbound", URL: "http://127.0.0.1:7893", Enabled: true, Healthy: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabledProxyID, err := store.CreateProxy(ctx, Proxy{
+		Name: "disabled-proxy", URL: "http://127.0.0.1:7894", Enabled: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateProxy(ctx, Proxy{
+		Name: "legacy-disabled", URL: "http://127.0.0.1:7895", AccountID: legacyDisabledID, Enabled: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.CreateProxy(ctx, Proxy{Name: "negative", URL: "http://127.0.0.1:7896", AccountID: -1, Enabled: true}); err == nil {
+		t.Fatal("negative proxy account_id must be rejected")
+	}
+
+	bind := func(accountID int64, name string, proxyID int64) {
+		t.Helper()
+		if err := store.UpdateAccount(ctx, accountID, AccountInput{
+			Name: name, SiteType: "newapi", BaseURL: "https://" + name + ".example", Enabled: true,
+			AuthMode: "token", CheckInMode: "api", CheckInAt: "09:00", Timezone: "Asia/Shanghai", ProxyID: proxyID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bind(boundHealthyID, "bound-healthy", healthyUnboundProxyID)
+	bind(boundUnhealthyID, "bound-unhealthy", unhealthyUnboundProxyID)
+	bind(boundDisabledID, "bound-disabled", disabledProxyID)
+
+	// Unbound account ignores both healthy and unhealthy AccountID==0 proxies.
+	if _, bound, err := store.AccountProxy(ctx, unboundID); err != nil || bound {
+		t.Fatalf("unbound account must not have AccountProxy: bound=%v err=%v", bound, err)
+	}
+	if _, err := store.SelectProxy(ctx, unboundID); err != sql.ErrNoRows {
+		t.Fatalf("unbound account must return sql.ErrNoRows even when enabled+unhealthy unbound proxy exists: %v", err)
+	}
+
+	// Explicitly bound healthy proxy is selected.
+	got, err := store.SelectProxy(ctx, boundHealthyID)
+	if err != nil || got.ID != healthyUnboundProxyID {
+		t.Fatalf("bound healthy proxy not selected: %+v err=%v", got, err)
+	}
+
+	// Explicitly bound unhealthy proxy must error and never fall back to direct.
+	if _, err := store.SelectProxy(ctx, boundUnhealthyID); err == nil || err == sql.ErrNoRows {
+		t.Fatalf("bound unhealthy proxy must error: %v", err)
+	}
+
+	// Explicitly bound disabled proxy must error on both AccountProxy and SelectProxy.
+	if _, _, err := store.AccountProxy(ctx, boundDisabledID); err == nil {
+		t.Fatal("disabled bound proxy must error in AccountProxy")
+	}
+	if _, err := store.SelectProxy(ctx, boundDisabledID); err == nil || err == sql.ErrNoRows {
+		t.Fatalf("disabled bound proxy must error in SelectProxy: %v", err)
+	}
+
+	// Legacy disabled account-scoped proxy must also refuse silent direct.
+	if _, err := store.SelectProxy(ctx, legacyDisabledID); err == nil || err == sql.ErrNoRows {
+		t.Fatalf("legacy disabled bound proxy must error in SelectProxy: %v", err)
 	}
 }

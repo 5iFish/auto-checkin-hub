@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -542,7 +543,7 @@ func TestPostActionAuditFailureStopsProxyFallback(t *testing.T) {
 	ctx := context.Background()
 	store, id := testStore(t)
 	for i := 1; i <= 2; i++ {
-		if _, err := store.CreateProxy(ctx, storage.Proxy{Name: fmt.Sprint(i), URL: fmt.Sprintf("http://127.0.0.1:900%d", i), Enabled: true, Priority: i}); err != nil {
+		if _, err := store.CreateProxy(ctx, storage.Proxy{Name: fmt.Sprint(i), URL: fmt.Sprintf("http://127.0.0.1:900%d", i), AccountID: id, Enabled: true, Priority: i}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -593,5 +594,127 @@ func TestReloadFailureRecordsOriginError(t *testing.T) {
 	traces, e := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
 	if !errors.As(err, &f) || f.Category != "origin_http_520" || e != nil || len(traces) == 0 || traces[0].Status != "failed" || traces[0].Metadata["action"] != "reload" || traces[0].Metadata["error_category"] != "origin_http_520" {
 		t.Fatalf("missing reload failure %v %+v %v", err, traces, e)
+	}
+}
+
+func TestProxyScopeDirectUnboundAndAuthoritativeBound(t *testing.T) {
+	ctx := context.Background()
+	store, unboundID := testStore(t)
+
+	boundUnhealthyID, err := store.CreateAccount(ctx, "bound-unhealthy", "newapi", "https://site.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	boundHealthyID, err := store.CreateAccount(ctx, "bound-healthy", "newapi", "https://site.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	boundDisabledID, err := store.CreateAccount(ctx, "bound-disabled", "newapi", "https://site.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyDisabledID, err := store.CreateAccount(ctx, "legacy-disabled", "newapi", "https://site.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unhealthyProxyID, err := store.CreateProxy(ctx, storage.Proxy{
+		Name: "unhealthy-pool", URL: "http://127.0.0.1:7892", Enabled: true, FailureCount: 3, Healthy: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthyProxyID, err := store.CreateProxy(ctx, storage.Proxy{
+		Name: "healthy-pool", URL: "http://127.0.0.1:9010", Enabled: true, Healthy: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabledProxyID, err := store.CreateProxy(ctx, storage.Proxy{
+		Name: "disabled-pool", URL: "http://127.0.0.1:9011", Enabled: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateProxy(ctx, storage.Proxy{
+		Name: "legacy-disabled-proxy", URL: "http://127.0.0.1:9012", AccountID: legacyDisabledID, Enabled: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	bindAccount := func(accountID int64, name string, proxyID int64) {
+		t.Helper()
+		if err := store.UpdateAccount(ctx, accountID, storage.AccountInput{
+			Name: name, SiteType: "newapi", BaseURL: "https://site.test", Enabled: true,
+			AuthMode: "token", CheckInMode: "browser_action", CheckInAt: "09:00", Timezone: "Asia/Shanghai", ProxyID: proxyID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bindAccount(boundUnhealthyID, "bound-unhealthy", unhealthyProxyID)
+	bindAccount(boundHealthyID, "bound-healthy", healthyProxyID)
+	bindAccount(boundDisabledID, "bound-disabled", disabledProxyID)
+
+	completedSession := func() *fakeSession {
+		return &fakeSession{state: browser.State{
+			URL: "https://site.test/console", Ready: true, DocumentStatus: http.StatusOK,
+			Completed: true, Outcome: provider.CheckInOutcomeSucceeded, EvidenceLevel: provider.EvidenceNetwork,
+		}}
+	}
+
+	// 1. Unbound account connects directly even when enabled+unhealthy and enabled+healthy unbound proxies exist.
+	unboundFactory := &fakeFactory{make: func(int) (browser.Session, error) { return completedSession(), nil }}
+	unboundSolver := makeSolver(t, unboundFactory, nil, store, baseAccess(unboundID, "browser_action"), nil)
+	if candidates, err := unboundSolver.proxyCandidates(ctx, unboundID); err != nil || len(candidates) != 1 || candidates[0].ID != 0 {
+		t.Fatalf("unbound account must resolve to direct: candidates=%+v err=%v", candidates, err)
+	}
+	if candidates, err := unboundSolver.proxyCandidates(ctx, 0); err != nil || len(candidates) != 1 || candidates[0].ID != 0 {
+		t.Fatalf("accountID=0 must resolve to direct: candidates=%+v err=%v", candidates, err)
+	}
+	if _, err := unboundSolver.Solve(ctx, provider.ChallengeRequest{AccountID: unboundID, URL: "https://site.test/console"}); err != nil {
+		t.Fatalf("unbound account direct solve failed: %v", err)
+	}
+	if len(unboundFactory.opens) != 1 || unboundFactory.opens[0].Proxy != nil {
+		t.Fatalf("unbound account must open browser without proxy: opens=%+v", unboundFactory.opens)
+	}
+
+	// 2. Account explicitly bound to an unhealthy proxy must error and never open browser directly.
+	unhealthyFactory := &fakeFactory{make: func(int) (browser.Session, error) { return completedSession(), nil }}
+	unhealthySolver := makeSolver(t, unhealthyFactory, nil, store, baseAccess(boundUnhealthyID, "browser_action"), nil)
+	if _, err := unhealthySolver.Solve(ctx, provider.ChallengeRequest{AccountID: boundUnhealthyID, URL: "https://site.test/console"}); err == nil || !strings.Contains(err.Error(), "禁止静默直连") {
+		t.Fatalf("bound unhealthy proxy must reject silent direct: err=%v", err)
+	}
+	if len(unhealthyFactory.opens) != 0 {
+		t.Fatalf("bound unhealthy proxy must not open browser: opens=%d", len(unhealthyFactory.opens))
+	}
+
+	// 3. Account explicitly bound to a disabled proxy must error and never open browser directly.
+	disabledFactory := &fakeFactory{make: func(int) (browser.Session, error) { return completedSession(), nil }}
+	disabledSolver := makeSolver(t, disabledFactory, nil, store, baseAccess(boundDisabledID, "browser_action"), nil)
+	if _, err := disabledSolver.Solve(ctx, provider.ChallengeRequest{AccountID: boundDisabledID, URL: "https://site.test/console"}); err == nil {
+		t.Fatal("bound disabled proxy must fail instead of falling back to direct")
+	}
+	if len(disabledFactory.opens) != 0 {
+		t.Fatalf("bound disabled proxy must not open browser: opens=%d", len(disabledFactory.opens))
+	}
+
+	// 4. Legacy disabled per-account proxy must also refuse silent direct.
+	legacyFactory := &fakeFactory{make: func(int) (browser.Session, error) { return completedSession(), nil }}
+	legacySolver := makeSolver(t, legacyFactory, nil, store, baseAccess(legacyDisabledID, "browser_action"), nil)
+	if _, err := legacySolver.Solve(ctx, provider.ChallengeRequest{AccountID: legacyDisabledID, URL: "https://site.test/console"}); err == nil || !strings.Contains(err.Error(), "禁止静默直连") {
+		t.Fatalf("legacy disabled proxy must reject silent direct: err=%v", err)
+	}
+	if len(legacyFactory.opens) != 0 {
+		t.Fatalf("legacy disabled proxy must not open browser: opens=%d", len(legacyFactory.opens))
+	}
+
+	// 5. Account explicitly bound to a healthy proxy uses that exact proxy.
+	healthyFactory := &fakeFactory{make: func(int) (browser.Session, error) { return completedSession(), nil }}
+	healthySolver := makeSolver(t, healthyFactory, nil, store, baseAccess(boundHealthyID, "browser_action"), nil)
+	if _, err := healthySolver.Solve(ctx, provider.ChallengeRequest{AccountID: boundHealthyID, URL: "https://site.test/console"}); err != nil {
+		t.Fatalf("bound healthy proxy solve failed: %v", err)
+	}
+	if len(healthyFactory.opens) != 1 || healthyFactory.opens[0].Proxy == nil || healthyFactory.opens[0].Proxy.URL != "http://127.0.0.1:9010" {
+		t.Fatalf("bound healthy proxy was not passed to browser: opens=%+v", healthyFactory.opens)
 	}
 }

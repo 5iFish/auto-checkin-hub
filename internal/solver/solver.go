@@ -389,7 +389,7 @@ func validateAccess(request provider.ChallengeRequest, a Access) error {
 }
 
 func (s *Solver) proxyCandidates(ctx context.Context, accountID int64) ([]storage.Proxy, error) {
-	if s.options.Store == nil {
+	if s.options.Store == nil || accountID <= 0 {
 		return []storage.Proxy{{}}, nil
 	}
 	if proxy, bound, err := s.options.Store.AccountProxy(ctx, accountID); err != nil {
@@ -400,34 +400,37 @@ func (s *Solver) proxyCandidates(ctx context.Context, accountID int64) ([]storag
 		}
 		return []storage.Proxy{proxy}, nil
 	}
+	// Legacy compatibility: honor proxies explicitly assigned to this account via
+	// proxy.AccountID (> 0), but never apply unbound proxies (AccountID == 0)
+	// globally. Accounts with no explicit proxy binding always connect directly.
 	all, err := s.options.Store.ListProxies(ctx)
 	if err != nil {
 		return nil, err
 	}
 	candidates := []storage.Proxy{}
-	configured := false
+	hasBound := false
+	hasEnabled := false
 	for _, p := range all {
-		if p.AccountID != 0 && p.AccountID != accountID {
+		if p.AccountID != accountID {
 			continue
 		}
+		hasBound = true
 		if p.Enabled {
-			configured = true
+			hasEnabled = true
 			if p.Healthy {
 				candidates = append(candidates, p)
 			}
 		}
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
-		specificI := accountID != 0 && candidates[i].AccountID == accountID
-		specificJ := accountID != 0 && candidates[j].AccountID == accountID
-		if specificI != specificJ {
-			return specificI
-		}
 		return candidates[i].Priority < candidates[j].Priority
 	})
 	if len(candidates) == 0 {
-		if configured {
-			return nil, errors.New("配置的代理均不可用，禁止静默直连")
+		if hasEnabled {
+			return nil, errors.New("绑定的代理不可用，禁止静默直连")
+		}
+		if hasBound {
+			return nil, errors.New("绑定的代理已停用，禁止静默直连")
 		}
 		return []storage.Proxy{{}}, nil
 	}

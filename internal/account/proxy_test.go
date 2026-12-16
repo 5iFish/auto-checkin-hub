@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -85,5 +86,62 @@ func TestRefreshUsesAccountBoundProxy(t *testing.T) {
 	}
 	if proxy.Requests() == 0 {
 		t.Fatal("bound proxy was not used for refresh")
+	}
+}
+
+func TestRefreshUnboundAccountIgnoresUnboundAndUnhealthyProxies(t *testing.T) {
+	ctx := context.Background()
+	store := testSub2Store(t)
+	healthyProxy := proxytest.NewHTTPProxy(t, "u", "p")
+	if _, err := store.CreateProxy(ctx, storage.Proxy{
+		Name: "unhealthy-unbound", URL: "http://127.0.0.1:7892", Enabled: true, FailureCount: 3, Healthy: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateProxy(ctx, storage.Proxy{
+		Name: "healthy-unbound", URL: healthyProxy.URL, Username: "u", Password: "p", Enabled: true, Healthy: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	disabledID, err := store.CreateProxy(ctx, storage.Proxy{
+		Name: "disabled", URL: healthyProxy.URL, Username: "u", Password: "p", Enabled: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var directHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Proxy-Used") == "1" {
+			t.Error("unbound account refresh must not inherit unbound proxy")
+		}
+		directHits.Add(1)
+		fmt.Fprint(w, "ok")
+	}))
+	defer target.Close()
+
+	service := NewService(store, provider.NewRegistry(proxyCheckingProvider{target: target.URL}), nil, nil)
+	unbound, err := service.Create(ctx, Input{
+		Name: "direct-acc", SiteType: provider.SiteNewAPI, BaseURL: "https://direct.example",
+		Credentials: map[string]string{"access_token": "token"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache, err := service.Refresh(ctx, unbound.ID)
+	if err != nil || cache.Profile == nil || directHits.Load() == 0 || healthyProxy.Requests() != 0 {
+		t.Fatalf("unbound account must refresh directly: cache=%+v directHits=%d proxyReqs=%d err=%v", cache, directHits.Load(), healthyProxy.Requests(), err)
+	}
+
+	boundDisabled, err := service.Create(ctx, Input{
+		Name: "disabled-proxy-acc", SiteType: provider.SiteNewAPI, BaseURL: "https://disabled.example", ProxyID: disabledID,
+		Credentials: map[string]string{"access_token": "token"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hitsBefore := directHits.Load()
+	if _, err := service.Refresh(ctx, boundDisabled.ID); err == nil || directHits.Load() != hitsBefore {
+		t.Fatalf("account bound to disabled proxy must fail without direct fallback: err=%v hits=%d->%d", err, hitsBefore, directHits.Load())
 	}
 }
