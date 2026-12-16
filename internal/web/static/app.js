@@ -807,10 +807,11 @@
 
   async function api(path, options = {}) {
     const requestEpoch = authEpoch;
+    const requestToken = sessionToken();
     const { timeoutMs = API_DEFAULT_TIMEOUT_MS, signal: externalSignal, ...fetchOptions } = options;
     const headers = new Headers(fetchOptions.headers || {});
     if (fetchOptions.body) headers.set("Content-Type", "application/json");
-    if (sessionToken()) headers.set("Authorization", `Bearer ${sessionToken()}`);
+    if (requestToken) headers.set("Authorization", `Bearer ${requestToken}`);
     const controller = typeof AbortController === "function" && timeoutMs > 0 ? new AbortController() : null;
     let timedOut = false;
     let timerId = null;
@@ -841,6 +842,7 @@
         const error = new Error(payload.error || `请求失败 (${response.status})`);
         error.status = response.status;
         error.authEpoch = requestEpoch;
+        error.requestToken = requestToken;
         throw error;
       }
       return payload;
@@ -1058,9 +1060,12 @@
     scheduleRunningPoll(1500);
   }
 
-  function setAuthError(error) {
+  function setAuthError(error, expectedEpoch = undefined, expectedToken = undefined) {
     if (error.status !== 401) return false;
-    if (error.authEpoch !== undefined && error.authEpoch !== authEpoch) return true;
+    const reqEpoch = error.authEpoch !== undefined ? error.authEpoch : expectedEpoch;
+    const reqToken = error.requestToken !== undefined ? error.requestToken : expectedToken;
+    if (reqEpoch !== undefined && reqEpoch !== authEpoch) return true;
+    if (reqToken !== undefined && reqToken !== sessionToken()) return true;
     authEpoch += 1;
     stopPolling(true);
     sessionStorage.removeItem(tokenKey);
@@ -1288,8 +1293,11 @@
   }
 
   async function loadDashboard() {
+    const epoch = authEpoch;
+    const token = sessionToken();
     try {
       const [settings, system] = await Promise.all([api("/api/v1/settings"), api("/api/v1/system/info")]);
+      if (epoch !== authEpoch || token !== sessionToken()) return;
       schedule = settings;
       settingsForm.elements.checkin_at.value = settings.checkin_at;
       settingsForm.elements.jitter_minutes.value = settings.jitter_minutes;
@@ -1311,7 +1319,8 @@
       await loadAccounts();
       void loadUsageSummary(false);
     } catch (error) {
-      if (setAuthError(error)) return;
+      if (setAuthError(error, epoch, token)) return;
+      if (epoch !== authEpoch || token !== sessionToken()) return;
       settingsMessage.textContent = error.message;
     }
   }
@@ -1464,9 +1473,12 @@
   function editAccount(account) { showAccountEditor(account); }
 
   async function runCheckin(id) {
+    const epoch = authEpoch;
+    const token = sessionToken();
     accountsMessage.textContent = "正在创建签到任务…";
     try {
       const job = await api(`/api/v1/accounts/${id}/checkin`, { method: "POST" });
+      if (epoch !== authEpoch || token !== sessionToken()) return;
       if (TERMINAL_JOB_STATUSES.has(job.status)) {
         const ev = job.evidence_level && job.evidence_level !== "none" ? `（证据：${job.evidence_level}）` : "";
         const reward = job.reward ? `，奖励：${job.reward}` : "";
@@ -1482,14 +1494,19 @@
       }
       markAccountsRunningOptimistically([id], [job]);
     } catch (error) {
-      if (!setAuthError(error)) accountsMessage.textContent = error.message;
+      if (setAuthError(error, epoch, token)) return;
+      if (epoch !== authEpoch || token !== sessionToken()) return;
+      accountsMessage.textContent = error.message;
     }
   }
 
   async function refreshAccount(id) {
+    const epoch = authEpoch;
+    const token = sessionToken();
     accountsMessage.textContent = "正在更新余额、模型与用量…";
     try {
       const cache = await api(`/api/v1/accounts/${id}/refresh`, { method: "POST", timeoutMs: API_LONG_TIMEOUT_MS });
+      if (epoch !== authEpoch || token !== sessionToken()) return;
       if (Array.isArray(cache?.warnings) && cache.warnings.length > 0) {
         accountsMessage.textContent = `账号数据已更新（部分告警：${cache.warnings.join("；")}）`;
       } else {
@@ -1497,11 +1514,15 @@
       }
       await loadAccounts();
     } catch (error) {
-      if (!setAuthError(error)) accountsMessage.textContent = error.message;
+      if (setAuthError(error, epoch, token)) return;
+      if (epoch !== authEpoch || token !== sessionToken()) return;
+      accountsMessage.textContent = error.message;
     }
   }
 
   async function showLogs(account) {
+    const epoch = authEpoch;
+    const token = sessionToken();
     document.querySelector("#history-account").textContent = account.name;
     const content = document.querySelector("#history-content");
     const count = document.querySelector("#history-count");
@@ -1511,7 +1532,7 @@
     consoleDialogs.open(historyDialog);
     try {
       const result = await api(`/api/v1/accounts/${account.id}/logs`);
-      if (!loading.isConnected) return;
+      if (!loading.isConnected || epoch !== authEpoch || token !== sessionToken()) return;
       const logs = result.logs || [];
       count.textContent = `最近 30 天 · ${logs.length} 条记录`;
       if (!logs.length) { loading.textContent = "近 30 天暂无签到记录。"; return; }
@@ -1537,9 +1558,10 @@
       }
       content.replaceChildren(list);
     } catch (error) {
+      if (setAuthError(error, epoch, token)) return;
+      if (!loading.isConnected || epoch !== authEpoch || token !== sessionToken()) return;
       loading.classList.add("error-message");
       loading.textContent = `读取失败，${error.message}`;
-      setAuthError(error);
     }
   }
 
@@ -1647,9 +1669,12 @@
 
   document.querySelector("#add-account").addEventListener("click", () => showAccountEditor());
   document.querySelector("#run-all").addEventListener("click", async () => {
+    const epoch = authEpoch;
+    const token = sessionToken();
     accountsMessage.textContent = "正在提交全量签到任务…";
     try {
       const result = await api("/api/v1/checkin/run-all", { method: "POST" });
+      if (epoch !== authEpoch || token !== sessionToken()) return;
       const jobs = Array.isArray(result.jobs) ? result.jobs : [];
       const activeJobs = jobs.filter((job) => job && !TERMINAL_JOB_STATUSES.has(job.status));
       if (activeJobs.length > 0) {
@@ -1659,7 +1684,9 @@
         await loadAccounts();
       }
     } catch (error) {
-      if (!setAuthError(error)) accountsMessage.textContent = error.message;
+      if (setAuthError(error, epoch, token)) return;
+      if (epoch !== authEpoch || token !== sessionToken()) return;
+      accountsMessage.textContent = error.message;
     }
   });
   document.querySelectorAll("[data-stats-window]").forEach((btn) => {

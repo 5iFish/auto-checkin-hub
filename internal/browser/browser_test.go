@@ -237,3 +237,136 @@ func TestRodAgentBrowserLocalSmokeAndStealthCompatibility(t *testing.T) {
 		t.Fatalf("agent-browser CDP attach altered viewport: %dx%d", res.Value.Get("width").Int(), res.Value.Get("height").Int())
 	}
 }
+
+func TestSameOriginIframeScriptsPreserveSecurityBoundaries(t *testing.T) {
+	for _, script := range []struct {
+		name string
+		src  string
+	}{
+		{"maskOverlayScript", maskOverlayScript},
+		{"sameOriginFrameTextScript", sameOriginFrameTextScript},
+		{"sameOriginFrameSelectorVisibleScript", sameOriginFrameSelectorVisibleScript},
+	} {
+		for _, required := range []string{"origin!==topOrigin", "allowed.includes(origin)", "http:", "https:", "IFRAME"} {
+			if !strings.Contains(script.src, required) {
+				t.Errorf("%s missing same-origin boundary guard %q", script.name, required)
+			}
+		}
+		for _, forbidden := range []string{"e.value", "document.cookie", "localStorage"} {
+			if strings.Contains(script.src, forbidden) {
+				t.Errorf("%s must never read %q", script.name, forbidden)
+			}
+		}
+	}
+	if !strings.Contains(clearOverlayScript, "contentDocument") {
+		t.Fatal("clearOverlayScript must recursively clear overlays inside accessible same-origin iframes")
+	}
+}
+
+func TestSameOriginIframeMaskingAndLocalTextExtraction(t *testing.T) {
+	bin, found := launcher.LookPath()
+	if !found {
+		t.Skip("没有系统 Chrome/Chromium/Edge")
+	}
+	crossOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprint(w, `<!doctype html><html><body style="background:#fff"><div>本轮已签到 CROSS_ORIGIN_SECRET</div></body></html>`)
+	}))
+	defer crossOrigin.Close()
+
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		switch r.URL.Path {
+		case "/checkin/":
+			fmt.Fprint(w, `<!doctype html><html><body style="background:#fff;margin:0">
+				<div id="status">本轮已签到</div>
+				<input id="secret-input" type="password" value="hidden-pass" style="width:120px;height:30px">
+				<span id="secret-text">tok_live_99887766</span>
+				<button disabled>已领取，等待下次 12:00</button>
+			</body></html>`)
+		case "/login":
+			fmt.Fprint(w, `<!doctype html><html><body style="background:#fff"><div>登录页</div><input type="password"></body></html>`)
+		default:
+			fmt.Fprintf(w, `<!doctype html><html><body style="background:#fff;margin:0">
+				<h1>每日签到</h1>
+				<iframe id="same" src="/checkin/" width="400" height="200"></iframe>
+				<iframe id="same-login" src="/login" width="200" height="100"></iframe>
+				<iframe id="cross" src="%s/" width="200" height="100"></iframe>
+				<iframe id="sandboxed" sandbox="allow-scripts" src="/checkin/" width="200" height="100"></iframe>
+			</body></html>`, crossOrigin.URL)
+		}
+	}))
+	defer site.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	m := NewManager(Config{DataDir: t.TempDir(), Binary: bin, Stealth: true})
+	session, err := m.Open(ctx, OpenOptions{
+		ProfileKey:      "same-origin-iframe-test",
+		AllowedOrigins:  []string{site.URL},
+		SensitiveValues: []string{"tok_live_99887766"},
+		Goal:            Goal{Kind: "browser_action"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if err := session.Navigate(ctx, site.URL+"/custom/daily-checkin"); err != nil {
+		t.Fatal(err)
+	}
+
+	rs := session.(*rodSession)
+	frameText := rs.collectSameOriginFrameTextLocked(ctx)
+	if !strings.Contains(frameText, "本轮已签到") || !strings.Contains(frameText, "已领取，等待下次 12:00") {
+		t.Fatalf("expected same-origin iframe text to be collected, got %q", frameText)
+	}
+	if strings.Contains(frameText, "CROSS_ORIGIN_SECRET") {
+		t.Fatalf("cross-origin iframe text must never be collected: %q", frameText)
+	}
+	if !rs.sameOriginFrameSelectorVisibleLocked(ctx, "#status") {
+		t.Fatal("expected selector inside same-origin iframe to be visible")
+	}
+
+	res, err := rs.page.Context(ctx).Eval(maskOverlayScript, []string{"tok_live_99887766"}, "", []string{site.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Value.Get("masks").Arr()) < 5 {
+		t.Fatalf("expected masks for same-origin input + secret text + login/cross/sandboxed iframes, got %v", res.Value.Get("masks"))
+	}
+	stateRes, err := rs.page.Context(ctx).Eval(`() => {
+		const same = document.getElementById('same');
+		const sameOverlay = same && same.contentDocument && same.contentDocument.getElementById('__ach_overlay');
+		const topOverlay = document.getElementById('__ach_overlay');
+		return {
+			topMasks: topOverlay ? topOverlay.children.length : 0,
+			sameInnerMasks: sameOverlay ? sameOverlay.children.length : 0,
+		};
+	}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stateRes.Value.Get("topMasks").Int() != 3 {
+		t.Fatalf("expected exactly 3 top-level full iframe masks (login, cross-origin, sandboxed) while leaving non-sensitive same-origin checkin iframe unblocked, got %d", stateRes.Value.Get("topMasks").Int())
+	}
+	if stateRes.Value.Get("sameInnerMasks").Int() < 2 {
+		t.Fatalf("expected inner masks inside same-origin iframe for password input and secret text, got %d", stateRes.Value.Get("sameInnerMasks").Int())
+	}
+
+	if _, err := rs.page.Context(ctx).Eval(clearOverlayScript); err != nil {
+		t.Fatal(err)
+	}
+	clearedRes, err := rs.page.Context(ctx).Eval(`() => {
+		const same = document.getElementById('same');
+		return {
+			top: !!document.getElementById('__ach_overlay'),
+			inner: !!(same && same.contentDocument && same.contentDocument.getElementById('__ach_overlay')),
+		};
+	}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clearedRes.Value.Get("top").Bool() || clearedRes.Value.Get("inner").Bool() {
+		t.Fatalf("clearOverlayScript left overlay behind: %v", clearedRes.Value)
+	}
+}

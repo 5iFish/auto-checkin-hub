@@ -221,8 +221,12 @@ func migrateLegacyBrowserFalseSuccess(ctx context.Context, tx *sql.Tx) error {
 		return err
 	}
 	for _, c := range candidates {
-		loc, err := time.LoadLocation(c.timezone)
-		if err != nil || c.timezone == "" {
+		tz := c.timezone
+		if tz == "" {
+			tz = "Asia/Shanghai"
+		}
+		loc, err := time.LoadLocation(tz)
+		if err != nil {
 			continue // Unknown timezone: preserve the account rather than guess.
 		}
 		last, err := parseDBTime(c.last)
@@ -236,7 +240,7 @@ func migrateLegacyBrowserFalseSuccess(ctx context.Context, tx *sql.Tx) error {
 		lastLocal := last.In(loc)
 		plannedLocal := planned.In(loc)
 		nextDay := lastLocal.AddDate(0, 0, 1)
-		if plannedLocal.Year() != nextDay.Year() || plannedLocal.YearDay() != nextDay.YearDay() {
+		if plannedLocal.Year() != nextDay.Year() || plannedLocal.Month() != nextDay.Month() || plannedLocal.Day() != nextDay.Day() {
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE accounts

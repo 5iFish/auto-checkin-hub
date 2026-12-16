@@ -253,6 +253,7 @@ func TestV6MigrationSchedulesOnlyLegacyBrowserFalseSuccessForRecheck(t *testing.
 		{8, "sub2api", "browser_action", "dom", time.Date(2026, 12, 15, 12, 32, 39, 0, time.UTC)},
 		{9, "sub2api", "browser_action", "", time.Date(2026, 12, 15, 0, 30, 0, 0, time.UTC)},
 		{10, "sub2api", "browser_action", "", time.Date(2026, 12, 15, 0, 30, 0, 0, time.UTC)},
+		{11, "sub2api", "browser_action", "", time.Date(2026, 12, 15, 0, 30, 0, 0, time.UTC)},
 	}
 	for _, row := range rows {
 		loc := time.FixedZone("CST", 8*60*60)
@@ -266,7 +267,7 @@ func TestV6MigrationSchedulesOnlyLegacyBrowserFalseSuccessForRecheck(t *testing.
 		if row.id == 9 {
 			plannedDay, plannedHour, plannedMinute = 15, 9, 0
 		}
-		if row.id == 10 {
+		if row.id == 10 || row.id == 11 {
 			plannedDay, plannedHour, plannedMinute = 16, 9, 0
 		}
 		planned := time.Date(2026, 12, plannedDay, plannedHour, plannedMinute, 0, 0, loc).UTC()
@@ -274,7 +275,11 @@ func TestV6MigrationSchedulesOnlyLegacyBrowserFalseSuccessForRecheck(t *testing.
 		if row.id == 1 {
 			message = "browser action check-in succeeded [network]"
 		}
-		_, err := db.ExecContext(ctx, `INSERT INTO accounts(id,name,site_type,base_url,enabled,auth_mode,checkin_mode,checkin_at,jitter_minutes,timezone,status,last_checkin_at,planned_at) VALUES(?, 'acct' || ?,'' || ?, 'https://legacy.test',1,'token',?, '12:30',0,'Asia/Shanghai','succeeded',?,?)`, row.id, row.id, row.site, row.mode, row.at.Format(time.RFC3339Nano), planned.Format(time.RFC3339Nano))
+		tz := "Asia/Shanghai"
+		if row.id == 11 {
+			tz = ""
+		}
+		_, err := db.ExecContext(ctx, `INSERT INTO accounts(id,name,site_type,base_url,enabled,auth_mode,checkin_mode,checkin_at,jitter_minutes,timezone,status,last_checkin_at,planned_at) VALUES(?, 'acct' || ?,'' || ?, 'https://legacy.test',1,'token',?, '12:30',0,?,'succeeded',?,?)`, row.id, row.id, row.site, row.mode, tz, row.at.Format(time.RFC3339Nano), planned.Format(time.RFC3339Nano))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -295,17 +300,17 @@ func TestV6MigrationSchedulesOnlyLegacyBrowserFalseSuccessForRecheck(t *testing.
 		t.Fatal(err)
 	}
 	defer store.Close()
-	for id := int64(1); id <= 10; id++ {
+	for id := int64(1); id <= 11; id++ {
 		a, err := store.GetAccount(ctx, id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if id == 5 || id == 6 || id == 8 || id == 10 {
+		if id == 5 || id == 6 || id == 8 || id == 10 || id == 11 {
 			wantAttempt := time.Date(2026, 12, 15, 4, 32, 39, 0, time.UTC)
 			if id == 6 {
 				wantAttempt = time.Date(2026, 12, 15, 9, 51, 13, 0, time.UTC)
 			}
-			if id == 10 {
+			if id == 10 || id == 11 {
 				wantAttempt = time.Date(2026, 12, 14, 16, 30, 0, 0, time.UTC)
 			}
 			if a.Status != "unknown" || a.LastCheckInAt != nil || a.LastAttemptAt == nil || !a.LastAttemptAt.Equal(wantAttempt) || a.PlannedAt != nil {

@@ -1,6 +1,7 @@
 package browser
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -425,4 +426,110 @@ func TestConditionalCheckInEvidence(t *testing.T) {
 			t.Errorf("lost duplicate: %q", msg)
 		}
 	}
+}
+
+func TestChatFlowsAISameOriginIframeAlreadyAndTransitionEvidence(t *testing.T) {
+	origins := []string{"https://ai.chatflowsai.com"}
+	now := time.Date(2026, 12, 16, 0, 18, 0, 0, time.UTC) // 08:18 CST before 12:00 reset
+
+	t.Run("exact ChatFlowsAI top+iframe already-checked-in page matches pre-action", func(t *testing.T) {
+		dom := &DOMSnapshot{
+			URL: "https://ai.chatflowsai.com/custom/daily-checkin",
+			Refs: []agentbrowser.Ref{
+				{ID: "e14", Role: "link", Name: "每日签到"},
+				{ID: "e20", Role: "iframe", Name: ""},
+				{ID: "e21", Role: "heading", Name: "每日签到"},
+				{ID: "e22", Role: "button", Name: "已领取，等待下次 12:00", Disabled: true},
+				{ID: "e23", Role: "link", Name: "← 返回控制台"},
+			},
+			BodyText: strings.Join([]string{
+				"ChatflowsAI",
+				"v0.2.18",
+				"每日签到",
+				"Open in new tab",
+				"每天北京时间 12:00 可签到一次，免费领取 50 额度。",
+				"当前余额",
+				"692.95",
+				"本轮周期",
+				"2026-12-15",
+				"状态",
+				"本轮已签到",
+				"下次重置",
+				"2026/12/16 12:00:00",
+				"已领取，等待下次 12:00",
+				"签到时间：2026/12/15 18:27:21",
+				"← 返回控制台",
+			}, "\n"),
+			Timezone:   "Asia/Shanghai",
+			CapturedAt: now,
+		}
+		outcome, _, ok := EvaluateDOMTransition(nil, dom, false, origins)
+		if !ok || outcome != provider.CheckInOutcomeAlreadyCheckedIn {
+			t.Fatalf("expected pre-action already_checked_in for real ChatFlowsAI DOM, got %q %v", outcome, ok)
+		}
+	})
+
+	t.Run("disabled cycle-claimed button alone confirms already_checked_in when top body lacks iframe text", func(t *testing.T) {
+		dom := &DOMSnapshot{
+			URL: "https://ai.chatflowsai.com/custom/daily-checkin",
+			Refs: []agentbrowser.Ref{
+				{ID: "e14", Role: "link", Name: "每日签到"},
+				{ID: "e22", Role: "button", Name: "已领取，等待下次 12:00", Disabled: true},
+			},
+			BodyText:   "ChatflowsAI\n每日签到\nOpen in new tab",
+			Timezone:   "Asia/Shanghai",
+			CapturedAt: now,
+		}
+		outcome, _, ok := EvaluateDOMTransition(nil, dom, false, origins)
+		if !ok || outcome != provider.CheckInOutcomeAlreadyCheckedIn {
+			t.Fatalf("expected disabled cycle-claimed button to confirm already_checked_in, got %q %v", outcome, ok)
+		}
+	})
+
+	t.Run("generic or negated claimed button labels must NOT false-positive", func(t *testing.T) {
+		for _, ref := range []agentbrowser.Ref{
+			{ID: "e1", Role: "button", Name: "已领取", Disabled: false},
+			{ID: "e2", Role: "button", Name: "尚未领取，等待下次 12:00", Disabled: true},
+			{ID: "e3", Role: "button", Name: "未领取，等待下次 12:00", Disabled: true},
+			{ID: "e4", Role: "button", Name: "立即领取", Disabled: false},
+		} {
+			dom := &DOMSnapshot{
+				URL:        "https://ai.chatflowsai.com/custom/daily-checkin",
+				Refs:       []agentbrowser.Ref{ref},
+				BodyText:   "ChatflowsAI\n每日签到",
+				Timezone:   "Asia/Shanghai",
+				CapturedAt: now,
+			}
+			if outcome, summary, ok := EvaluateDOMTransition(nil, dom, false, origins); ok {
+				t.Fatalf("ref %+v falsely triggered %q (%s)", ref, outcome, summary)
+			}
+		}
+	})
+
+	t.Run("post-12:00 click transitions active claim button to disabled wait button and confirms succeeded", func(t *testing.T) {
+		before := &DOMSnapshot{
+			URL: "https://ai.chatflowsai.com/custom/daily-checkin",
+			Refs: []agentbrowser.Ref{
+				{ID: "e14", Role: "link", Name: "每日签到"},
+				{ID: "e22", Role: "button", Name: "立即领取", Disabled: false},
+			},
+			BodyText:   "ChatflowsAI\n状态\n本轮未签到\n立即领取",
+			Timezone:   "Asia/Shanghai",
+			CapturedAt: now,
+		}
+		after := &DOMSnapshot{
+			URL: "https://ai.chatflowsai.com/custom/daily-checkin",
+			Refs: []agentbrowser.Ref{
+				{ID: "e14", Role: "link", Name: "每日签到"},
+				{ID: "e22", Role: "button", Name: "已领取，等待下次 12:00", Disabled: true},
+			},
+			BodyText:   "ChatflowsAI\n状态\n本轮已签到\n已领取，等待下次 12:00",
+			Timezone:   "Asia/Shanghai",
+			CapturedAt: now.Add(2 * time.Second),
+		}
+		outcome, _, ok := EvaluateDOMTransition(before, after, true, origins)
+		if !ok || outcome != provider.CheckInOutcomeSucceeded {
+			t.Fatalf("expected succeeded after post-12:00 iframe claim transition, got %q %v", outcome, ok)
+		}
+	})
 }

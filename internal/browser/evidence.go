@@ -741,7 +741,7 @@ func analyzeDOMCheckInState(dom *DOMSnapshot) domCheckInAnalysis {
 		if !isButtonRole && !isExplicitActionLink {
 			continue
 		}
-		if isDoneButtonLabel(name) && !containsHistoricalDate(name, now, dom.Timezone) {
+		if (isDoneButtonLabel(name) || (ref.Disabled && isDisabledCycleClaimedButtonLabel(name))) && !containsHistoricalDate(name, now, dom.Timezone) {
 			out.doneButtons = append(out.doneButtons, ref.ID)
 			out.doneButtonKeys[name+"|done"] = true
 			continue
@@ -873,11 +873,40 @@ func isDoneButtonLabel(name string) bool {
 		}
 	}
 	for _, phrase := range []string{
-		"今日已签到", "今天已签到", "已签到", "已完成签到",
+		"今日已签到", "今天已签到", "已签到", "已完成签到", "本轮已签到", "本轮已完成签到",
 		"今日已领取", "本轮已领取", "已领取今日", "已领取奖励",
+		"已领取，等待下次", "已领取,等待下次", "已领取，下次", "已领取,下次",
 		"checked in", "already checked in", "claimed today", "already claimed", "reward claimed",
 	} {
 		if strings.Contains(name, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+// isDisabledCycleClaimedButtonLabel matches disabled check-in/claim CTA buttons
+// that report the current cycle has already been claimed and explicitly name a
+// next reset/wait window (e.g. "已领取，等待下次 12:00"), without matching generic
+// enabled "已领取" badges or negated/instructional text.
+func isDisabledCycleClaimedButtonLabel(name string) bool {
+	if isNegatedOrInstructionalCheckInLine(name) {
+		return false
+	}
+	for _, negative := range []string{
+		"未签到", "尚未", "失败", "名额已满", "未领取", "还未领取",
+		"not checked in", "not yet checked in", "not claimed", "not yet claimed",
+	} {
+		if strings.Contains(name, negative) {
+			return false
+		}
+	}
+	hasClaimed := strings.Contains(name, "已领取") || strings.Contains(name, "claimed")
+	if !hasClaimed {
+		return false
+	}
+	for _, waitCue := range []string{"等待", "下次", "明天", "明日", "重置", "次日", "next", "tomorrow", "reset"} {
+		if strings.Contains(name, waitCue) {
 			return true
 		}
 	}
@@ -908,7 +937,7 @@ func IsCheckInControl(role, label string) bool {
 func isCheckInButtonLabel(name string) bool {
 	for _, phrase := range []string{
 		"立即签到", "点击签到", "每日签到", "今日签到", "去签到", "我要签到", "签到领",
-		"领取奖励", "领取今日奖励", "每日打卡", "立即打卡",
+		"领取奖励", "领取今日奖励", "立即领取", "点击领取", "领取额度", "领取本轮", "每日打卡", "立即打卡",
 		"check in", "check-in", "daily check-in", "claim reward", "claim daily",
 	} {
 		if strings.Contains(name, phrase) {
@@ -920,7 +949,7 @@ func isCheckInButtonLabel(name string) bool {
 
 func isStrongActionCTA(name string) bool {
 	for _, phrase := range []string{
-		"立即签到", "点击签到", "领取奖励", "领取今日奖励", "立即打卡",
+		"立即签到", "点击签到", "领取奖励", "领取今日奖励", "立即领取", "点击领取", "立即打卡",
 		"check in now", "claim reward", "claim daily",
 	} {
 		if strings.Contains(name, phrase) {
