@@ -76,12 +76,13 @@ type Options struct {
 }
 
 const (
-	defaultTimeout            = 5 * time.Minute
-	defaultTurnstileWaitSteps = 12
-	browserActionSettleChecks = 3
-	postLoginWaitChecks       = 4
-	maxConsecutiveVLMFailures = 3
-	maxServerErrorReloads     = 2
+	defaultTimeout               = 5 * time.Minute
+	defaultTurnstileWaitSteps    = 12
+	browserActionSettleChecks    = 3
+	postLoginWaitChecks          = 4
+	maxConsecutiveVLMFailures    = 3
+	maxConsecutiveUnverifiedDone = 3
+	maxServerErrorReloads        = 2
 )
 
 // ClassifiedError represents a sanitized, categorized solver failure safe for logs and alerts.
@@ -396,6 +397,11 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	for _, login := range a.Logins {
 		opts.SensitiveValues = append(opts.SensitiveValues, login.Input.Username, login.Input.Password, login.TOTPSecret)
 	}
+	for _, secretKey := range []string{"access_token", "refresh_token", "api_key", "pat", "cookie", "refresh_cookie"} {
+		if raw := strings.TrimSpace(string(a.CredentialValues[secretKey])); len(raw) >= 8 {
+			opts.SensitiveValues = append(opts.SensitiveValues, raw)
+		}
+	}
 	for _, c := range a.Cookies {
 		if browser.ShouldRedactCookieValue(c.Value) {
 			opts.SensitiveValues = append(opts.SensitiveValues, c.Value)
@@ -511,6 +517,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	loginAttempts := map[string]int{}
 	modelOffset := 0
 	consecutiveVLMFailures := 0
+	consecutiveUnverifiedDone := 0
 	serverErrRetries := 0
 	var lastVLMError *ClassifiedError
 	var beforeDOM *browser.DOMSnapshot
@@ -584,6 +591,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 					Message:  fmt.Sprintf("目标站点返回 HTTP %d 且重载失败", state.DocumentStatus),
 				}
 			}
+			consecutiveUnverifiedDone = 0
 			continue
 		}
 		if state.DocumentStatus > 0 && state.DocumentStatus < 500 {
@@ -610,6 +618,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				return Result{}, err
 			}
 			if handled {
+				consecutiveUnverifiedDone = 0
 				next, waitErr := s.waitPostLoginTransition(ctx, session, a.Goal, loginURL, wasTOTP)
 				if waitErr != nil {
 					return Result{}, waitErr
@@ -638,6 +647,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			loginRelocated = true
 			beforeDOM = nil
 			actionExecuted, domAction = false, false
+			consecutiveUnverifiedDone = 0
 			continue
 		}
 		if s.options.Vision == nil {
@@ -837,6 +847,30 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				}
 				return s.collectUnknown(ctx, session, request, a, verified, engineName)
 			}
+			if decision.Action == llm.ActionDone && !actionExecuted {
+				consecutiveUnverifiedDone++
+				if consecutiveUnverifiedDone >= maxConsecutiveUnverifiedDone {
+					failure := &ClassifiedError{
+						Category: "unverified_done_loop",
+						Message:  "视觉模型连续返回已完成，但本地未观测到可信签到证据",
+					}
+					extra := map[string]any{
+						"engine":           engineName,
+						"outcome":          string(provider.CheckInOutcomeUnknown),
+						"evidence_level":   string(provider.EvidenceNone),
+						"error_category":   failure.Category,
+						"evidence_summary": "model repeatedly reported done without action or verified local evidence",
+					}
+					if e := s.trace(ctx, request, a, round, step, "verify", "failed", model, s.options.Now(), nil, nil, extra); e != nil {
+						return Result{}, e
+					}
+					return Result{}, failure
+				}
+			} else {
+				consecutiveUnverifiedDone = 0
+			}
+		} else {
+			consecutiveUnverifiedDone = 0
 		}
 	}
 	// 最后一步触发的动作仍需一次本地检查，不再消耗模型 Token。

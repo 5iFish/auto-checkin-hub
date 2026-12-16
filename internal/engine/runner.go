@@ -71,6 +71,7 @@ type RunnerOptions struct {
 	ChallengeSolver provider.ChallengeSolver
 	Sleeper         Sleeper
 	Random          func(min, max time.Duration) time.Duration
+	Now             func() time.Time
 	OnBatchComplete func(context.Context, BatchSummary)
 	OnAlert         func(context.Context, storage.Account, string)
 	JobTimeout      time.Duration
@@ -87,6 +88,7 @@ type Runner struct {
 	solver          provider.ChallengeSolver
 	sleep           Sleeper
 	random          func(time.Duration, time.Duration) time.Duration
+	now             func() time.Time
 	onBatchComplete func(context.Context, BatchSummary)
 	onAlert         func(context.Context, storage.Account, string)
 	jobTimeout      time.Duration
@@ -115,12 +117,16 @@ func NewRunner(store *storage.Store, registry *provider.Registry, options Runner
 			return min + time.Duration(rand.Int63n(int64(max-min)+1))
 		}
 	}
+	nowFn := options.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	jobTimeout := options.JobTimeout
 	if jobTimeout <= 0 {
 		jobTimeout = defaultJobTimeout
 	}
 	life, cancel := context.WithCancel(context.Background())
-	r := &Runner{store: store, registry: registry, solver: options.ChallengeSolver, sleep: sleep, random: random, onBatchComplete: options.OnBatchComplete, onAlert: options.OnAlert, jobTimeout: jobTimeout, jobs: map[string]*Job{}, active: map[int64]string{}, batches: map[string]*batchState{}, life: life, cancel: cancel}
+	r := &Runner{store: store, registry: registry, solver: options.ChallengeSolver, sleep: sleep, random: random, now: nowFn, onBatchComplete: options.OnBatchComplete, onAlert: options.OnAlert, jobTimeout: jobTimeout, jobs: map[string]*Job{}, active: map[int64]string{}, batches: map[string]*batchState{}, life: life, cancel: cancel}
 	if store != nil {
 		recoverCtx, recoverCancel := context.WithTimeout(context.Background(), terminalPersistenceTimeout)
 		recovered, err := store.RecoverRunningAccounts(recoverCtx, staleRunningRecoveryReason)
@@ -156,14 +162,15 @@ func (r *Runner) EnqueueBatch(ctx context.Context, accounts []storage.Account) [
 
 func (r *Runner) enqueueBatch(_ context.Context, accounts []storage.Account, manual bool) []Job {
 	type pendingJob struct {
-		id      string
-		account storage.Account
-		manual  bool
+		id        string
+		account   storage.Account
+		manual    bool
+		createdAt time.Time
 	}
 	pending := make([]pendingJob, 0, len(accounts))
 	jobs := make([]Job, 0, len(accounts))
 	batchID := newJobID()
-	started := time.Now().UTC()
+	started := r.now().UTC()
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -172,7 +179,7 @@ func (r *Runner) enqueueBatch(_ context.Context, accounts []storage.Account, man
 	// 进程内仅保留最近 1000 个已完成任务；持久历史仍在 SQLite。
 	if len(r.jobs) > 1000 {
 		for id, job := range r.jobs {
-			if job.CompletedAt != nil && time.Since(*job.CompletedAt) > time.Hour {
+			if job.CompletedAt != nil && r.now().Sub(*job.CompletedAt) > time.Hour {
 				delete(r.jobs, id)
 			}
 		}
@@ -191,7 +198,7 @@ func (r *Runner) enqueueBatch(_ context.Context, accounts []storage.Account, man
 		job := &Job{ID: id, AccountID: account.ID, Status: JobQueued, CreatedAt: started, scheduled: !manual, batchID: batchID}
 		r.jobs[id] = job
 		r.active[account.ID] = id
-		pending = append(pending, pendingJob{id: id, account: account, manual: manual})
+		pending = append(pending, pendingJob{id: id, account: account, manual: manual, createdAt: started})
 		jobs = append(jobs, cloneJob(job))
 	}
 	if len(pending) > 0 {
@@ -200,7 +207,7 @@ func (r *Runner) enqueueBatch(_ context.Context, accounts []storage.Account, man
 	r.workers.Add(len(pending))
 	r.mu.Unlock()
 	for _, item := range pending {
-		go func() { defer r.workers.Done(); r.execute(item.id, item.account, item.manual) }()
+		go func() { defer r.workers.Done(); r.execute(item.id, item.account, item.manual, item.createdAt) }()
 	}
 	return jobs
 }
@@ -242,8 +249,12 @@ func (r *Runner) Close() {
 	r.workers.Wait()
 }
 
-func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
-	startedAt := time.Now()
+func (r *Runner) execute(jobID string, account storage.Account, manual bool, createdAt time.Time) {
+	startedAt := createdAt.UTC()
+	if startedAt.IsZero() {
+		startedAt = r.now().UTC()
+	}
+	wallStart := time.Now()
 	ctx, cancel := context.WithTimeout(r.life, r.jobTimeout)
 	defer cancel()
 	if manual {
@@ -254,7 +265,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 		plan := *account.PlannedAt
 		attemptedPlan = &plan
 	}
-	r.updateJob(jobID, func(j *Job) { j.Status = JobRunning; now := time.Now().UTC(); j.StartedAt = &now })
+	r.updateJob(jobID, func(j *Job) { j.Status = JobRunning; now := r.now().UTC(); j.StartedAt = &now })
 	if err := r.store.SetAccountStatus(ctx, account.ID, "running", ""); err != nil {
 		log.Printf("checkin job=%s account=%d set running status failed: %v", jobID, account.ID, err)
 	}
@@ -372,7 +383,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 			}
 			checked := result.CheckedAt
 			if checked.IsZero() {
-				checked = time.Now().UTC()
+				checked = r.now().UTC()
 			}
 			record := storage.CheckInRecord{
 				StartedAt:       &startedAt,
@@ -410,7 +421,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 					alertCancel()
 				}
 			}
-			log.Printf("checkin done job=%s account=%d status=%s outcome=%s evidence=%s attempts=%d duration_ms=%d", jobID, account.ID, jobStatus, outcome, result.EvidenceLevel, retry+1, time.Since(startedAt).Milliseconds())
+			log.Printf("checkin done job=%s account=%d status=%s outcome=%s evidence=%s attempts=%d duration_ms=%d", jobID, account.ID, jobStatus, outcome, result.EvidenceLevel, retry+1, time.Since(wallStart).Milliseconds())
 			r.finish(jobID, jobStatus, logMessage, errText)
 			return
 		}
@@ -425,7 +436,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 					Status:          "challenge_required",
 					Outcome:         "challenge_required",
 					Message:         "interactive challenge required",
-					CheckedInAt:     time.Now().UTC(),
+					CheckedInAt:     r.now().UTC(),
 				}); err != nil {
 					log.Printf("checkin job=%s account=%d persist challenge_required log failed: %v", jobID, account.ID, err)
 					if statusErr := r.store.SetAccountStatus(saveCtx, account.ID, "challenge_required", "interactive challenge required"); statusErr != nil {
@@ -434,7 +445,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 				}
 				r.notifyAlert(saveCtx, account, "interactive challenge required")
 				saveCancel()
-				log.Printf("checkin done job=%s account=%d status=%s attempts=%d duration_ms=%d", jobID, account.ID, JobNeedsChallenge, retry+1, time.Since(startedAt).Milliseconds())
+				log.Printf("checkin done job=%s account=%d status=%s attempts=%d duration_ms=%d", jobID, account.ID, JobNeedsChallenge, retry+1, time.Since(wallStart).Milliseconds())
 				r.finish(jobID, JobNeedsChallenge, "", "interactive challenge required")
 				return
 			}
@@ -476,7 +487,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 		if timedOut {
 			timeoutRetries++
 			if timeoutRetries > maxTimeoutRetries {
-				log.Printf("checkin timeout_retry_budget_exhausted job=%s account=%d attempts=%d duration_ms=%d", jobID, account.ID, retry+1, time.Since(startedAt).Milliseconds())
+				log.Printf("checkin timeout_retry_budget_exhausted job=%s account=%d attempts=%d duration_ms=%d", jobID, account.ID, retry+1, time.Since(wallStart).Milliseconds())
 				break
 			}
 		}
@@ -504,7 +515,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 		Status:          "failed",
 		Outcome:         "failed",
 		Message:         message,
-		CheckedInAt:     time.Now().UTC(),
+		CheckedInAt:     r.now().UTC(),
 	}); err != nil {
 		log.Printf("checkin job=%s account=%d persist failure log failed: %v", jobID, account.ID, err)
 		if statusErr := r.store.SetAccountStatus(saveCtx, account.ID, "failed", message); statusErr != nil {
@@ -513,7 +524,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool) {
 	}
 	r.notifyAlert(saveCtx, account, message)
 	saveCancel()
-	log.Printf("checkin done job=%s account=%d status=%s duration_ms=%d category=%s", jobID, account.ID, JobFailed, time.Since(startedAt).Milliseconds(), lastCategory)
+	log.Printf("checkin done job=%s account=%d status=%s duration_ms=%d category=%s", jobID, account.ID, JobFailed, time.Since(wallStart).Milliseconds(), lastCategory)
 	r.finish(jobID, JobFailed, "", message)
 }
 
@@ -619,7 +630,7 @@ func (r *Runner) fail(jobID string, accountID int64, err error, attemptedPlan *t
 		Status:          "failed",
 		Outcome:         "failed",
 		Message:         err.Error(),
-		CheckedInAt:     time.Now().UTC(),
+		CheckedInAt:     r.now().UTC(),
 	}); saveErr != nil {
 		log.Printf("checkin job=%s account=%d persist fail log failed: %v", jobID, accountID, saveErr)
 		if setErr := r.store.SetAccountStatus(saveCtx, accountID, "failed", err.Error()); setErr != nil {
@@ -656,7 +667,7 @@ func (r *Runner) finish(id string, status JobStatus, message, errText string) {
 	j.Status = status
 	j.Message = message
 	j.Error = errText
-	now := time.Now().UTC()
+	now := r.now().UTC()
 	j.CompletedAt = &now
 	delete(r.active, j.AccountID)
 	if j.batchID != "" {

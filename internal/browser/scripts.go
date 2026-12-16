@@ -1,35 +1,171 @@
 package browser
 
 // maskOverlayScript 在通过 agent-browser 截图前，于本地遮罩所有表单输入值、
-// contenteditable、TokenSelector、跨来源 iframe 及已知敏感文本节点。
+// contenteditable、TokenSelector、跨来源/不可访问/sandbox/srcdoc iframe 及已知敏感文本节点。
+// 对严格同源且位于账号 AllowedOrigins 白名单内、非 sandbox/srcdoc、非认证/人机验证路径的可访问 iframe，
+// 递归进入其 contentDocument 执行同等敏感遮罩；其余所有 iframe 均 fail-closed 整块涂黑。
 // 绝不读取 input.value、Cookie 或 localStorage，也不注入任何可被滥用的全局引用。
-const maskOverlayScript = `(secrets,tokenSelector) => {
+const maskOverlayScript = `(secrets,tokenSelector,allowedOrigins) => {
  secrets=secrets||[];
- const old=document.getElementById('__ach_overlay'); if(old) old.remove();
- const layer=document.createElement('div'); layer.id='__ach_overlay';
- layer.style.cssText='position:fixed;inset:0;pointer-events:none;z-index:2147483647';
- document.documentElement.appendChild(layer);
+ const allowed=(allowedOrigins||[]).map(v=>{try{return new URL(String(v||'')).origin.toLowerCase();}catch(_){return '';}}).filter(Boolean);
+ const topOrigin=(location.origin||'').toLowerCase();
  const masks=[];
- const visible=e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'&&r.bottom>0&&r.right>0&&r.top<innerHeight&&r.left<innerWidth};
- const cover=r=>{const d=document.createElement('div'); d.style.cssText='position:fixed;background:#111!important;color:#111!important;pointer-events:none;';d.style.left=r.left+'px';d.style.top=r.top+'px';d.style.width=r.width+'px';d.style.height=r.height+'px';layer.appendChild(d);masks.push({x:r.left,y:r.top,width:r.width,height:r.height});};
- const sensitive=e=>e.matches('input,textarea,[contenteditable="true"],[data-sensitive],[autocomplete="one-time-code"]')||/password|secret|token|otp|totp|api.?key/i.test((e.name||'')+' '+(e.id||''));
- const roots=[document];
- for(let ri=0;ri<roots.length;ri++) {
-  for(const e of roots[ri].querySelectorAll('*')) {
-   if(e===layer||layer.contains(e))continue;
-   if(e.shadowRoot)roots.push(e.shadowRoot);
-   if(!visible(e))continue;
-   const r=e.getBoundingClientRect();
-   if(sensitive(e)||e.tagName==='IFRAME'||(tokenSelector&&e.matches(tokenSelector)))cover(r);
-   // 遮罩已知机密的文本节点；包括混合内联标签、Cookie 值及本地生成的 OTP（忽略过短值避免涂黑错误码）。
-   for(const node of e.childNodes){if(node.nodeType===3&&secrets.some(v=>v&&v.length>=4&&node.textContent.includes(v))){const range=document.createRange();range.selectNodeContents(node);for(const box of range.getClientRects())cover(box);}}
-   if(e.children.length===0&&e.textContent&&secrets.some(v=>v&&v.length>=4&&e.textContent.includes(v)))cover(r);
+ const sensitive=e=>e.matches('input,textarea,[contenteditable]:not([contenteditable="false"]),[data-sensitive],[autocomplete="one-time-code"]')||/password|secret|token|otp|totp|api.?key/i.test((e.name||'')+' '+(e.id||''));
+ const canEnterFrame=(frame,depth)=>{
+  if(depth>=4)return null;
+  try{
+   if(frame.hasAttribute('sandbox')||frame.hasAttribute('srcdoc'))return null;
+   const doc=frame.contentDocument;
+   const win=frame.contentWindow;
+   if(!doc||!win||!doc.documentElement||!doc.body||doc.readyState==='loading')return null;
+   const proto=(win.location&&win.location.protocol||'').toLowerCase();
+   if(proto!=='http:'&&proto!=='https:')return null;
+   const origin=(win.location&&win.location.origin||'').toLowerCase();
+   if(!origin||origin==='null'||origin!==topOrigin)return null;
+   if(!allowed.includes(origin))return null;
+   const path=((win.location.pathname||'')+(win.location.hash||'')).toLowerCase();
+   if(/(?:turnstile|hcaptcha|recaptcha|geetest|captcha|oauth|login|auth|signin|sign-in|sso|2fa|mfa|totp|challenge)/i.test(path))return null;
+   return doc;
+  }catch(_){return null;}
+ };
+ const maskDoc=(doc,depth,ox,oy)=>{
+  const win=doc.defaultView||window;
+  const old=doc.getElementById('__ach_overlay'); if(old) old.remove();
+  const layer=doc.createElement('div'); layer.id='__ach_overlay';
+  layer.style.cssText='position:fixed;inset:0;pointer-events:none;z-index:2147483647';
+  doc.documentElement.appendChild(layer);
+  const visible=e=>{const r=e.getBoundingClientRect(),s=win.getComputedStyle(e);return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'&&r.bottom>0&&r.right>0&&r.top<win.innerHeight&&r.left<win.innerWidth};
+  const cover=r=>{const d=doc.createElement('div'); d.style.cssText='position:fixed;background:#111!important;color:#111!important;pointer-events:none;';d.style.left=r.left+'px';d.style.top=r.top+'px';d.style.width=r.width+'px';d.style.height=r.height+'px';layer.appendChild(d);masks.push({x:ox+r.left,y:oy+r.top,width:r.width,height:r.height});};
+  const roots=[doc];
+  for(let ri=0;ri<roots.length;ri++) {
+   for(const e of roots[ri].querySelectorAll('*')) {
+    if(e===layer||layer.contains(e))continue;
+    if(e.shadowRoot)roots.push(e.shadowRoot);
+    if(!visible(e))continue;
+    const r=e.getBoundingClientRect();
+    if((e.tagName||'').toUpperCase()==='IFRAME'){
+     if(sensitive(e)||(tokenSelector&&e.matches(tokenSelector))){cover(r);continue;}
+     const childDoc=canEnterFrame(e,depth);
+     if(childDoc){try{maskDoc(childDoc,depth+1,ox+r.left,oy+r.top);}catch(_){cover(r);}}else{cover(r);}
+     continue;
+    }
+    if(sensitive(e)||(tokenSelector&&e.matches(tokenSelector)))cover(r);
+    // 遮罩已知机密的文本节点；包括混合内联标签、Cookie 值及本地生成的 OTP（忽略过短值避免涂黑错误码）。
+    for(const node of e.childNodes){if(node.nodeType===3&&secrets.some(v=>v&&v.length>=4&&node.textContent.includes(v))){const range=doc.createRange();range.selectNodeContents(node);for(const box of range.getClientRects())cover(box);}}
+    if(e.children.length===0&&e.textContent&&secrets.some(v=>v&&v.length>=4&&e.textContent.includes(v)))cover(r);
+   }
   }
- }
+ };
+ maskDoc(document,0,0,0);
  return {masks,width:innerWidth,height:innerHeight};
 }`
 
-const clearOverlayScript = `() => { const e=document.getElementById('__ach_overlay'); if(e)e.remove(); }`
+const clearOverlayScript = `() => {
+ const clearDoc=(doc,depth)=>{
+  if(!doc)return;
+  const e=doc.getElementById('__ach_overlay'); if(e)e.remove();
+  if(depth>=4)return;
+  const roots=[doc];
+  for(let ri=0;ri<roots.length;ri++){
+   for(const n of roots[ri].querySelectorAll('*')){
+    if(n.shadowRoot)roots.push(n.shadowRoot);
+    if((n.tagName||'').toUpperCase()==='IFRAME'){try{if(n.contentDocument)clearDoc(n.contentDocument,depth+1);}catch(_){}}
+   }
+  }
+ };
+ clearDoc(document,0);
+}`
+
+// sameOriginFrameTextScript 仅用于本地确定性 DOM 证据复核（Tier 2），
+// 严格限制在同源、非 sandbox/srcdoc、非认证/人机验证路径且位于 AllowedOrigins 白名单内的可见 iframe，
+// 绝不读取 input.value、Cookie 或 localStorage，返回值绝不发给视觉模型或写入日志。
+const sameOriginFrameTextScript = `(allowedOrigins) => {
+ const allowed=(allowedOrigins||[]).map(v=>{try{return new URL(String(v||'')).origin.toLowerCase();}catch(_){return '';}}).filter(Boolean);
+ const topOrigin=(location.origin||'').toLowerCase();
+ const parts=[];
+ let total=0;
+ const maxChars=16384;
+ const walk=(doc,depth)=>{
+  if(!doc||depth>=4||total>=maxChars)return;
+  const win=doc.defaultView||window;
+  const visible=e=>{const r=e.getBoundingClientRect(),s=win.getComputedStyle(e);return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'};
+  const roots=[doc];
+  for(let ri=0;ri<roots.length;ri++){
+   for(const e of roots[ri].querySelectorAll('*')){
+    if(e.shadowRoot)roots.push(e.shadowRoot);
+    if((e.tagName||'').toUpperCase()!=='IFRAME'||!visible(e))continue;
+    try{
+     if(e.hasAttribute('sandbox')||e.hasAttribute('srcdoc'))continue;
+     const childDoc=e.contentDocument;
+     const childWin=e.contentWindow;
+     if(!childDoc||!childWin||!childDoc.documentElement||!childDoc.body||childDoc.readyState==='loading')continue;
+     const proto=(childWin.location&&childWin.location.protocol||'').toLowerCase();
+     if(proto!=='http:'&&proto!=='https:')continue;
+     const origin=(childWin.location&&childWin.location.origin||'').toLowerCase();
+     if(!origin||origin==='null'||origin!==topOrigin)continue;
+     if(!allowed.includes(origin))continue;
+     const path=((childWin.location.pathname||'')+(childWin.location.hash||'')).toLowerCase();
+     if(/(?:turnstile|hcaptcha|recaptcha|geetest|captcha|oauth|login|auth|signin|sign-in|sso|2fa|mfa|totp|challenge)/i.test(path))continue;
+     const text=(childDoc.body.innerText||'').trim();
+     if(text){
+      const remain=maxChars-total;
+      if(remain>0){
+       const chunk=text.slice(0,remain);
+       parts.push(chunk);
+       total+=chunk.length;
+      }
+     }
+     walk(childDoc,depth+1);
+    }catch(_){}
+   }
+  }
+ };
+ walk(document,0);
+ return parts.join('\n');
+}`
+
+// sameOriginFrameSelectorVisibleScript 仅在顶层未命中显式配置的 Success/Already 选择器时，
+// 在严格同源、非 sandbox/srcdoc、非认证/人机验证路径且位于 AllowedOrigins 白名单内的可见 iframe 中检查该选择器是否可见。
+const sameOriginFrameSelectorVisibleScript = `(selector,allowedOrigins) => {
+ if(!selector)return false;
+ const allowed=(allowedOrigins||[]).map(v=>{try{return new URL(String(v||'')).origin.toLowerCase();}catch(_){return '';}}).filter(Boolean);
+ const topOrigin=(location.origin||'').toLowerCase();
+ const walk=(doc,depth)=>{
+  if(!doc||depth>=4)return false;
+  const win=doc.defaultView||window;
+  const visible=e=>{const r=e.getBoundingClientRect(),s=win.getComputedStyle(e);return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'};
+  const roots=[doc];
+  for(let ri=0;ri<roots.length;ri++){
+   for(const e of roots[ri].querySelectorAll('*')){
+    if(e.shadowRoot)roots.push(e.shadowRoot);
+    if((e.tagName||'').toUpperCase()!=='IFRAME'||!visible(e))continue;
+    try{
+     if(e.hasAttribute('sandbox')||e.hasAttribute('srcdoc'))continue;
+     const childDoc=e.contentDocument;
+     const childWin=e.contentWindow;
+     if(!childDoc||!childWin||!childDoc.documentElement||!childDoc.body||childDoc.readyState==='loading')continue;
+     const proto=(childWin.location&&childWin.location.protocol||'').toLowerCase();
+     if(proto!=='http:'&&proto!=='https:')continue;
+     const origin=(childWin.location&&childWin.location.origin||'').toLowerCase();
+     if(!origin||origin==='null'||origin!==topOrigin)continue;
+     if(!allowed.includes(origin))continue;
+     const path=((childWin.location.pathname||'')+(childWin.location.hash||'')).toLowerCase();
+     if(/(?:turnstile|hcaptcha|recaptcha|geetest|captcha|oauth|login|auth|signin|sign-in|sso|2fa|mfa|totp|challenge)/i.test(path))continue;
+     const cWin=childDoc.defaultView||childWin;
+     const cVisible=el=>{const r=el.getBoundingClientRect(),s=cWin.getComputedStyle(el);return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'};
+     const cRoots=[childDoc];
+     for(let ci=0;ci<cRoots.length;ci++){
+      for(const n of cRoots[ci].querySelectorAll('*')){if(n.shadowRoot)cRoots.push(n.shadowRoot);}
+      for(const hit of cRoots[ci].querySelectorAll(selector)){if(cVisible(hit))return true;}
+     }
+     if(walk(childDoc,depth+1))return true;
+    }catch(_){}
+   }
+  }
+  return false;
+ };
+ return walk(document,0);
+}`
 
 // inspectScript 的返回值只在本地判断；token/code 不允许进入视觉提示。
 const inspectScript = `(goal) => {

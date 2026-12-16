@@ -798,18 +798,19 @@ func (s *rodSession) Snapshot(ctx context.Context) (Snapshot, error) {
 		domState = s.buildDOMSnapshotLocked(ctx, ab, snap, goal, stepURL)
 	}
 
-	// 截图前先注入本地隐私遮罩层（遮罩 input/textarea/contenteditable/TokenSelector/iframe/敏感文本），
+	// 截图前先注入本地隐私遮罩层（遮罩 input/textarea/contenteditable/TokenSelector/跨源iframe/敏感文本；
+	// 严格同源且位于 AllowedOrigins 内的非认证 iframe 递归内部遮罩），
 	// 再通过统一 agent-browser screenshot 获取截图，结束后立即移除遮罩层。
 	secrets := s.collectRedactionSecretsLocked(ctx)
-	p := s.page.Context(ctx)
-	if _, err := p.Eval(maskOverlayScript, secrets, goal.TokenSelector); err != nil {
-		return Snapshot{}, err
-	}
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		_, _ = s.page.Context(cleanup).Eval(clearOverlayScript)
 	}()
+	p := s.page.Context(ctx)
+	if _, err := p.Eval(maskOverlayScript, secrets, goal.TokenSelector, s.options.AllowedOrigins); err != nil {
+		return Snapshot{}, err
+	}
 
 	img, width, height, err := ab.ScreenshotWithVerifiedURL(ctx, stepURL)
 	if err != nil {
@@ -892,16 +893,29 @@ func (s *rodSession) buildDOMSnapshotLocked(ctx context.Context, ab *agentbrowse
 		origin, _ := Origin(snap.URL)
 		log.Printf("browser dom_snapshot page_text unavailable origin=%s category=%s", origin, category)
 	}
+	if frameText := s.collectSameOriginFrameTextLocked(ctx); frameText != "" {
+		if strings.TrimSpace(bodyText) == "" {
+			bodyText = frameText
+		} else {
+			bodyText = bodyText + "\n" + frameText
+		}
+	}
 	successMatched := false
 	alreadyMatched := false
 	if strings.TrimSpace(goal.SuccessSelector) != "" {
 		if visible, err := ab.SelectorVisibleWithVerifiedURL(ctx, goal.SuccessSelector, verifiedURL); err == nil {
 			successMatched = visible
 		}
+		if !successMatched {
+			successMatched = s.sameOriginFrameSelectorVisibleLocked(ctx, goal.SuccessSelector)
+		}
 	}
 	if strings.TrimSpace(goal.AlreadySelector) != "" {
 		if visible, err := ab.SelectorVisibleWithVerifiedURL(ctx, goal.AlreadySelector, verifiedURL); err == nil {
 			alreadyMatched = visible
+		}
+		if !alreadyMatched {
+			alreadyMatched = s.sameOriginFrameSelectorVisibleLocked(ctx, goal.AlreadySelector)
 		}
 	}
 	return &DOMSnapshot{
@@ -913,6 +927,32 @@ func (s *rodSession) buildDOMSnapshotLocked(ctx context.Context, ab *agentbrowse
 		SuccessSelectorMatched: successMatched,
 		AlreadySelectorMatched: alreadyMatched,
 	}
+}
+
+func (s *rodSession) collectSameOriginFrameTextLocked(ctx context.Context) string {
+	if s.page == nil {
+		return ""
+	}
+	evalCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	res, err := s.page.Context(evalCtx).Eval(sameOriginFrameTextScript, s.options.AllowedOrigins)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(res.Value.Str())
+}
+
+func (s *rodSession) sameOriginFrameSelectorVisibleLocked(ctx context.Context, selector string) bool {
+	if s.page == nil || strings.TrimSpace(selector) == "" {
+		return false
+	}
+	evalCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	res, err := s.page.Context(evalCtx).Eval(sameOriginFrameSelectorVisibleScript, strings.TrimSpace(selector), s.options.AllowedOrigins)
+	if err != nil {
+		return false
+	}
+	return res.Value.Bool()
 }
 
 func shouldArmNetworkCapture(d llm.Decision) bool {

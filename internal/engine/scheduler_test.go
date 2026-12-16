@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -503,5 +504,142 @@ func TestRunAllLateCompletionDoesNotSuppressRestartCatchup(t *testing.T) {
 	}
 	if a.PlannedAt == nil || !a.PlannedAt.Equal(now.Add(2*time.Minute)) {
 		t.Fatalf("late manual result hid due plan: %v", a.PlannedAt)
+	}
+}
+
+func TestManualRunStartedBeforePlanCompletingAfterPlanPreservesScheduledSlotAndRestart(t *testing.T) {
+	ctx := context.Background()
+	store := testEngineStore(t)
+	id, err := store.CreateAccountWithOptions(ctx, storage.AccountInput{
+		Name:        "manual-1229-to-1231",
+		SiteType:    "newapi",
+		BaseURL:     "http://127.0.0.1:8000",
+		Enabled:     true,
+		AuthMode:    "token",
+		CheckInMode: "browser_action",
+		CheckInAt:   "12:30",
+		Timezone:    "Asia/Shanghai",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc := mustLocation("Asia/Shanghai")
+	t1229 := time.Date(2026, 12, 16, 12, 29, 0, 0, loc).UTC()
+	t1230 := time.Date(2026, 12, 16, 12, 30, 0, 0, loc).UTC()
+	t1231 := time.Date(2026, 12, 16, 12, 31, 0, 0, loc).UTC()
+	t1232 := time.Date(2026, 12, 16, 12, 32, 0, 0, loc).UTC()
+	if err := store.SetAccountPlannedAt(ctx, id, t1230); err != nil {
+		t.Fatal(err)
+	}
+
+	var clockMu sync.Mutex
+	currentTime := t1229
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return currentTime
+	}
+	setClock := func(ts time.Time) {
+		clockMu.Lock()
+		currentTime = ts
+		clockMu.Unlock()
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	runner := NewRunner(store, provider.NewRegistry(fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			close(started)
+			<-release
+			// Simulates browser_action completing at 12:31 (after 12:30 planned_at) for a job started at 12:29.
+			return provider.CheckInResult{Succeeded: true, Message: "manual browser_action ok", CheckedAt: t1231}, nil
+		}
+		return provider.CheckInResult{Succeeded: true, Message: "scheduled 12:30 ok", CheckedAt: t1232}, nil
+	}}), RunnerOptions{Sleeper: noSleep, Random: noRandom, Now: nowFn})
+	defer runner.Close()
+
+	manualJob, err := runner.Enqueue(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	sched := NewScheduler(store, runner, config.ScheduleConfig{}, SchedulerOptions{Now: nowFn, Random: noRandom})
+	// 12:30 Tick while manual job is running must NOT track the manual job in s.pending.
+	setClock(t1230)
+	if err := sched.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Manual job finishes at 12:31 with CheckedAt=12:31 (after 12:30).
+	setClock(t1231)
+	close(release)
+	if j := awaitJob(t, runner, manualJob.ID); j.Status != JobSucceeded {
+		t.Fatalf("manual job failed: %+v", j)
+	}
+
+	// Verify restart immediately after 12:31 does NOT treat the 12:29-started manual run as fulfilling 12:30.
+	acctAfterManual, err := store.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acctAfterManual.PlannedAt == nil || !acctAfterManual.PlannedAt.Equal(t1230) {
+		t.Fatalf("expected planned_at to remain 12:30, got %v", acctAfterManual.PlannedAt)
+	}
+	if acctAfterManual.LastSuccessStartedAt == nil || !acctAfterManual.LastSuccessStartedAt.Equal(t1229) {
+		t.Fatalf("expected LastSuccessStartedAt=12:29, got %v", acctAfterManual.LastSuccessStartedAt)
+	}
+	restartedBeforeSlot := NewScheduler(store, runner, config.ScheduleConfig{}, SchedulerOptions{Now: nowFn, Random: noRandom})
+	if restartedBeforeSlot.doneForPlanned(acctAfterManual, t1230) {
+		t.Fatal("restart doneForPlanned must not accept a 12:29-started manual run whose CheckedAt is 12:31")
+	}
+
+	// Next Tick at 12:31 dispatches the formal 12:30 scheduled job.
+	if err := sched.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for calls.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected formal 12:30 scheduled job to run after 12:29 manual finished, calls=%d", calls.Load())
+	}
+
+	// Wait for the scheduled job to finish, then Tick advances planned_at to tomorrow 12:30 and never repeats.
+	setClock(t1232)
+	for time.Now().Before(deadline) {
+		a, err := store.GetAccount(ctx, id)
+		if err == nil && a.LastAttemptPlannedAt != nil && a.LastAttemptPlannedAt.Equal(t1230) && a.Status == "succeeded" {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := sched.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	acctAfterSched, err := store.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tomorrow1230 := time.Date(2026, 12, 17, 12, 30, 0, 0, loc).UTC()
+	if acctAfterSched.PlannedAt == nil || !acctAfterSched.PlannedAt.Equal(tomorrow1230) {
+		t.Fatalf("expected planned_at to advance to tomorrow 12:30 (%v), got %v", tomorrow1230, acctAfterSched.PlannedAt)
+	}
+	// Repeating Tick and restart after formal completion must NOT trigger a 3rd run.
+	if err := sched.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	restartedAfterSlot := NewScheduler(store, runner, config.ScheduleConfig{}, SchedulerOptions{Now: nowFn, Random: noRandom})
+	if err := restartedAfterSlot.initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := restartedAfterSlot.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("formal scheduled run must not repeat after completion/restart: calls=%d", calls.Load())
 	}
 }

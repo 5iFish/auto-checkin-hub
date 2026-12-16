@@ -491,6 +491,81 @@ async function runScenario(name, fetchHandler) {
   resolveOld401({ ok: false, status: 401, json: async () => ({ error: "expired" }) });
   await s7.flushMicrotasks();
   assert.strictEqual(s7.storage.get("ach-session"), "fresh-token", "stale 401 cleared fresh session token");
+
+  // Scenario 8: Delayed 401 responses from runCheckin and refreshAccount
+  // must never clear a newly issued session token or overwrite new session messages.
+  let resolveOldCheckin401;
+  let resolveOldRefresh401;
+  const s8 = await runScenario("stale-401-dashboard-checkin-refresh", (path) => {
+    if (path === "/api/v1/health") return ok({ status: "ok" });
+    if (path === "/api/v1/settings") return ok({ checkin_at: "09:00", jitter_minutes: 0, timezone: "UTC" });
+    if (path === "/api/v1/system/info") return ok({ version: "test", providers: [], browser: {} });
+    if (path === "/api/v1/proxies") return ok({ proxies: [] });
+    if (path.startsWith("/api/v1/usage/summary")) return ok({ totals: {}, accounts: [], models: [], series: [] });
+    if (path === "/api/v1/accounts") {
+      return ok({ accounts: [{ id: 5, name: "chatflows", site_type: "sub2api", base_url: "https://site.test", auth_mode: "password", checkin_mode: "browser_action", status: "succeeded" }] });
+    }
+    if (path === "/api/v1/jobs") return ok({ jobs: [] });
+    if (path === "/api/v1/accounts/5/checkin") return new Promise((resolve) => { resolveOldCheckin401 = resolve; });
+    if (path === "/api/v1/accounts/5/refresh") return new Promise((resolve) => { resolveOldRefresh401 = resolve; });
+    return ok({});
+  });
+  const collectButtons = (root) => {
+    const out = [];
+    const walk = (n) => {
+      if (!n || typeof n !== "object") return;
+      if (n.tagName === "BUTTON") out.push(n);
+      for (const c of n.children || []) walk(c);
+    };
+    walk(root);
+    return out;
+  };
+  const cardButtons = collectButtons(s8.getNode("#accounts-list"));
+  const checkinBtn = cardButtons.find((b) => b.textContent === "立即签到");
+  const refreshBtn = cardButtons.find((b) => b.textContent === "刷新数据");
+  assert.ok(checkinBtn && refreshBtn, "expected checkin and refresh buttons on rendered card");
+  checkinBtn.click();
+  refreshBtn.click();
+  await s8.flushMicrotasks();
+  // Simulate token rotation / re-login.
+  s8.getNode("#logout").click();
+  s8.storage.set("ach-session", "relogin-token-2");
+  s8.getNode("#accounts-message").textContent = "fresh-session-ready";
+  resolveOldCheckin401({ ok: false, status: 401, json: async () => ({ error: "old checkin expired" }) });
+  resolveOldRefresh401({ ok: false, status: 401, json: async () => ({ error: "old refresh expired" }) });
+  await s8.flushMicrotasks();
+  assert.strictEqual(s8.storage.get("ach-session"), "relogin-token-2", "stale checkin/refresh 401 cleared fresh session token");
+  assert.strictEqual(s8.getNode("#accounts-message").textContent, "fresh-session-ready", "stale checkin/refresh 401 overwrote fresh message");
+  // Scenario 9: Even if token changes directly without epoch bump, requestToken guard must protect the new token.
+  let resolveDirect401;
+  const s9 = await runScenario("stale-401-token-mismatch-without-logout", (path) => {
+    if (path === "/api/v1/health") return ok({ status: "ok" });
+    if (path === "/api/v1/settings") return new Promise((resolve) => { resolveDirect401 = resolve; });
+    if (path === "/api/v1/system/info") return ok({ version: "test", providers: [], browser: {} });
+    return ok({});
+  });
+  s9.storage.set("ach-session", "rotated-token-3");
+  resolveDirect401({ ok: false, status: 401, json: async () => ({ error: "old dashboard expired" }) });
+  await s9.flushMicrotasks();
+  assert.strictEqual(s9.storage.get("ach-session"), "rotated-token-3", "stale loadDashboard 401 cleared rotated session token");
+  // Scenario 10: Delayed non-401 usage summary failure after logout/relogin must not overwrite fresh #stats-meta.
+  let rejectOldStats;
+  const s10 = await runScenario("stale-usage-summary-non401-error", (path) => {
+    if (path === "/api/v1/health") return ok({ status: "ok" });
+    if (path === "/api/v1/settings") return ok({ checkin_at: "09:00", jitter_minutes: 0, timezone: "UTC" });
+    if (path === "/api/v1/system/info") return ok({ version: "test", providers: [], browser: {} });
+    if (path === "/api/v1/proxies") return ok({ proxies: [] });
+    if (path === "/api/v1/accounts") return ok({ accounts: [] });
+    if (path === "/api/v1/jobs") return ok({ jobs: [] });
+    if (path.startsWith("/api/v1/usage/summary")) return new Promise((_, reject) => { rejectOldStats = reject; });
+    return ok({});
+  });
+  s10.getNode("#logout").click();
+  s10.storage.set("ach-session", "fresh-stats-token");
+  s10.getNode("#stats-meta").textContent = "fresh-stats-meta";
+  rejectOldStats(new Error("old stats 500"));
+  await s10.flushMicrotasks();
+  assert.strictEqual(s10.getNode("#stats-meta").textContent, "fresh-stats-meta", "stale non-401 usage summary error overwrote fresh stats meta");
   console.log("FRONTEND_POLLING_TESTS_OK");
 })().catch((err) => {
   console.error(err);

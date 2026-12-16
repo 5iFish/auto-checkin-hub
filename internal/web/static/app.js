@@ -771,6 +771,8 @@
 
   async function loadUsageSummary(forceRefresh = false) {
     const seq = ++statsSeq;
+    const epoch = authEpoch;
+    const token = sessionToken();
     const metaEl = document.querySelector("#stats-meta");
     const refreshBtn = document.querySelector("#stats-refresh");
     if (metaEl) {
@@ -786,12 +788,14 @@
         ? `/api/v1/usage/summary/refresh?window=${encodeURIComponent(statsWindow)}`
         : `/api/v1/usage/summary?window=${encodeURIComponent(statsWindow)}`;
       const data = await api(path, { method: forceRefresh ? "POST" : "GET", timeoutMs: API_LONG_TIMEOUT_MS });
-      if (seq !== statsSeq) return;
+      if (seq !== statsSeq || epoch !== authEpoch || token !== sessionToken()) return;
       statsData = data;
       renderUsageSummary();
     } catch (error) {
       if (seq !== statsSeq) return;
-      if (!setAuthError(error) && metaEl) {
+      if (setAuthError(error, epoch, token)) return;
+      if (epoch !== authEpoch || token !== sessionToken()) return;
+      if (metaEl) {
         metaEl.classList.add("is-warn");
         metaEl.textContent = `用量统计加载失败：${error.message}`;
       }
@@ -807,10 +811,11 @@
 
   async function api(path, options = {}) {
     const requestEpoch = authEpoch;
+    const requestToken = sessionToken();
     const { timeoutMs = API_DEFAULT_TIMEOUT_MS, signal: externalSignal, ...fetchOptions } = options;
     const headers = new Headers(fetchOptions.headers || {});
     if (fetchOptions.body) headers.set("Content-Type", "application/json");
-    if (sessionToken()) headers.set("Authorization", `Bearer ${sessionToken()}`);
+    if (requestToken) headers.set("Authorization", `Bearer ${requestToken}`);
     const controller = typeof AbortController === "function" && timeoutMs > 0 ? new AbortController() : null;
     let timedOut = false;
     let timerId = null;
@@ -841,6 +846,7 @@
         const error = new Error(payload.error || `请求失败 (${response.status})`);
         error.status = response.status;
         error.authEpoch = requestEpoch;
+        error.requestToken = requestToken;
         throw error;
       }
       return payload;
@@ -1058,9 +1064,12 @@
     scheduleRunningPoll(1500);
   }
 
-  function setAuthError(error) {
+  function setAuthError(error, expectedEpoch = undefined, expectedToken = undefined) {
     if (error.status !== 401) return false;
-    if (error.authEpoch !== undefined && error.authEpoch !== authEpoch) return true;
+    const reqEpoch = error.authEpoch !== undefined ? error.authEpoch : expectedEpoch;
+    const reqToken = error.requestToken !== undefined ? error.requestToken : expectedToken;
+    if (reqEpoch !== undefined && reqEpoch !== authEpoch) return true;
+    if (reqToken !== undefined && reqToken !== sessionToken()) return true;
     authEpoch += 1;
     stopPolling(true);
     sessionStorage.removeItem(tokenKey);
@@ -1259,6 +1268,7 @@
 
   async function loadAccounts() {
     const requestID = ++accountLoadSequence;
+    const epoch = authEpoch;
     const token = sessionToken();
     const stateEpoch = accountStateEpoch;
     try {
@@ -1267,7 +1277,7 @@
         api("/api/v1/proxies"),
         api("/api/v1/jobs").catch(() => ({ jobs: null })),
       ]);
-      if (requestID !== accountLoadSequence || token !== sessionToken() || stateEpoch !== accountStateEpoch) return;
+      if (requestID !== accountLoadSequence || epoch !== authEpoch || token !== sessionToken() || stateEpoch !== accountStateEpoch) return;
       proxies = proxyResult.proxies || [];
       const accounts = result.accounts || [];
       const { activeCount } = syncActiveRuns(accounts, jobsResult.jobs);
@@ -1279,17 +1289,19 @@
         stopPolling(false);
       }
     } catch (error) {
-      if (requestID !== accountLoadSequence || token !== sessionToken() || stateEpoch !== accountStateEpoch) return;
-      if (!setAuthError(error)) {
-        accountsMessage.textContent = error.message;
-        if (!accountsList.querySelector("article")) accountsList.replaceChildren(el("p", "读取账号失败，请刷新页面重试。", "empty-state"));
-      }
+      if (setAuthError(error, epoch, token)) return;
+      if (requestID !== accountLoadSequence || epoch !== authEpoch || token !== sessionToken() || stateEpoch !== accountStateEpoch) return;
+      accountsMessage.textContent = error.message;
+      if (!accountsList.querySelector("article")) accountsList.replaceChildren(el("p", "读取账号失败，请刷新页面重试。", "empty-state"));
     }
   }
 
   async function loadDashboard() {
+    const epoch = authEpoch;
+    const token = sessionToken();
     try {
       const [settings, system] = await Promise.all([api("/api/v1/settings"), api("/api/v1/system/info")]);
+      if (epoch !== authEpoch || token !== sessionToken()) return;
       schedule = settings;
       settingsForm.elements.checkin_at.value = settings.checkin_at;
       settingsForm.elements.jitter_minutes.value = settings.jitter_minutes;
@@ -1311,7 +1323,8 @@
       await loadAccounts();
       void loadUsageSummary(false);
     } catch (error) {
-      if (setAuthError(error)) return;
+      if (setAuthError(error, epoch, token)) return;
+      if (epoch !== authEpoch || token !== sessionToken()) return;
       settingsMessage.textContent = error.message;
     }
   }
@@ -1464,9 +1477,12 @@
   function editAccount(account) { showAccountEditor(account); }
 
   async function runCheckin(id) {
+    const epoch = authEpoch;
+    const token = sessionToken();
     accountsMessage.textContent = "正在创建签到任务…";
     try {
       const job = await api(`/api/v1/accounts/${id}/checkin`, { method: "POST" });
+      if (epoch !== authEpoch || token !== sessionToken()) return;
       if (TERMINAL_JOB_STATUSES.has(job.status)) {
         const ev = job.evidence_level && job.evidence_level !== "none" ? `（证据：${job.evidence_level}）` : "";
         const reward = job.reward ? `，奖励：${job.reward}` : "";
@@ -1482,14 +1498,19 @@
       }
       markAccountsRunningOptimistically([id], [job]);
     } catch (error) {
-      if (!setAuthError(error)) accountsMessage.textContent = error.message;
+      if (setAuthError(error, epoch, token)) return;
+      if (epoch !== authEpoch || token !== sessionToken()) return;
+      accountsMessage.textContent = error.message;
     }
   }
 
   async function refreshAccount(id) {
+    const epoch = authEpoch;
+    const token = sessionToken();
     accountsMessage.textContent = "正在更新余额、模型与用量…";
     try {
       const cache = await api(`/api/v1/accounts/${id}/refresh`, { method: "POST", timeoutMs: API_LONG_TIMEOUT_MS });
+      if (epoch !== authEpoch || token !== sessionToken()) return;
       if (Array.isArray(cache?.warnings) && cache.warnings.length > 0) {
         accountsMessage.textContent = `账号数据已更新（部分告警：${cache.warnings.join("；")}）`;
       } else {
@@ -1497,11 +1518,15 @@
       }
       await loadAccounts();
     } catch (error) {
-      if (!setAuthError(error)) accountsMessage.textContent = error.message;
+      if (setAuthError(error, epoch, token)) return;
+      if (epoch !== authEpoch || token !== sessionToken()) return;
+      accountsMessage.textContent = error.message;
     }
   }
 
   async function showLogs(account) {
+    const epoch = authEpoch;
+    const token = sessionToken();
     document.querySelector("#history-account").textContent = account.name;
     const content = document.querySelector("#history-content");
     const count = document.querySelector("#history-count");
@@ -1511,7 +1536,7 @@
     consoleDialogs.open(historyDialog);
     try {
       const result = await api(`/api/v1/accounts/${account.id}/logs`);
-      if (!loading.isConnected) return;
+      if (!loading.isConnected || epoch !== authEpoch || token !== sessionToken()) return;
       const logs = result.logs || [];
       count.textContent = `最近 30 天 · ${logs.length} 条记录`;
       if (!logs.length) { loading.textContent = "近 30 天暂无签到记录。"; return; }
@@ -1537,20 +1562,26 @@
       }
       content.replaceChildren(list);
     } catch (error) {
+      if (setAuthError(error, epoch, token)) return;
+      if (!loading.isConnected || epoch !== authEpoch || token !== sessionToken()) return;
       loading.classList.add("error-message");
       loading.textContent = `读取失败，${error.message}`;
-      setAuthError(error);
     }
   }
 
   async function deleteAccount(account) {
     if (!await consoleDialogs.confirmDelete('签到账号', `将永久删除“${account.name}”及其加密凭证和签到历史。此操作无法撤销。`)) return;
+    const epoch = authEpoch;
+    const token = sessionToken();
     try {
       await api(`/api/v1/accounts/${account.id}`, { method: "DELETE" });
+      if (epoch !== authEpoch || token !== sessionToken()) return;
       accountsMessage.textContent = "账号已删除。";
       await loadAccounts();
     } catch (error) {
-      if (!setAuthError(error)) accountsMessage.textContent = error.message;
+      if (setAuthError(error, epoch, token)) return;
+      if (epoch !== authEpoch || token !== sessionToken()) return;
+      accountsMessage.textContent = error.message;
     }
   }
 
@@ -1574,19 +1605,24 @@
 
   settingsForm.addEventListener("submit", async (event) => {
     event.preventDefault();
+    const epoch = authEpoch;
+    const token = sessionToken();
     settingsMessage.textContent = "正在保存…";
     const values = new FormData(settingsForm);
     const buttonEl = settingsForm.querySelector("button[type=submit]");
     buttonEl.disabled = true;
     try {
       schedule = await api("/api/v1/settings", { method: "PUT", body: JSON.stringify({ checkin_at: values.get("checkin_at"), jitter_minutes: Number(values.get("jitter_minutes")), timezone: values.get("timezone") }) });
+      if (epoch !== authEpoch || token !== sessionToken()) return;
       settingsForm.elements.checkin_at.value = schedule.checkin_at;
       settingsForm.elements.jitter_minutes.value = schedule.jitter_minutes;
       settingsForm.elements.timezone.value = schedule.timezone;
       settingsMessage.textContent = "排程已保存并应用到账号。";
       await loadAccounts();
     } catch (error) {
-      if (!setAuthError(error)) settingsMessage.textContent = error.message;
+      if (setAuthError(error, epoch, token)) return;
+      if (epoch !== authEpoch || token !== sessionToken()) return;
+      settingsMessage.textContent = error.message;
     } finally {
       buttonEl.disabled = false;
     }
@@ -1614,20 +1650,27 @@
     };
     const cleared = clearedPageCheckInFields();
     if (id && cleared.length) payload.clear_page_checkin_fields = cleared;
+    const epoch = authEpoch;
+    const token = sessionToken();
     const current = consoleDialogs.busy(accountForm, true);
     try {
       await api(id ? `/api/v1/accounts/${id}` : "/api/v1/accounts", { method: id ? "PUT" : "POST", body: JSON.stringify(payload) });
+      if (epoch !== authEpoch || token !== sessionToken()) return;
       if (current()) accountDialog.close();
       accountsMessage.textContent = "账号已保存。";
       await loadAccounts();
     } catch (error) {
-      if (!setAuthError(error) && current()) consoleDialogs.saveError(accountForm, error.message);
+      if (setAuthError(error, epoch, token)) return;
+      if (epoch !== authEpoch || token !== sessionToken()) return;
+      if (current()) consoleDialogs.saveError(accountForm, error.message);
     } finally {
       if (current()) consoleDialogs.busy(accountForm, false);
     }
   });
 
   document.querySelector("#probe-site").addEventListener("click", async () => {
+    const epoch = authEpoch;
+    const token = sessionToken();
     const message = document.querySelector("#probe-message");
     const address = accountForm.elements.base_url;
     if (!consoleDialogs.validate(address)) return consoleDialogs.reveal(address);
@@ -1635,21 +1678,25 @@
     message.textContent = "正在探测…";
     try {
       const result = await api("/api/v1/providers/probe", { method: "POST", body: JSON.stringify({ site_type: accountForm.elements.site_type.value, base_url: accountForm.elements.base_url.value, proxy_id: Number(accountForm.elements.proxy_id.value || 0) }) });
+      if (epoch !== authEpoch || token !== sessionToken()) return;
       const capabilities = result.capabilities || {};
       message.textContent = `探测成功${capabilities.legacy ? "（legacy 兼容模式）" : capabilities.version ? `（${capabilities.version}）` : ""}：签到 ${capabilities.check_in ? "可尝试" : "关闭"} · OAuth ${capabilities.oauth_providers?.join(" / ") || (capabilities.oauth ? "支持" : "未启用")} · Turnstile ${capabilities.turnstile ? "检测到" : "未检测到"}`;
     } catch (error) {
-      if (!setAuthError(error)) {
-        message.classList.add("error-message");
-        message.textContent = error.message;
-      }
+      if (setAuthError(error, epoch, token)) return;
+      if (epoch !== authEpoch || token !== sessionToken()) return;
+      message.classList.add("error-message");
+      message.textContent = error.message;
     }
   });
 
   document.querySelector("#add-account").addEventListener("click", () => showAccountEditor());
   document.querySelector("#run-all").addEventListener("click", async () => {
+    const epoch = authEpoch;
+    const token = sessionToken();
     accountsMessage.textContent = "正在提交全量签到任务…";
     try {
       const result = await api("/api/v1/checkin/run-all", { method: "POST" });
+      if (epoch !== authEpoch || token !== sessionToken()) return;
       const jobs = Array.isArray(result.jobs) ? result.jobs : [];
       const activeJobs = jobs.filter((job) => job && !TERMINAL_JOB_STATUSES.has(job.status));
       if (activeJobs.length > 0) {
@@ -1659,7 +1706,9 @@
         await loadAccounts();
       }
     } catch (error) {
-      if (!setAuthError(error)) accountsMessage.textContent = error.message;
+      if (setAuthError(error, epoch, token)) return;
+      if (epoch !== authEpoch || token !== sessionToken()) return;
+      accountsMessage.textContent = error.message;
     }
   });
   document.querySelectorAll("[data-stats-window]").forEach((btn) => {

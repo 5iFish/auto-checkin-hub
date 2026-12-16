@@ -494,3 +494,157 @@ func TestPageCheckInPostLoginWaitPreventsDuplicateLocalLoginSubmissions(t *testi
 		t.Fatalf("expected post-login wait to prevent duplicate login submissions, got %d fills", len(sess.fills))
 	}
 }
+
+func TestPageCheckInSameOriginIframeAlreadyCheckedInSkipsVLM(t *testing.T) {
+	store, id := testStore(t)
+	sess := &pageCheckInSession{
+		fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/custom/daily-checkin", Ready: true, DocumentStatus: 200}},
+		initialDOM: &browser.DOMSnapshot{
+			URL: "https://site.test/custom/daily-checkin",
+			Refs: []agentbrowser.Ref{
+				{ID: "e14", Role: "link", Name: "每日签到"},
+				{ID: "e22", Role: "button", Name: "已领取，等待下次 12:00", Disabled: true},
+			},
+			BodyText:   "每日签到\n状态\n本轮已签到\n已领取，等待下次 12:00",
+			Timezone:   "Asia/Shanghai",
+			CapturedAt: time.Date(2026, 12, 16, 0, 18, 0, 0, time.UTC),
+		},
+	}
+	var vlmCalls atomic.Int32
+	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+		vlmCalls.Add(1)
+		return llm.Decision{Action: llm.ActionDone}, "deepseek", nil
+	}}
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return sess, nil }}, vision, store, baseAccess(id, "browser_action"), nil)
+	res, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{
+		AccountID: id, Site: provider.SiteSub2API, URL: "https://site.test/custom/daily-checkin",
+		Metadata: map[string]string{"action": "browser_action"},
+	})
+	if err != nil {
+		t.Fatalf("expected same-origin iframe already_checked_in to succeed without step limit, got %v", err)
+	}
+	if res.Solution.ActionOutcome != provider.CheckInOutcomeAlreadyCheckedIn || res.Solution.EvidenceLevel != provider.EvidenceDOMState || res.Solution.ActionExecuted {
+		t.Fatalf("unexpected solution: %+v", res.Solution)
+	}
+	if vlmCalls.Load() != 0 {
+		t.Fatalf("expected 0 VLM calls when same-origin iframe DOM confirms already_checked_in, got %d", vlmCalls.Load())
+	}
+}
+
+func TestPageCheckInRepeatedModelDoneWithoutEvidenceFailsBounded(t *testing.T) {
+	store, id := testStore(t)
+	sess := &pageCheckInSession{
+		fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console", Ready: true, DocumentStatus: 200}},
+		initialDOM: &browser.DOMSnapshot{
+			URL:      "https://site.test/console",
+			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+			BodyText: "控制台\n点击下方按钮签到",
+		},
+	}
+	var vlmCalls atomic.Int32
+	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+		vlmCalls.Add(1)
+		return llm.Decision{Action: llm.ActionDone, Confidence: 0.95}, "deepseek", nil
+	}}
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return sess, nil }}, vision, store, baseAccess(id, "browser_action"), func(o *Options) {
+		o.MaxSteps = 10
+	})
+	_, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{
+		AccountID: id, Site: provider.SiteSub2API, URL: "https://site.test/console",
+		Metadata: map[string]string{"action": "browser_action"},
+	})
+	var classified *ClassifiedError
+	if !errors.As(err, &classified) || classified.Category != "unverified_done_loop" {
+		t.Fatalf("expected ClassifiedError(unverified_done_loop), got %v", err)
+	}
+	if vlmCalls.Load() != maxConsecutiveUnverifiedDone {
+		t.Fatalf("expected bounded %d VLM calls instead of burning all 10 steps, got %d", maxConsecutiveUnverifiedDone, vlmCalls.Load())
+	}
+}
+
+func TestPageCheckInUnverifiedDoneCounterResetsOnReloadAndLoginRelocation(t *testing.T) {
+	t.Run("http_5xx reload resets consecutiveUnverifiedDone", func(t *testing.T) {
+		store, id := testStore(t)
+		var vlmCalls atomic.Int32
+		sess := &pageCheckInSession{
+			fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console", Ready: true, DocumentStatus: 200}},
+			initialDOM: &browser.DOMSnapshot{
+				URL:      "https://site.test/console",
+				Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+				BodyText: "控制台\n点击下方按钮签到",
+			},
+		}
+		sess.observe = func(f *fakeSession) browser.State {
+			// After 2 unverified done calls, return 502 until the solver triggers a reload Navigate.
+			if vlmCalls.Load() == 2 && len(sess.navHistory) < 2 {
+				return browser.State{URL: "https://site.test/console", Ready: true, DocumentStatus: 502}
+			}
+			return browser.State{URL: "https://site.test/console", Ready: true, DocumentStatus: 200}
+		}
+		vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+			vlmCalls.Add(1)
+			return llm.Decision{Action: llm.ActionDone, Confidence: 0.9}, "deepseek", nil
+		}}
+		s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return sess, nil }}, vision, store, baseAccess(id, "browser_action"), func(o *Options) {
+			o.MaxSteps = 10
+		})
+		_, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{
+			AccountID: id, Site: provider.SiteSub2API, URL: "https://site.test/console",
+			Metadata: map[string]string{"action": "browser_action"},
+		})
+		var classified *ClassifiedError
+		if !errors.As(err, &classified) || classified.Category != "unverified_done_loop" {
+			t.Fatalf("expected ClassifiedError(unverified_done_loop), got %v", err)
+		}
+		// 2 before reload (reset to 0) + 3 after reload = 5 total VLM calls.
+		if vlmCalls.Load() != 2+maxConsecutiveUnverifiedDone {
+			t.Fatalf("expected reload to reset unverified done counter (want %d VLM calls), got %d", 2+maxConsecutiveUnverifiedDone, vlmCalls.Load())
+		}
+	})
+
+	t.Run("localLogin and relocation reset consecutiveUnverifiedDone", func(t *testing.T) {
+		store, id := testStore(t)
+		var vlmCalls atomic.Int32
+		loginTriggered := false
+		sess := &pageCheckInSession{
+			fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/checkin", Ready: true, DocumentStatus: 200}},
+			initialDOM: &browser.DOMSnapshot{
+				URL:      "https://site.test/checkin",
+				Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+				BodyText: "控制台\n点击下方按钮签到",
+			},
+		}
+		sess.observe = func(f *fakeSession) browser.State {
+			if vlmCalls.Load() == 2 && !loginTriggered {
+				loginTriggered = true
+				f.state = browser.State{URL: "https://site.test/login", Ready: true, LoginRequired: true, DocumentStatus: 200}
+			}
+			return f.state
+		}
+		sess.fill = func(f *fakeSession, _ browser.LoginInput) {
+			// Lands on /home after login so solver must relocate back to /checkin.
+			f.state = browser.State{URL: "https://site.test/home", Ready: true, LoginRequired: false, DocumentStatus: 200}
+		}
+		access := baseAccess(id, "browser_action")
+		access.Logins = []Login{{Input: browser.LoginInput{Origin: "https://site.test", Username: "u", Password: "p"}}}
+		vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+			vlmCalls.Add(1)
+			return llm.Decision{Action: llm.ActionDone, Confidence: 0.9}, "deepseek", nil
+		}}
+		s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return sess, nil }}, vision, store, access, func(o *Options) {
+			o.MaxSteps = 10
+		})
+		_, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{
+			AccountID: id, Site: provider.SiteSub2API, URL: "https://site.test/checkin",
+			Metadata: map[string]string{"action": "browser_action"},
+		})
+		var classified *ClassifiedError
+		if !errors.As(err, &classified) || classified.Category != "unverified_done_loop" {
+			t.Fatalf("expected ClassifiedError(unverified_done_loop), got %v", err)
+		}
+		// 2 before login/relocation (reset to 0) + 3 after relocation = 5 total VLM calls.
+		if vlmCalls.Load() != 2+maxConsecutiveUnverifiedDone {
+			t.Fatalf("expected localLogin/relocation to reset unverified done counter (want %d VLM calls), got %d", 2+maxConsecutiveUnverifiedDone, vlmCalls.Load())
+		}
+	})
+}
