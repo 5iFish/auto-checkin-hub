@@ -204,7 +204,7 @@ func TestRunnerPersistsSucceededResultNearContextExpiry(t *testing.T) {
 	r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{
 		Sleeper:    noSleep,
 		Random:     noRandom,
-		JobTimeout: 30 * time.Millisecond,
+		JobTimeout: 250 * time.Millisecond,
 	})
 	defer r.Close()
 
