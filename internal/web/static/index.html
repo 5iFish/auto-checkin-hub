@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="light">
-  <title>自动签到中心</title>
+  <title>New API × Sub2API · 自动签到中心</title>
+  <link rel="icon" type="image/svg+xml" href="/brand-mark.svg">
   <link rel="stylesheet" href="/app.css">
   <script src="/account-format.js" defer></script>
   <script src="/dialogs.js" defer></script>
@@ -22,7 +23,7 @@
   </svg>
   <main class="shell">
     <header class="topbar">
-      <h1><a class="brand" href="/" aria-label="自动签到中心首页"><span class="brand-mark" aria-hidden="true">签</span>自动签到中心</a></h1>
+      <h1><a class="brand" href="/" aria-label="New API 与 Sub2API 自动签到中心首页"><img class="brand-mark" src="/brand-mark.svg" alt=""><span>New API × Sub2API <small>自动签到中心</small></span></a></h1>
       <nav class="tabs" aria-label="控制台导航">
         <button type="button" class="tab active" data-tab="accounts-panel" aria-current="page">账号与签到</button>
         <button type="button" class="tab" data-tab="llm-panel">大模型 VLM</button>
@@ -75,6 +76,20 @@
     </section>
 
     <section id="accounts-panel" class="accounts-section tab-panel" aria-labelledby="accounts-title">
+      <section id="usage-stats-panel" class="stats-panel" aria-labelledby="usage-stats-title">
+        <div class="stats-header">
+          <div class="stats-heading"><h2 id="usage-stats-title" tabindex="-1">用量统计</h2></div>
+          <div class="stats-controls">
+            <div class="stats-tabs" role="tablist" aria-label="统计区间"><button type="button" data-stats-window="24h" role="tab" aria-selected="false">24 小时</button><button type="button" data-stats-window="7d" role="tab" aria-selected="true">7 天</button><button type="button" data-stats-window="30d" role="tab" aria-selected="false">30 天</button></div>
+            <label class="refresh-interval"><span>自动刷新</span><select id="dashboard-refresh-interval" aria-label="用量和签到概览自动刷新间隔"><option value="0">关闭</option><option value="60">1 分钟</option><option value="300">5 分钟</option><option value="900">15 分钟</option><option value="30">30 秒</option><option value="custom">自定义</option></select><input id="dashboard-refresh-custom" type="number" min="15" max="3600" step="15" aria-label="自定义刷新间隔秒数" placeholder="秒" hidden></label>
+            <button id="stats-refresh" class="button button-quiet stats-refresh-btn" type="button">刷新统计</button>
+          </div>
+        </div>
+        <p id="stats-meta" class="stats-meta" role="status" aria-live="polite">正在加载用量统计…</p>
+        <div id="stats-kpis" class="stats-kpis" aria-label="用量关键指标"><div class="kpi-tile"><span class="kpi-label">总 Tokens</span><strong id="kpi-tokens" class="kpi-value">—</strong><span id="kpi-tokens-sub" class="kpi-sub">输入 — · 输出 —</span></div><div class="kpi-tile"><span class="kpi-label">总请求数</span><strong id="kpi-calls" class="kpi-value">—</strong><span id="kpi-calls-sub" class="kpi-sub">跨站点汇总</span></div><div class="kpi-tile"><span class="kpi-label">缓存命中率</span><strong id="kpi-cache" class="kpi-value">—</strong><span id="kpi-cache-sub" class="kpi-sub">缓存 —</span></div><div class="kpi-tile"><span class="kpi-label">折算消耗</span><strong id="kpi-cost" class="kpi-value">—</strong><span id="kpi-cost-sub" class="kpi-sub">按各站汇率折算</span></div><div class="kpi-tile"><span class="kpi-label">平均 RPM / TPM</span><strong id="kpi-rate" class="kpi-value">—</strong><span id="kpi-rate-sub" class="kpi-sub">区间均值</span></div></div>
+        <div id="stats-tooltip" class="stats-tooltip" hidden></div><div class="stats-grid"><article class="stats-card"><div class="stats-card-head"><h3>用量分布</h3><div class="stats-tabs" role="tablist" aria-label="统计维度"><button type="button" data-stats-dim="account" role="tab" aria-selected="true">按账户</button><button type="button" data-stats-dim="model" role="tab" aria-selected="false">按模型</button></div></div><div id="stats-donut" class="stats-donut"></div><div id="stats-dist-list" class="stats-list"></div></article><article class="stats-card"><div class="stats-card-head"><h3>模型按时间用量趋势</h3><span id="stats-model-count" class="stats-card-meta"></span></div><div id="stats-legend" class="stats-legend" aria-label="模型图例"></div><div id="stats-bars" class="stats-bars"></div><div id="stats-model-list" class="stats-list"></div></article></div>
+      </section>
+      <section id="checkin-overview" class="checkin-overview" aria-label="签到统计"><h2>签到统计</h2><p id="checkin-overview-meta" class="checkin-overview-meta" role="status" aria-live="polite"></p><div><span>账号总数</span><strong id="checkin-total">—</strong></div><div><span>今日已签</span><strong id="checkin-done">—</strong></div><div><span>需关注</span><strong id="checkin-attention">—</strong></div></section>
       <div class="section-heading">
         <h2 id="accounts-title" tabindex="-1">签到账号</h2>
         <div class="section-actions">
@@ -90,55 +105,6 @@
       </div>
       <p id="accounts-message" class="form-message" role="status" aria-live="polite"></p>
       <div id="accounts-list" class="accounts-list"><p class="empty-state">正在读取账号…</p></div>
-
-      <section id="usage-stats-panel" class="stats-panel" aria-labelledby="usage-stats-title">
-        <div class="stats-header">
-          <div class="stats-heading">
-            <h2 id="usage-stats-title" tabindex="-1">用量统计</h2>
-            <a class="back-link" href="#accounts-title">返回签到账号 ↑</a>
-          </div>
-          <div class="stats-controls">
-            <div class="stats-tabs" role="tablist" aria-label="统计区间">
-              <button type="button" data-stats-window="24h" role="tab" aria-selected="false">24 小时</button>
-              <button type="button" data-stats-window="7d" role="tab" aria-selected="true">7 天</button>
-              <button type="button" data-stats-window="30d" role="tab" aria-selected="false">30 天</button>
-            </div>
-            <button id="stats-refresh" class="button button-quiet stats-refresh-btn" type="button">刷新统计</button>
-          </div>
-        </div>
-        <p id="stats-meta" class="stats-meta" role="status" aria-live="polite">正在加载用量统计…</p>
-        <div id="stats-kpis" class="stats-kpis" aria-label="用量关键指标">
-          <div class="kpi-tile"><span class="kpi-label">总 Tokens</span><strong id="kpi-tokens" class="kpi-value">—</strong><span id="kpi-tokens-sub" class="kpi-sub">输入 — · 输出 —</span></div>
-          <div class="kpi-tile"><span class="kpi-label">总请求数</span><strong id="kpi-calls" class="kpi-value">—</strong><span id="kpi-calls-sub" class="kpi-sub">跨站点汇总</span></div>
-          <div class="kpi-tile"><span class="kpi-label">缓存命中率</span><strong id="kpi-cache" class="kpi-value">—</strong><span id="kpi-cache-sub" class="kpi-sub">缓存 —</span></div>
-          <div class="kpi-tile"><span class="kpi-label">折算消耗</span><strong id="kpi-cost" class="kpi-value">—</strong><span id="kpi-cost-sub" class="kpi-sub">按各站汇率折算</span></div>
-          <div class="kpi-tile"><span class="kpi-label">平均 RPM / TPM</span><strong id="kpi-rate" class="kpi-value">—</strong><span id="kpi-rate-sub" class="kpi-sub">区间均值</span></div>
-        </div>
-        <div id="stats-tooltip" class="stats-tooltip" hidden></div>
-        <div class="stats-grid">
-          <article class="stats-card">
-            <div class="stats-card-head">
-              <h3>用量分布</h3>
-              <div class="stats-tabs" role="tablist" aria-label="统计维度">
-                <button type="button" data-stats-dim="account" role="tab" aria-selected="true">按账户</button>
-                <button type="button" data-stats-dim="model" role="tab" aria-selected="false">按模型</button>
-              </div>
-            </div>
-            <div id="stats-donut" class="stats-donut"></div>
-            <div id="stats-dist-list" class="stats-list"></div>
-          </article>
-          <article class="stats-card">
-            <div class="stats-card-head">
-              <h3>模型按时间用量趋势</h3>
-              <span id="stats-model-count" class="stats-card-meta"></span>
-            </div>
-            <div id="stats-legend" class="stats-legend" aria-label="模型图例"></div>
-            <div id="stats-bars" class="stats-bars"></div>
-            <div id="stats-model-list" class="stats-list"></div>
-          </article>
-        </div>
-      </section>
-
 
     </section>
 
@@ -160,7 +126,7 @@
     <section id="traces-panel" class="tab-panel" hidden>
       <div class="section-heading"><div><p class="eyebrow">AUDIT TRAIL</p><h2>过检审计回放</h2></div></div>
       <form id="traces-filter" class="filter-row"><label class="field"><span>账号 ID（留空显示全部）</span><input name="account_id" type="number" min="1"></label><button class="button button-primary" type="submit">查询最近 100 步</button></form>
-      <p class="lead">记录步骤动作、模型、坐标、耗时和验证结果。不保存模型自由文本；截图只有显式启用后才保留脱敏版本。</p>
+      <div class="audit-setting"><p class="lead">记录步骤动作、模型、坐标、耗时和验证结果。不保存模型自由文本。</p><label class="switch-row"><input id="retain-audit-screenshots" type="checkbox"><span>保留脱敏截图</span></label><span id="audit-setting-status" role="status" aria-live="polite">读取实际设置中…</span></div>
       <p id="traces-message" class="form-message" role="status"></p><div id="traces-list" class="accounts-list"></div>
     </section>
     <footer><span>仅用于自有账号及明确授权的站点</span><span>独立运行 · 凭证加密 · 零 CGO</span></footer>

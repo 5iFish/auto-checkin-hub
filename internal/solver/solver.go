@@ -1496,7 +1496,20 @@ func (s *Solver) trace(ctx context.Context, request provider.ChallengeRequest, a
 	}
 	// 不存 reason/text、页面 URL、响应正文、密码或 OTP；只保存结构化动作坐标与脱敏错误分类。
 	evidence := []byte(nil)
-	if s.options.SaveScreenshots && len(image) <= 2<<20 {
+	retainScreenshots := s.options.SaveScreenshots
+	var configured bool
+	var preference struct {
+		RetainRedactedScreenshots bool `json:"retain_redacted_screenshots"`
+	}
+	if exists, settingErr := s.options.Store.GetSetting(ctx, "dashboard_preferences", &preference); settingErr != nil {
+		return &auditError{settingErr}
+	} else if exists {
+		configured = true
+		retainScreenshots = preference.RetainRedactedScreenshots
+	}
+	// Persist only the screenshot returned by the existing redaction pipeline.
+	// Explicit saved preferences override the legacy environment default.
+	if retainScreenshots && len(image) > 0 && len(image) <= 2<<20 && (configured || s.options.SaveScreenshots) {
 		evidence = image
 	}
 	_, err := s.options.Store.SaveChallengeTrace(ctx, storage.ChallengeTrace{AccountID: a.AccountID, ChallengeType: visualCategory(a.Goal.Kind), Status: status, Metadata: metadata, Evidence: evidence, CreatedAt: s.options.Now()})
