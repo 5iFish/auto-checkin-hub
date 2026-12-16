@@ -60,6 +60,10 @@ func TestRetryTransientStepAndTerminalPaths(t *testing.T) {
 	for _, mode := range []string{"observe", "snapshot", "cookies", "navigate", "invalid", "failed", "model", "missing", "execute"} {
 		t.Run(mode, func(t *testing.T) {
 			b := &brokenSession{fakeSession: &fakeSession{}, fail: mode}
+			b.execute = func(f *fakeSession, _ llm.Decision) error {
+				f.state = browser.State{URL: "https://site.test", Ready: true, DocumentStatus: http.StatusOK, Completed: true, Outcome: provider.CheckInOutcomeSucceeded, EvidenceLevel: provider.EvidenceNetwork}
+				return nil
+			}
 			if mode == "execute" {
 				b.execute = func(*fakeSession, llm.Decision) error { return errors.New("temporary") }
 			}
@@ -75,7 +79,7 @@ func TestRetryTransientStepAndTerminalPaths(t *testing.T) {
 			case "missing":
 				vision = nil
 			}
-			s := makeSolver(t, factory, vision, nil, baseAccess(0, "page_interaction"), nil)
+			s := makeSolver(t, factory, vision, nil, baseAccess(0, "browser_action"), nil)
 			_, err := s.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeUnknown, URL: "https://site.test"})
 			if mode == "observe" {
 				if err != nil {
@@ -92,7 +96,7 @@ func TestRetryTransientStepAndTerminalPaths(t *testing.T) {
 }
 
 func TestConfigurationExpiryPersistenceAndAuditFailures(t *testing.T) {
-	factory := &fakeFactory{make: func(int) (browser.Session, error) { return &fakeSession{state: browser.State{Completed: true}}, nil }}
+	factory := &fakeFactory{make: func(int) (browser.Session, error) { return &fakeSession{}, nil }}
 	for _, options := range []Options{{Browser: factory, MaxSteps: 31}, {Browser: factory, PassiveChecks: -1}, {Browser: factory, MaxProxyAttempts: 6}} {
 		if _, err := New(options); err == nil {
 			t.Fatal("非法配置")
@@ -111,7 +115,7 @@ func TestConfigurationExpiryPersistenceAndAuditFailures(t *testing.T) {
 	if _, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test", ExpiresAt: time.Now().Add(-time.Hour)}); err == nil {
 		t.Fatal("过期请求")
 	}
-	a := baseAccess(0, "page_interaction")
+	a := baseAccess(0, "browser_action")
 	s = makeSolver(t, factory, nil, nil, a, func(o *Options) {
 		o.Persist = func(context.Context, Access, Result) error { return errors.New("disk") }
 	})
@@ -201,7 +205,7 @@ func (v *scriptedVision) Decide(ctx context.Context, req llm.DecisionRequest) (l
 
 func TestVLMTransientRetriesClassifiedTraceTimeoutAndHTTP5xxReload(t *testing.T) {
 	// 1. Default solver timeout is 5m and ACH_SOLVER_TIMEOUT overrides it.
-	factoryNoop := &fakeFactory{make: func(int) (browser.Session, error) { return &fakeSession{state: browser.State{Completed: true}}, nil }}
+	factoryNoop := &fakeFactory{make: func(int) (browser.Session, error) { return &fakeSession{}, nil }}
 	t.Setenv("ACH_SOLVER_TIMEOUT", "")
 	sDef, err := New(Options{Browser: factoryNoop})
 	if err != nil {
@@ -223,6 +227,10 @@ func TestVLMTransientRetriesClassifiedTraceTimeoutAndHTTP5xxReload(t *testing.T)
 	// and traces record real model name + sanitized error_category.
 	store, id := testStore(t)
 	session := &fakeSession{}
+	session.execute = func(f *fakeSession, _ llm.Decision) error {
+		f.state = browser.State{URL: "https://site.test", Ready: true, DocumentStatus: http.StatusOK, Completed: true, Outcome: provider.CheckInOutcomeSucceeded, EvidenceLevel: provider.EvidenceNetwork}
+		return nil
+	}
 	factory := &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}
 	vision := &scriptedVision{fn: func(call int) (llm.Decision, string, error) {
 		switch call {
@@ -234,7 +242,7 @@ func TestVLMTransientRetriesClassifiedTraceTimeoutAndHTTP5xxReload(t *testing.T)
 			return llm.Decision{Action: llm.ActionClickMark, MarkID: 1}, "deepseek", nil
 		}
 	}}
-	s := makeSolver(t, factory, vision, store, baseAccess(id, "page_interaction"), func(o *Options) { o.MaxSteps = 6 })
+	s := makeSolver(t, factory, vision, store, baseAccess(id, "browser_action"), func(o *Options) { o.MaxSteps = 6 })
 	if _, err := s.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeUnknown, URL: "https://site.test"}); err != nil {
 		t.Fatalf("transient VLM errors should retry and succeed on same session: %v", err)
 	}
@@ -268,7 +276,7 @@ func TestVLMTransientRetriesClassifiedTraceTimeoutAndHTTP5xxReload(t *testing.T)
 	failVision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
 		return llm.Decision{}, "deepseek", &llm.CallError{Provider: "deepseek", Model: "deepseek-v4-1-flash", Category: llm.ErrCategoryMaxTokensExhausted, Err: llm.ErrMaxTokensExhausted}
 	}}
-	s2 := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return &fakeSession{}, nil }}, failVision, store2, baseAccess(id2, "page_interaction"), func(o *Options) { o.MaxSteps = 10 })
+	s2 := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return &fakeSession{}, nil }}, failVision, store2, baseAccess(id2, "browser_action"), func(o *Options) { o.MaxSteps = 10 })
 	_, err = s2.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeUnknown, URL: "https://site.test"})
 	var classified *ClassifiedError
 	if !errors.As(err, &classified) || classified.Category != string(llm.ErrCategoryMaxTokensExhausted) {
@@ -320,7 +328,7 @@ func TestVLMTransientRetriesClassifiedTraceTimeoutAndHTTP5xxReload(t *testing.T)
 		t.Error("VLM must be skipped on HTTP 520 error page")
 		return llm.Decision{Action: llm.ActionFailed}, "deepseek", nil
 	}}
-	s520 := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return navWrapper, nil }}, vlm520, store520, baseAccess(id520, "page_interaction"), func(o *Options) { o.MaxSteps = 6 })
+	s520 := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return navWrapper, nil }}, vlm520, store520, baseAccess(id520, "browser_action"), func(o *Options) { o.MaxSteps = 6 })
 	_, err = s520.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeUnknown, URL: "https://site.test/oauth2/authorize"})
 	if !errors.As(err, &classified) || classified.Category != "origin_http_520" {
 		t.Fatalf("expected ClassifiedError(origin_http_520), got %v", err)

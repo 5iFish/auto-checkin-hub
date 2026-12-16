@@ -316,6 +316,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 	var lastCategory string
 	var lastSolverErr error
 	var lastSolverCategory string
+	lastSolverKey := ""
 	timeoutRetries := 0
 	solvedChallengeKey := ""
 	for retry := 0; retry <= maxRetries; retry++ {
@@ -323,9 +324,6 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 		attemptOAuthState := string(creds["oauth_state"])
 		attemptStart := time.Now()
 		result, runErr := p.CheckIn(ctx, session)
-		if solution, ok := provider.ChallengeFromContext(ctx); ok && solution.Code != "" && len(creds["oauth_state"]) == 0 {
-			ctx = baseCtx // the provider consumed the OAuth code and state
-		}
 		var rotated interface{ RotatedCredentials() provider.Credentials }
 		if errors.As(runErr, &rotated) {
 			for name, value := range rotated.RotatedCredentials() {
@@ -347,6 +345,11 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 				}
 				session.Credentials["oauth_state"] = []byte(state)
 			}
+		}
+		if solution, ok := provider.ChallengeFromContext(ctx); ok && solution.Code != "" && (len(creds["oauth_state"]) == 0 || string(creds["oauth_state"]) != attemptOAuthState) {
+			// Once the provider consumes this stage and clears or rotates state,
+			// discard its one-use code before the next attempt.
+			ctx = baseCtx
 		}
 		if saveErr := flush(); saveErr != nil {
 			r.fail(jobID, account.ID, errors.New("failed to save rotated credentials (CAS conflict)"), attemptedPlan)
@@ -438,14 +441,21 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 		}
 		lastErr = runErr
 		lastCategory = classifyErrorLabel(runErr)
+		if !errors.Is(runErr, provider.ErrChallengeRequired) {
+			lastSolverErr, lastSolverCategory, lastSolverKey = nil, "", ""
+		}
 		timedOut := isTimeoutError(runErr)
 		if errors.Is(runErr, provider.ErrChallengeRequired) {
 			if challengeErr == nil {
 				r.finishManualVerification(jobID, account, attemptedPlan, retry+1, provider.ChallengeRequest{}, lastCategory, false, wallStart)
 				return
 			}
-			challengeKey := strings.Join([]string{string(challenge.Type), challenge.Metadata["action"], challenge.Metadata["provider"], challenge.Metadata["state"], challenge.Metadata["callback_url"]}, "|")
-			if challengeKey == solvedChallengeKey {
+			challengeKey := strings.Join([]string{string(challenge.Type), challenge.Metadata["action"], challenge.Metadata["provider"], challenge.Metadata["callback_url"]}, "|")
+			if lastSolverKey != "" && lastSolverKey != challengeKey {
+				lastSolverErr, lastSolverCategory, lastSolverKey = nil, "", ""
+			}
+			challengeAttemptKey := challengeKey + "|" + challenge.Metadata["state"]
+			if challengeAttemptKey == solvedChallengeKey {
 				r.finishManualVerification(jobID, account, attemptedPlan, retry+1, challenge, lastCategory, false, wallStart)
 				return
 			}
@@ -477,18 +487,17 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 					return
 				}
 				lastCategory = classifyErrorLabel(solveErr)
-				lastSolverErr, lastSolverCategory = sanitizedSolverError{cause: solveErr, summary: summarizeSolveError(solveErr)}, lastCategory
+				lastSolverErr, lastSolverCategory, lastSolverKey = sanitizedSolverError{cause: solveErr, summary: summarizeSolveError(solveErr)}, lastCategory, challengeKey
 				log.Printf("checkin solve_failed job=%s account=%d attempt=%d duration_ms=%d category=%s", jobID, account.ID, retry+1, time.Since(solveStart).Milliseconds(), lastCategory)
 				lastErr = lastSolverErr
-				var permanent interface{ NonRetryable() bool }
-				if errors.As(solveErr, &permanent) && permanent.NonRetryable() {
+				if hasNonRetryableCause(solveErr) {
 					break
 				}
 			} else {
 				// A successful solve makes earlier solver failures irrelevant to
 				// any later challenge in this check-in sequence.
 				lastSolverErr, lastSolverCategory = nil, ""
-				solvedChallengeKey = challengeKey
+				solvedChallengeKey = challengeKey + "|" + challenge.Metadata["state"]
 				if solution.ActionOutcome == "" && solution.EvidenceLevel == provider.EvidenceNone {
 					log.Printf("checkin page_observed job=%s account=%d attempt=%d duration_ms=%d business_confirmation=pending evidence=none", jobID, account.ID, retry+1, time.Since(solveStart).Milliseconds())
 				} else {
@@ -502,6 +511,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 				continue
 			}
 		} else {
+			lastSolverErr, lastSolverCategory, lastSolverKey = nil, "", ""
 			log.Printf("checkin attempt_failed job=%s account=%d attempt=%d duration_ms=%d category=%s", jobID, account.ID, retry+1, time.Since(attemptStart).Milliseconds(), lastCategory)
 		}
 		if ctx.Err() != nil {
@@ -871,6 +881,24 @@ func redactMessage(message string, credentials provider.Credentials) string {
 type sanitizedSolverError struct {
 	cause   error
 	summary string
+}
+
+func hasNonRetryableCause(err error) bool {
+	if err == nil {
+		return false
+	}
+	if marker, ok := err.(interface{ NonRetryable() bool }); ok && marker.NonRetryable() {
+		return true
+	}
+	if many, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range many.Unwrap() {
+			if hasNonRetryableCause(child) {
+				return true
+			}
+		}
+		return false
+	}
+	return hasNonRetryableCause(errors.Unwrap(err))
 }
 
 func (e sanitizedSolverError) Error() string { return e.summary }

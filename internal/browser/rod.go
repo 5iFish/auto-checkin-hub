@@ -275,7 +275,7 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 		if e.Type == proto.NetworkResourceTypeDocument && e.FrameID == page.FrameID {
 			s.documentStatus = e.Response.Status
 		}
-		if !s.actionArmed || (e.Type != proto.NetworkResourceTypeFetch && e.Type != proto.NetworkResourceTypeXHR) {
+		if !shouldCaptureActionNetworkEvidence(s.actionArmed, e.Type) {
 			return
 		}
 		if e.Response.Status < 200 || e.Response.Status >= 300 || !AllowedURL(e.Response.URL, s.options.AllowedOrigins) {
@@ -336,6 +336,10 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 	})
 	go wait()
 	return s, nil
+}
+
+func shouldCaptureActionNetworkEvidence(actionArmed bool, resourceType proto.NetworkResourceType) bool {
+	return actionArmed && (resourceType == proto.NetworkResourceTypeFetch || resourceType == proto.NetworkResourceTypeXHR)
 }
 
 func closeOtherBlankTargets(b *rod.Browser, keep proto.TargetTargetID) {
@@ -442,6 +446,7 @@ func (s *rodSession) startRequestGuard(ctx context.Context, proxy *Proxy) error 
 func (s *rodSession) resetObservedPageEvidence() {
 	s.mu.Lock()
 	s.documentStatus = 0
+	s.actionArmed = false
 	s.networkEvidence = nil
 	s.responses = make(map[proto.NetworkRequestID]responseRecord)
 	s.requestMethods = make(map[proto.NetworkRequestID]string)

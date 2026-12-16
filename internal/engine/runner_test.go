@@ -537,6 +537,35 @@ func TestRunnerDoesNotReuseSolverFailureAfterLaterSuccessfulSolve(t *testing.T) 
 	}
 }
 
+func TestRunnerScopesSolverFailureAcrossNonChallengeAndChallengeTransitions(t *testing.T) {
+	store := testEngineStore(t)
+	id := addTestAccount(t, store)
+	var calls atomic.Int32
+	p := fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
+		switch calls.Add(1) {
+		case 1:
+			return provider.CheckInResult{}, typedTestChallenge{typeOf: provider.ChallengeWAF}
+		case 2, 3:
+			return provider.CheckInResult{}, errors.New("temporary upstream error")
+		default:
+			return provider.CheckInResult{}, typedTestChallenge{typeOf: provider.ChallengeTurnstile}
+		}
+	}}
+	solver := solverFunc(func(context.Context, provider.ChallengeRequest) (provider.ChallengeSolution, error) {
+		return provider.ChallengeSolution{}, errors.New("stale WAF solver failure")
+	})
+	r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{ChallengeSolver: solver, Sleeper: noSleep, Random: noRandom})
+	defer r.Close()
+	job, err := r.Enqueue(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := awaitJob(t, r, job.ID)
+	if finished.Status != JobNeedsChallenge || finished.Error != manualVerificationMessage || calls.Load() != maxRetries+1 {
+		t.Fatalf("stale solver error crossed attempts/challenge types: %+v calls=%d", finished, calls.Load())
+	}
+}
+
 func TestRunnerNeverPairsConsumedOAuthCodeWithFreshState(t *testing.T) {
 	store := testEngineStore(t)
 	id := addTestAccount(t, store)
@@ -577,6 +606,76 @@ func TestRunnerNeverPairsConsumedOAuthCodeWithFreshState(t *testing.T) {
 	finished := awaitJob(t, r, job.ID)
 	if finished.Status != JobSucceeded || providerCalls.Load() != 3 || solverCalls.Load() != 2 {
 		t.Fatalf("fresh OAuth pair failed: %+v providers=%d solvers=%d", finished, providerCalls.Load(), solverCalls.Load())
+	}
+}
+
+func TestRunnerClearsConsumedOAuthCodeWhenNextStageFailsWithoutChallengeState(t *testing.T) {
+	store := testEngineStore(t)
+	id := addTestAccount(t, store)
+	var calls, solves atomic.Int32
+	p := fakeProvider{run: func(ctx context.Context, session provider.Session) (provider.CheckInResult, error) {
+		switch calls.Add(1) {
+		case 1:
+			return provider.CheckInResult{}, metadataTestChallenge{provider.ChallengeRequest{Site: provider.SiteNewAPI, Type: provider.ChallengeOAuth, Metadata: map[string]string{"action": "oauth", "state": "first"}}}
+		case 2:
+			solution, _ := provider.ChallengeFromContext(ctx)
+			if solution.Code != "one-use-code" {
+				return provider.CheckInResult{}, errors.New("first OAuth code missing")
+			}
+			session.Credentials["oauth_state"] = []byte("rotated-state")
+			return provider.CheckInResult{}, errors.New("second OAuth stage failed before challenge metadata")
+		default:
+			if _, ok := provider.ChallengeFromContext(ctx); ok {
+				return provider.CheckInResult{}, errors.New("consumed OAuth code replayed")
+			}
+			if string(session.Credentials["oauth_state"]) != "rotated-state" {
+				return provider.CheckInResult{}, errors.New("rotated OAuth state lost")
+			}
+			return provider.CheckInResult{Succeeded: true}, nil
+		}
+	}}
+	solver := solverFunc(func(context.Context, provider.ChallengeRequest) (provider.ChallengeSolution, error) {
+		solves.Add(1)
+		return provider.ChallengeSolution{Code: "one-use-code"}, nil
+	})
+	r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{ChallengeSolver: solver, Sleeper: noSleep, Random: noRandom})
+	defer r.Close()
+	job, err := r.Enqueue(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := awaitJob(t, r, job.ID)
+	if finished.Status != JobSucceeded || calls.Load() != 3 || solves.Load() != 1 {
+		t.Fatalf("consumed code/state pairing was not cleared: %+v calls=%d solves=%d", finished, calls.Load(), solves.Load())
+	}
+}
+
+type permanentTestError struct{ error }
+
+func (permanentTestError) NonRetryable() bool { return true }
+
+func TestRunnerDoesNotRetryJobAfterJoinedAuditFailure(t *testing.T) {
+	store := testEngineStore(t)
+	id := addTestAccount(t, store)
+	var providerCalls, solverCalls atomic.Int32
+	p := fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
+		providerCalls.Add(1)
+		return provider.CheckInResult{}, typedTestChallenge{typeOf: provider.ChallengeWAF}
+	}}
+	auditFailure := errors.New("audit write failed")
+	solver := solverFunc(func(context.Context, provider.ChallengeRequest) (provider.ChallengeSolution, error) {
+		solverCalls.Add(1)
+		return provider.ChallengeSolution{}, errors.Join(classifiedTestErr{category: "origin_http_520", msg: "origin failed"}, permanentTestError{auditFailure})
+	})
+	r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{ChallengeSolver: solver, Sleeper: noSleep, Random: noRandom})
+	defer r.Close()
+	job, err := r.Enqueue(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := awaitJob(t, r, job.ID)
+	if finished.Status != JobFailed || providerCalls.Load() != 1 || solverCalls.Load() != 1 || !strings.Contains(finished.Error, "origin_http_520") {
+		t.Fatalf("joined audit error should fail closed without retry: %+v provider=%d solver=%d", finished, providerCalls.Load(), solverCalls.Load())
 	}
 }
 

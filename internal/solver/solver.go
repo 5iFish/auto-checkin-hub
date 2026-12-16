@@ -436,8 +436,9 @@ func (e *connectionError) Error() string { return e.message }
 
 type auditError struct{ err error }
 
-func (e *auditError) Error() string { return "无法写入交互审计记录" }
-func (e *auditError) Unwrap() error { return e.err }
+func (e *auditError) Error() string      { return "无法写入交互审计记录" }
+func (e *auditError) Unwrap() error      { return e.err }
+func (e *auditError) NonRetryable() bool { return true }
 
 func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a Access, p storage.Proxy, round int) (Result, error) {
 	opts := browser.OpenOptions{ProfileKey: a.ProfileKey, AllowedOrigins: a.AllowedOrigins, Goal: a.Goal}
@@ -519,11 +520,9 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	var prevBrowserActionURL string
 	browserActionStableCount := 0
 	var lastPassiveState browser.State
-	var lastPassiveErr error
 	for i := 0; i < passiveLimit; i++ {
 		state, err := session.Observe(ctx, a.Goal)
 		if err != nil {
-			lastPassiveErr = err
 			if ctx.Err() != nil {
 				return Result{}, ctx.Err()
 			}
@@ -588,13 +587,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			}
 		}
 	}
-	if isSecurityChallengeGoal(a.Goal.Kind) && lastPassiveState.DocumentStatus < 500 && !lastPassiveState.LoginRequired && !lastPassiveState.TOTPRequired {
-		if pageObserved(lastPassiveState) {
-			return Result{}, manualVerification(0, "page_observation")
-		}
-		if lastPassiveErr != nil {
-			return Result{}, lastPassiveErr
-		}
+	if isSecurityChallengeGoal(a.Goal.Kind) && lastPassiveState.DocumentStatus < 500 {
 		return Result{}, manualVerification(0, "page_observation")
 	}
 	passiveStatus := "pending_interaction"
@@ -701,6 +694,9 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			serverErrRetries = 0
 		}
 		if state.LoginRequired || state.TOTPRequired {
+			if isSecurityChallengeGoal(a.Goal.Kind) {
+				return Result{}, manualVerification(step, "page_observation")
+			}
 			loginStart := time.Now()
 			wasTOTP := state.TOTPRequired
 			loginURL := state.URL
@@ -1054,6 +1050,9 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			if state.Challenge {
 				return Result{}, manualVerification(s.options.MaxSteps, "final_observation")
 			}
+			if isSecurityChallengeGoal(a.Goal.Kind) {
+				return Result{}, manualVerification(s.options.MaxSteps, "final_observation")
+			}
 			if state.Completed {
 				extra := evidenceTraceExtra(state, agentbrowser.EngineName)
 				if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "verify", "done", "", s.options.Now(), nil, nil, extra); err != nil {
@@ -1062,6 +1061,9 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				return s.collect(ctx, session, request, a, state, actionExecuted)
 			}
 		}
+	}
+	if isSecurityChallengeGoal(a.Goal.Kind) {
+		return Result{}, manualVerification(s.options.MaxSteps, "final_observation")
 	}
 	if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "budget", "exhausted", "", s.options.Now(), nil, nil, map[string]any{"engine": agentbrowser.EngineName}); err != nil {
 		return Result{}, err
