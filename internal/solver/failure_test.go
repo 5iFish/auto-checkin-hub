@@ -3,11 +3,13 @@ package solver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/browser"
+	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/llm"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
@@ -346,24 +348,117 @@ func (c *countingNavSession) Navigate(ctx context.Context, u string) error {
 }
 
 func TestWAFGoalRetriesOrigin520InsteadOfManualVerification(t *testing.T) {
+	for _, kind := range []string{"waf", "browser_action"} {
+		for _, steps := range []int{1, 2, 5} {
+			for _, challenge := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/steps=%d/challenge=%t", kind, steps, challenge), func(t *testing.T) {
+					store, id := testStore(t)
+					base := &fakeSession{}
+					base.observe = func(*fakeSession) browser.State {
+						return browser.State{URL: "https://site.test/claim", DocumentStatus: 520, Challenge: challenge, Completed: true, Outcome: provider.CheckInOutcomeSucceeded, EvidenceLevel: provider.EvidenceNetwork}
+					}
+					navigations := 0
+					session := &countingNavSession{fakeSession: base, onNav: func(string) { navigations++ }}
+					vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+						t.Fatal("origin 520 must not reach visual interaction")
+						return llm.Decision{}, "", nil
+					}}
+					s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, vision, store, baseAccess(id, kind), func(o *Options) { o.MaxSteps = steps })
+					_, err := s.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeWAF, URL: "https://site.test/claim"})
+					var classified *ClassifiedError
+					if !errors.As(err, &classified) || classified.Category != "origin_http_520" {
+						t.Fatalf("expected bounded origin_http_520, got %v", err)
+					}
+					if navigations != 1+min(steps, maxServerErrorReloads) || vision.calls != 0 || classified.NonRetryable() || errors.Is(err, provider.ErrManualVerificationRequired) {
+						t.Fatalf("expected two bounded reloads without model use, navigations=%d vlm=%d", navigations, vision.calls)
+					}
+					traces, e := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
+					if e != nil || len(traces) == 0 || traces[0].Status != "failed" || traces[0].Metadata["error_category"] != "origin_http_520" {
+						t.Fatalf("missing final 520 audit: %+v %v", traces, e)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestPageVerificationPreservesFatalErrorsAndIgnoresTransientErrors(t *testing.T) {
+	var empty *ClassifiedError
+	for _, err := range []error{nil, empty, errors.New("page temporarily detached")} {
+		if got := classifyPageVerificationError(err); got != nil {
+			t.Fatalf("unexpected non-nil fatal error %#v for %#v", got, err)
+		}
+	}
+	cause := errors.New("storage unavailable")
+	audit := &auditError{cause}
+	failure := &ClassifiedError{Category: "origin_http_520"}
+	for _, err := range []error{audit, errors.Join(failure, audit), errors.Join(provider.ErrManualVerificationRequired, audit)} {
+		got := classifyPageVerificationError(err)
+		var a *auditError
+		if !errors.As(got, &a) || !errors.Is(got, cause) || !errors.Is(got, err) {
+			t.Fatalf("lost error chain %v -> %v", err, got)
+		}
+	}
+	fatal := classifyPageVerificationError(&agentbrowser.Error{Category: agentbrowser.CategoryOriginViolation})
+	if !errors.As(fatal, &failure) || failure == nil || failure.Category != string(agentbrowser.CategoryOriginViolation) {
+		t.Fatalf("lost origin violation: %v", fatal)
+	}
+}
+
+func TestPostActionAuditFailureStopsProxyFallback(t *testing.T) {
+	ctx := context.Background()
 	store, id := testStore(t)
-	base := &fakeSession{}
-	base.observe = func(*fakeSession) browser.State {
-		return browser.State{URL: "https://site.test/claim", DocumentStatus: 520, Challenge: true}
+	for i := 1; i <= 2; i++ {
+		if _, err := store.CreateProxy(ctx, storage.Proxy{Name: fmt.Sprint(i), URL: fmt.Sprintf("http://127.0.0.1:900%d", i), Enabled: true, Priority: i}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	navigations := 0
-	session := &countingNavSession{fakeSession: base, onNav: func(string) { navigations++ }}
-	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
-		t.Fatal("origin 520 must not reach visual interaction")
-		return llm.Decision{}, "", nil
+	if _, err := store.DB().Exec("CREATE TRIGGER reject_failure BEFORE INSERT ON challenge_traces WHEN NEW.status='failed' BEGIN SELECT RAISE(FAIL, 'audit unavailable'); END"); err != nil {
+		t.Fatal(err)
+	}
+	const target = "https://site.test/claim"
+	factory := &fakeFactory{make: func(int) (browser.Session, error) {
+		return &pageCheckInSession{fakeSession: &fakeSession{}, initialDOM: &browser.DOMSnapshot{URL: target, Refs: []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}}}, stateAfterExec: &browser.State{URL: target, DocumentStatus: 520}}, nil
 	}}
-	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, vision, store, baseAccess(id, "waf"), func(o *Options) { o.MaxSteps = 5 })
-	_, err := s.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeWAF, URL: "https://site.test/claim"})
-	var classified *ClassifiedError
-	if !errors.As(err, &classified) || classified.Category != "origin_http_520" {
-		t.Fatalf("expected bounded origin_http_520, got %v", err)
+	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+		return llm.Decision{Action: llm.ActionClickRef, Ref: "@e1"}, "mock", nil
+	}}
+	s := makeSolver(t, factory, vision, store, baseAccess(id, "browser_action"), func(o *Options) {
+		o.MaxProxyAttempts = 2
+		o.Persist = func(context.Context, Access, Result) error {
+			t.Fatal("must not persist after audit failure")
+			return nil
+		}
+	})
+	_, err := s.SolveDetailed(ctx, provider.ChallengeRequest{AccountID: id, URL: target})
+	var audit *auditError
+	var failure *ClassifiedError
+	if !errors.As(err, &audit) || !errors.As(err, &failure) || failure.Category != "origin_http_520" || len(factory.opens) != 1 || vision.calls != 1 {
+		t.Fatalf("audit failure must stop proxy fallback: opens=%d calls=%d error=%v", len(factory.opens), vision.calls, err)
 	}
-	if navigations != 3 || vision.calls != 0 {
-		t.Fatalf("expected two bounded reloads without model use, navigations=%d vlm=%d", navigations, vision.calls)
+}
+
+type failedReloadSession struct {
+	*fakeSession
+	calls int
+}
+
+func (s *failedReloadSession) Navigate(ctx context.Context, target string) error {
+	s.calls++
+	if s.calls > 1 {
+		return errors.New("private navigation error")
+	}
+	return s.fakeSession.Navigate(ctx, target)
+}
+
+func TestReloadFailureRecordsOriginError(t *testing.T) {
+	store, id := testStore(t)
+	sess := &failedReloadSession{fakeSession: &fakeSession{state: browser.State{DocumentStatus: 520, Challenge: true}}}
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return sess, nil }}, nil, store, baseAccess(id, "waf"), nil)
+	_, err := s.Solve(context.Background(), provider.ChallengeRequest{AccountID: id, Type: provider.ChallengeWAF, URL: "https://site.test/claim"})
+	var f *ClassifiedError
+	traces, e := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
+	if !errors.As(err, &f) || f.Category != "origin_http_520" || e != nil || len(traces) == 0 || traces[0].Status != "failed" || traces[0].Metadata["action"] != "reload" || traces[0].Metadata["error_category"] != "origin_http_520" {
+		t.Fatalf("missing reload failure %v %+v %v", err, traces, e)
 	}
 }

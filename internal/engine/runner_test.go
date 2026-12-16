@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -458,6 +459,76 @@ func TestRunnerPersistsSucceededResultNearContextExpiry(t *testing.T) {
 	}
 	if errors.Is(context.Background().Err(), context.DeadlineExceeded) {
 		t.Fatal("impossible")
+	}
+}
+
+func TestRunnerKeepsOAuthSolver520WhenFreshStateExhaustsRetries(t *testing.T) {
+	store := testEngineStore(t)
+	id := addTestAccount(t, store)
+	var calls atomic.Int32
+	p := fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
+		n := calls.Add(1)
+		return provider.CheckInResult{}, metadataTestChallenge{provider.ChallengeRequest{Site: provider.SiteNewAPI, Type: provider.ChallengeOAuth, Metadata: map[string]string{"action": "oauth", "provider": "github", "state": fmt.Sprintf("state-%d", n)}}}
+	}}
+	solver := solverFunc(func(context.Context, provider.ChallengeRequest) (provider.ChallengeSolution, error) {
+		return provider.ChallengeSolution{}, classifiedTestErr{category: "origin_http_520", msg: "provider returned HTTP 520"}
+	})
+	r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{ChallengeSolver: solver, Sleeper: noSleep, Random: noRandom})
+	defer r.Close()
+	job, err := r.Enqueue(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := awaitJob(t, r, job.ID)
+	if result.Status != JobFailed || !strings.Contains(result.Error, "origin_http_520") || strings.Contains(result.Error, "manual_verification_required") || calls.Load() != maxRetries+1 {
+		t.Fatalf("lost OAuth solver error: %+v provider_calls=%d", result, calls.Load())
+	}
+	logs, err := store.ListCheckInLogs(context.Background(), id, time.Time{})
+	if err != nil || len(logs) != 1 || !strings.Contains(logs[0].Message, "origin_http_520") || strings.Contains(logs[0].Message, "manual_verification_required") {
+		t.Fatalf("stored result lost solver cause: %+v err=%v", logs, err)
+	}
+}
+
+func TestRunnerNeverPairsConsumedOAuthCodeWithFreshState(t *testing.T) {
+	store := testEngineStore(t)
+	id := addTestAccount(t, store)
+	var providerCalls, solverCalls atomic.Int32
+	p := fakeProvider{run: func(ctx context.Context, session provider.Session) (provider.CheckInResult, error) {
+		switch providerCalls.Add(1) {
+		case 1:
+			return provider.CheckInResult{}, metadataTestChallenge{provider.ChallengeRequest{Site: provider.SiteNewAPI, Type: provider.ChallengeOAuth, Metadata: map[string]string{"action": "oauth", "provider": "github", "state": "state-one"}}}
+		case 2:
+			solution, _ := provider.ChallengeFromContext(ctx)
+			if solution.Code != "code-one" || string(session.Credentials["oauth_state"]) != "state-one" {
+				return provider.CheckInResult{}, errors.New("initial code/state pair missing")
+			}
+			session.Credentials["oauth_state"] = []byte("state-two")
+			return provider.CheckInResult{}, metadataTestChallenge{provider.ChallengeRequest{Site: provider.SiteNewAPI, Type: provider.ChallengeOAuth, Metadata: map[string]string{"action": "oauth", "provider": "github", "state": "state-two"}}}
+		default:
+			solution, _ := provider.ChallengeFromContext(ctx)
+			if solution.Code != "code-two" || string(session.Credentials["oauth_state"]) != "state-two" {
+				return provider.CheckInResult{}, errors.New("fresh code/state pair missing")
+			}
+			return provider.CheckInResult{Succeeded: true}, nil
+		}
+	}}
+	s := solverFunc(func(_ context.Context, req provider.ChallengeRequest) (provider.ChallengeSolution, error) {
+		n := solverCalls.Add(1)
+		states := []string{"one", "two"}
+		if int(n) > len(states) || req.Metadata["state"] != "state-"+states[n-1] {
+			return provider.ChallengeSolution{}, fmt.Errorf("wrong requested state %q", req.Metadata["state"])
+		}
+		return provider.ChallengeSolution{Code: "code-" + states[n-1]}, nil
+	})
+	r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{ChallengeSolver: s, Sleeper: noSleep, Random: noRandom})
+	defer r.Close()
+	job, err := r.Enqueue(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := awaitJob(t, r, job.ID)
+	if finished.Status != JobSucceeded || providerCalls.Load() != 3 || solverCalls.Load() != 2 {
+		t.Fatalf("fresh OAuth pair failed: %+v providers=%d solvers=%d", finished, providerCalls.Load(), solverCalls.Load())
 	}
 }
 

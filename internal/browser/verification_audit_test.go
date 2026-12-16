@@ -4,6 +4,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-rod/rod/lib/proto"
+
 	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/llm"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
@@ -289,6 +291,34 @@ func TestP2_3_PageObservationIsNotBusinessCompletion(t *testing.T) {
 	}
 }
 
+func TestWAFPassiveObservationRejectsInterstitialEmptyAndChallengePages(t *testing.T) {
+	clean := State{DocumentStatus: 200, Ready: true}
+	if !isPageObserved(clean, "Console", "Dashboard") {
+		t.Fatal("clean application page should remain a passive page observation")
+	}
+	for _, tc := range []struct {
+		name        string
+		state       State
+		title, body string
+	}{
+		{"English interstitial", clean, "Just a moment...", "Checking your browser before accessing the site"},
+		{"Chinese interstitial", clean, "网站", "请完成人机验证后再继续访问"},
+		{"empty HTTP 200", clean, "", "   "},
+		{"known challenge", State{DocumentStatus: 200, Ready: true, Challenge: true}, "Console", "Welcome"},
+		{"non-2xx", State{DocumentStatus: 403, Ready: true}, "Console", "Welcome"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := tc.state
+			if looksLikeWAFInterstitial(tc.title, tc.body) {
+				state.Challenge = true
+			}
+			if isPageObserved(state, tc.title, tc.body) {
+				t.Fatalf("must reject page as verified observation: %+v", state)
+			}
+		})
+	}
+}
+
 func TestWAFInterstitialAndEmpty200AreNotPageObservations(t *testing.T) {
 	for _, tc := range []struct{ name, title, body string }{
 		{"English interstitial", "Just a moment...", "Checking your browser before accessing the site"},
@@ -308,19 +338,45 @@ func TestWAFInterstitialAndEmpty200AreNotPageObservations(t *testing.T) {
 	}
 }
 
-func TestLoginAndTOTPGoalsCompleteOnAuthenticatedPageWithoutOptionalSelector(t *testing.T) {
-	base := State{Ready: true, DocumentStatus: 200}
-	for _, kind := range []string{"login", "totp"} {
-		if got := markAuthenticationComplete(base, Goal{Kind: kind, AuthTransitionObserved: true}); !got.Completed {
-			t.Fatalf("%s goal should accept a clean authenticated transition", kind)
-		}
-		if got := markAuthenticationComplete(base, Goal{Kind: kind}); got.Completed {
-			t.Fatalf("%s goal must not complete without an observed authentication transition", kind)
-		}
+func TestNavigateClearsPriorNetworkEvidence(t *testing.T) {
+	s := &rodSession{networkEvidence: &NetworkEvidence{Matched: true, Outcome: provider.CheckInOutcomeSucceeded}, responses: map[proto.NetworkRequestID]responseRecord{"old": {URL: "https://site.test/checkin"}}, requestMethods: map[proto.NetworkRequestID]string{"old": "POST"}, documentStatus: 200}
+	s.resetObservedPageEvidence()
+	if s.networkEvidence != nil || s.documentStatus != 0 || len(s.responses) != 0 || len(s.requestMethods) != 0 {
+		t.Fatalf("stale evidence survived navigation: %+v", s)
 	}
-	for _, blocked := range []State{{Ready: true, DocumentStatus: 200, LoginRequired: true}, {Ready: true, DocumentStatus: 200, TOTPRequired: true}, {Ready: true, DocumentStatus: 200, Challenge: true}, {Ready: true, DocumentStatus: 502}, {Ready: false, DocumentStatus: 200}} {
-		if got := markAuthenticationComplete(blocked, Goal{Kind: "login"}); got.Completed {
-			t.Fatalf("blocked or transitional page completed login: %+v", got)
+
+}
+
+func TestLoginAndTOTPGoalsCompleteOnAuthenticatedPageWithoutOptionalSelector(t *testing.T) {
+	const origin = "https://site.test"
+	base := State{URL: origin + "/home", Ready: true, PageObserved: true, DocumentStatus: 200}
+	for _, kind := range []string{"login", "totp"} {
+		goal := Goal{Kind: kind, SessionOrigin: origin, AuthSubmittedURL: origin + "/login"}
+		if got := MarkAuthenticationComplete(base, goal); !got.Completed {
+			t.Fatalf("%s lost authenticated transition", kind)
+		}
+		if got := MarkAuthenticationComplete(base, Goal{Kind: kind, SessionOrigin: origin}); got.Completed {
+			t.Fatalf("%s accepted a page before submission", kind)
+		}
+		for name, change := range map[string]func(*State){
+			"login":                   func(s *State) { s.LoginRequired = true },
+			"totp":                    func(s *State) { s.TOTPRequired = true },
+			"challenge":               func(s *State) { s.Challenge = true },
+			"error":                   func(s *State) { s.DocumentStatus = 502 },
+			"not ready":               func(s *State) { s.Ready = false },
+			"empty":                   func(s *State) { s.PageObserved = false },
+			"form temporarily hidden": func(s *State) { s.URL = origin + "/login/?pending=1" },
+			"foreign redirect":        func(s *State) { s.URL = "https://other.test/home" },
+		} {
+			state := base
+			change(&state)
+			if got := MarkAuthenticationComplete(state, goal); got.Completed {
+				t.Fatalf("%s accepted %s: %+v", kind, name, got)
+			}
+		}
+		goal.SuccessSelector = "#signedIn"
+		if MarkAuthenticationComplete(base, goal).Completed {
+			t.Fatalf("%s skipped configured selector", kind)
 		}
 	}
 }

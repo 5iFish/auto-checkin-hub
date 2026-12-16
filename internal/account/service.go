@@ -651,10 +651,11 @@ func runWithChallenge[T any](ctx context.Context, session provider.Session, snap
 	}
 	solution, solveErr := solver.Solve(ctx, request)
 	if solveErr != nil {
+		message := strings.ReplaceAll(summarizeSolveError(solveErr), "签到结果尚未确认", "刷新结果尚未确认")
 		if errors.Is(solveErr, provider.ErrManualVerificationRequired) {
-			return value, fmt.Errorf("%w: %s", provider.ErrManualVerificationRequired, summarizeSolveError(solveErr))
+			return value, fmt.Errorf("%w: %s", provider.ErrManualVerificationRequired, message)
 		}
-		return value, fmt.Errorf("%w: %s", provider.ErrChallengeRequired, summarizeSolveError(solveErr))
+		return value, fmt.Errorf("%w: %s", provider.ErrChallengeRequired, message)
 	}
 	if err := snapshot.Reload(ctx); err != nil {
 		return value, err

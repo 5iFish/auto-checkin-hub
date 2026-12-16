@@ -15,6 +15,7 @@ import (
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 	"github.com/5iFish/auto-checkin-hub/internal/provider/newapi"
 	"github.com/5iFish/auto-checkin-hub/internal/provider/sub2api"
+	"github.com/5iFish/auto-checkin-hub/internal/solver"
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
 )
 
@@ -35,7 +36,7 @@ func testSub2Store(t *testing.T) *storage.Store {
 type manualRefreshSolver struct{}
 
 func (manualRefreshSolver) Solve(context.Context, provider.ChallengeRequest) (provider.ChallengeSolution, error) {
-	return provider.ChallengeSolution{}, fmt.Errorf("%w: manual interaction", provider.ErrManualVerificationRequired)
+	return provider.ChallengeSolution{}, &solver.ClassifiedError{Category: "manual_verification_required", Message: "网站交互验证待人工处理，签到结果尚未确认"}
 }
 
 func TestRefreshPreservesManualVerificationErrorClassification(t *testing.T) {
@@ -56,7 +57,7 @@ func TestRefreshPreservesManualVerificationErrorClassification(t *testing.T) {
 	service := NewService(store, provider.NewRegistry(newapi.New(nil)), nil, nil)
 	service.SetChallengeSolver(manualRefreshSolver{})
 	_, err = service.Refresh(ctx, id)
-	if !errors.Is(err, provider.ErrManualVerificationRequired) || strings.Contains(err.Error(), "签到结果尚未确认") {
+	if !errors.Is(err, provider.ErrManualVerificationRequired) || strings.Contains(err.Error(), "签到") || !strings.Contains(err.Error(), "刷新") {
 		t.Fatalf("refresh should retain manual-verification classification without check-in messaging: %v", err)
 	}
 }
@@ -104,7 +105,7 @@ func TestRefreshPreservesManualVerificationFromStatsAndModelsStages(t *testing.T
 			service := NewService(store, provider.NewRegistry(challengeRefreshProvider{stage: stage}), nil, nil)
 			service.SetChallengeSolver(manualRefreshSolver{})
 			_, err = service.Refresh(ctx, id)
-			if !errors.Is(err, provider.ErrManualVerificationRequired) || strings.Contains(err.Error(), "签到结果尚未确认") {
+			if !errors.Is(err, provider.ErrManualVerificationRequired) || strings.Contains(err.Error(), "签到") || !strings.Contains(err.Error(), "刷新") {
 				t.Fatalf("%s refresh must preserve manual-verification classification: %v", stage, err)
 			}
 		})

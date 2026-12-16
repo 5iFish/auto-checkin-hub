@@ -439,15 +439,22 @@ func (s *rodSession) startRequestGuard(ctx context.Context, proxy *Proxy) error 
 	return nil
 }
 
+func (s *rodSession) resetObservedPageEvidence() {
+	s.mu.Lock()
+	s.documentStatus = 0
+	s.networkEvidence = nil
+	s.responses = make(map[proto.NetworkRequestID]responseRecord)
+	s.requestMethods = make(map[proto.NetworkRequestID]string)
+	s.mu.Unlock()
+}
+
 func (s *rodSession) Navigate(ctx context.Context, raw string) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	if !AllowedURL(raw, s.options.AllowedOrigins) {
 		return errors.New("浏览器导航超出授权来源")
 	}
-	s.mu.Lock()
-	s.documentStatus = 0
-	s.mu.Unlock()
+	s.resetObservedPageEvidence()
 	if s.agent != nil {
 		s.agent.InvalidateRefs()
 	}
@@ -627,7 +634,7 @@ func (s *rodSession) Observe(ctx context.Context, goal Goal) (State, error) {
 		// A page observation or a challenge token does not confirm business success.
 		state.Completed = false
 	}
-	state = markAuthenticationComplete(state, goal)
+	state = MarkAuthenticationComplete(state, goal)
 	if state.Completed && goal.SessionTokenKey != "" && AllowedURL(state.URL, []string{goal.SessionOrigin}) {
 		// 只读取本地明确配置的单个存储键，绝不把 localStorage 或 Token 发送给模型。
 		value, err := s.page.Context(ctx).Eval(`(key) => localStorage.getItem(key) || ''`, goal.SessionTokenKey)
@@ -638,9 +645,27 @@ func (s *rodSession) Observe(ctx context.Context, goal Goal) (State, error) {
 	return state, nil
 }
 
-func markAuthenticationComplete(state State, goal Goal) State {
-	if (goal.Kind == "login" || goal.Kind == "totp") && goal.AuthTransitionObserved && state.Ready && state.DocumentStatus >= 200 && state.DocumentStatus < 400 && !state.Challenge && !state.LoginRequired && !state.TOTPRequired {
-		// Without an optional success selector, completion requires a separately observed local login transition.
+// MarkAuthenticationComplete checks the current document against a submitted login.
+// A form can disappear temporarily while a same-route request is still in flight.
+func MarkAuthenticationComplete(state State, goal Goal) State {
+	if goal.Kind != "login" && goal.Kind != "totp" {
+		return state
+	}
+	if !state.Ready || state.DocumentStatus < 200 || state.DocumentStatus >= 300 || state.Challenge || state.LoginRequired || state.TOTPRequired {
+		state.Completed = false
+		return state
+	}
+	if goal.SuccessSelector != "" {
+		return state
+	}
+	state.Completed = false
+	if goal.AuthSubmittedURL == "" || !state.PageObserved || !AllowedURL(state.URL, []string{goal.SessionOrigin}) {
+		return state
+	}
+	from, err := url.Parse(goal.AuthSubmittedURL)
+	to, toErr := url.Parse(state.URL)
+	if err == nil && toErr == nil && strings.EqualFold(from.Scheme, to.Scheme) && strings.EqualFold(from.Host, to.Host) &&
+		strings.TrimRight(from.Path, "/") != strings.TrimRight(to.Path, "/") {
 		state.Completed = true
 	}
 	return state
