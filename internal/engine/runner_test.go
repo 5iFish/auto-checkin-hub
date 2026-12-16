@@ -489,6 +489,54 @@ func TestRunnerKeepsOAuthSolver520WhenFreshStateExhaustsRetries(t *testing.T) {
 	}
 }
 
+func TestRunnerDoesNotReuseSolverFailureAfterLaterSuccessfulSolve(t *testing.T) {
+	store := testEngineStore(t)
+	id := addTestAccount(t, store)
+	var providerCalls, solverCalls atomic.Int32
+	p := fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
+		switch providerCalls.Add(1) {
+		case 1:
+			return provider.CheckInResult{}, typedTestChallenge{typeOf: provider.ChallengeWAF}
+		case 2:
+			return provider.CheckInResult{}, typedTestChallenge{typeOf: provider.ChallengeOAuth}
+		case 3:
+			return provider.CheckInResult{}, errors.New("temporary upstream failure")
+		default:
+			return provider.CheckInResult{}, typedTestChallenge{typeOf: provider.ChallengeTurnstile}
+		}
+	}}
+	solver := solverFunc(func(context.Context, provider.ChallengeRequest) (provider.ChallengeSolution, error) {
+		if solverCalls.Add(1) == 1 {
+			return provider.ChallengeSolution{}, errors.New("stale solver diagnostic")
+		}
+		return provider.ChallengeSolution{Code: "solved"}, nil
+	})
+	r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{ChallengeSolver: solver, Sleeper: noSleep, Random: noRandom})
+	defer r.Close()
+	job, err := r.Enqueue(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := awaitJob(t, r, job.ID)
+	if finished.Status != JobNeedsChallenge || finished.Error != manualVerificationMessage {
+		t.Fatalf("terminal Turnstile challenge must remain pending manual verification, got %+v", finished)
+	}
+	if providerCalls.Load() != maxRetries+1 || solverCalls.Load() != 2 {
+		t.Fatalf("unexpected challenge sequence calls provider=%d solver=%d", providerCalls.Load(), solverCalls.Load())
+	}
+	if strings.Contains(finished.Error, "stale solver diagnostic") {
+		t.Fatalf("prior solver failure leaked into terminal challenge diagnostic: %q", finished.Error)
+	}
+	logs, err := store.ListCheckInLogs(context.Background(), id, time.Time{})
+	if err != nil || len(logs) != 1 || logs[0].Status != string(JobNeedsChallenge) || logs[0].Outcome != string(provider.CheckInOutcomeUnknown) || logs[0].Message != manualVerificationMessage || strings.Contains(logs[0].Message, "stale solver diagnostic") {
+		t.Fatalf("expected current challenge diagnostic without stale solver error, logs=%+v err=%v", logs, err)
+	}
+	traces, err := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
+	if err != nil || len(traces) != 1 || traces[0].ChallengeType != string(provider.ChallengeTurnstile) || traces[0].Metadata["error_category"] != "challenge_required" {
+		t.Fatalf("expected terminal Turnstile trace to describe current challenge, traces=%+v err=%v", traces, err)
+	}
+}
+
 func TestRunnerNeverPairsConsumedOAuthCodeWithFreshState(t *testing.T) {
 	store := testEngineStore(t)
 	id := addTestAccount(t, store)
