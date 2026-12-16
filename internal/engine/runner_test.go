@@ -232,6 +232,65 @@ func TestRunnerWAFChallengeIsPersistedPendingManual(t *testing.T) {
 	}
 }
 
+type browserActionTestChallenge struct{}
+
+func (browserActionTestChallenge) Error() string     { return "browser action challenge" }
+func (browserActionTestChallenge) Is(err error) bool { return err == provider.ErrChallengeRequired }
+func (browserActionTestChallenge) ChallengeRequest() provider.ChallengeRequest {
+	return provider.ChallengeRequest{Site: provider.SiteSub2API, Type: provider.ChallengeUnknown, URL: "https://site.test/dashboard", Metadata: map[string]string{"action": "browser_action"}}
+}
+
+func TestRunnerRefreshesUsageAfterPasswordBrowserAction(t *testing.T) {
+	store := testEngineStore(t)
+	ctx := context.Background()
+	id, err := store.CreateAccountWithOptions(ctx, storage.AccountInput{
+		Name: "password-browser-action", SiteType: "sub2api", BaseURL: "https://site.test", Enabled: true,
+		AuthMode: "password", CheckInMode: "browser_action", CheckInAt: "09:00", Timezone: "UTC",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var profileCalls, usageCalls atomic.Int32
+	p := fakeProvider{siteType: provider.SiteSub2API, run: func(ctx context.Context, _ provider.Session) (provider.CheckInResult, error) {
+		if _, solved := provider.ChallengeFromContext(ctx); solved {
+			return provider.CheckInResult{Succeeded: true, Outcome: provider.CheckInOutcomeSucceeded, EvidenceLevel: provider.EvidenceNetwork, Message: "verified browser action"}, nil
+		}
+		return provider.CheckInResult{}, browserActionTestChallenge{}
+	}, profile: func(context.Context, provider.Session) (provider.AccountProfile, error) {
+		profileCalls.Add(1)
+		return provider.AccountProfile{UserID: "7", Username: "alice", Balance: "2.00", Quota: 2_000_000, CheckedAt: time.Now().UTC()}, nil
+	}, usage: func(context.Context, provider.Session) (provider.UsageSnapshot, error) {
+		usageCalls.Add(1)
+		return provider.UsageSnapshot{Quota: 2_000_000, UsedQuota: 100_000, FetchedAt: time.Now().UTC()}, nil
+	}}
+	solver := solverFunc(func(_ context.Context, request provider.ChallengeRequest) (provider.ChallengeSolution, error) {
+		if request.Metadata["action"] != "browser_action" {
+			t.Fatalf("expected browser_action goal, got metadata=%v", request.Metadata)
+		}
+		return provider.ChallengeSolution{ActionCompleted: true, ActionExecuted: true, ActionOutcome: provider.CheckInOutcomeSucceeded, EvidenceLevel: provider.EvidenceNetwork}, nil
+	})
+	runner := NewRunner(store, provider.NewRegistry(p), RunnerOptions{ChallengeSolver: solver, Sleeper: noSleep, Random: noRandom})
+	defer runner.Close()
+	job, err := runner.Enqueue(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := awaitJobAnyTerminal(t, runner, job.ID)
+	if finished.Status != JobSucceeded {
+		t.Fatalf("expected password/browser_action task to succeed, got %+v", finished)
+	}
+	if profileCalls.Load() == 0 || usageCalls.Load() == 0 {
+		t.Fatalf("expected post-check-in profile and usage refresh, got profile=%d usage=%d", profileCalls.Load(), usageCalls.Load())
+	}
+	var cached map[string]any
+	if _, ok, err := store.GetUsageCache(ctx, id, &cached); err != nil || !ok {
+		t.Fatalf("expected refreshed usage cache, ok=%v err=%v", ok, err)
+	}
+	if cached["profile"] == nil || cached["usage"] == nil {
+		t.Fatalf("expected profile and usage snapshot in cache, got %+v", cached)
+	}
+}
+
 func TestRunnerDoesNotSolveChallengeWhenNoProviderRetryRemains(t *testing.T) {
 	store := testEngineStore(t)
 	id := addTestAccount(t, store)

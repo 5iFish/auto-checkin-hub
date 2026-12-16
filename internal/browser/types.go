@@ -43,14 +43,15 @@ type Factory interface {
 }
 
 type Goal struct {
-	Kind              string
-	SuccessSelector   string
-	AlreadySelector   string
-	ChallengeSelector string
-	TokenSelector     string
-	CallbackURL       string
-	OAuthState        string
-	SessionOrigin     string
+	Kind                   string
+	AuthTransitionObserved bool
+	SuccessSelector        string
+	AlreadySelector        string
+	ChallengeSelector      string
+	TokenSelector          string
+	CallbackURL            string
+	OAuthState             string
+	SessionOrigin          string
 	// Timezone binds live DOM date interpretation to the account's local day.
 	Timezone        string
 	SessionTokenKey string

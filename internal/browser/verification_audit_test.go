@@ -311,8 +311,11 @@ func TestWAFInterstitialAndEmpty200AreNotPageObservations(t *testing.T) {
 func TestLoginAndTOTPGoalsCompleteOnAuthenticatedPageWithoutOptionalSelector(t *testing.T) {
 	base := State{Ready: true, DocumentStatus: 200}
 	for _, kind := range []string{"login", "totp"} {
-		if got := markAuthenticationComplete(base, Goal{Kind: kind}); !got.Completed {
+		if got := markAuthenticationComplete(base, Goal{Kind: kind, AuthTransitionObserved: true}); !got.Completed {
 			t.Fatalf("%s goal should accept a clean authenticated transition", kind)
+		}
+		if got := markAuthenticationComplete(base, Goal{Kind: kind}); got.Completed {
+			t.Fatalf("%s goal must not complete without an observed authentication transition", kind)
 		}
 	}
 	for _, blocked := range []State{{Ready: true, DocumentStatus: 200, LoginRequired: true}, {Ready: true, DocumentStatus: 200, TOTPRequired: true}, {Ready: true, DocumentStatus: 200, Challenge: true}, {Ready: true, DocumentStatus: 502}, {Ready: false, DocumentStatus: 200}} {

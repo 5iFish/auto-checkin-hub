@@ -639,9 +639,8 @@ func (s *rodSession) Observe(ctx context.Context, goal Goal) (State, error) {
 }
 
 func markAuthenticationComplete(state State, goal Goal) State {
-	if (goal.Kind == "login" || goal.Kind == "totp") && state.Ready && state.DocumentStatus >= 200 && state.DocumentStatus < 400 && !state.Challenge && !state.LoginRequired && !state.TOTPRequired {
-		// Authentication completion may be established by a successful local transition
-		// even when the account has no optional success selector configured.
+	if (goal.Kind == "login" || goal.Kind == "totp") && goal.AuthTransitionObserved && state.Ready && state.DocumentStatus >= 200 && state.DocumentStatus < 400 && !state.Challenge && !state.LoginRequired && !state.TOTPRequired {
+		// Without an optional success selector, completion requires a separately observed local login transition.
 		state.Completed = true
 	}
 	return state

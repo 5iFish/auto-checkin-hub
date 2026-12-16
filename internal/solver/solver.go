@@ -540,6 +540,9 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		if state.Challenge && s.options.TurnstilePassiveChecks > passiveLimit {
 			passiveLimit = s.options.TurnstilePassiveChecks
 		}
+		if state.DocumentStatus >= 500 {
+			break
+		}
 		if state.Challenge {
 			// Allow bounded passive redirects to settle before escalating.
 			if i+1 < passiveLimit {
@@ -561,9 +564,6 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				}
 				return s.collect(ctx, session, request, a, state, false)
 			}
-		}
-		if state.DocumentStatus >= 500 {
-			break
 		}
 		if state.LoginRequired || state.TOTPRequired {
 			break
@@ -646,6 +646,34 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		if err := checkDocument(state, "observe", step); err != nil {
 			return Result{}, err
 		}
+		if state.DocumentStatus >= 500 {
+			serverErrRetries++
+			category := fmt.Sprintf("origin_http_%d", state.DocumentStatus)
+			status := "retry"
+			if serverErrRetries > maxServerErrorReloads {
+				status = "failed"
+			}
+			extra := map[string]any{"error_category": category, "http_status": state.DocumentStatus, "retry_count": serverErrRetries}
+			if e := s.trace(ctx, request, a, round, step, "http_5xx", status, "", start, nil, nil, extra); e != nil {
+				return Result{}, e
+			}
+			if serverErrRetries > maxServerErrorReloads {
+				return Result{}, &ClassifiedError{Category: category, Message: fmt.Sprintf("目标站点持续返回 HTTP %d", state.DocumentStatus)}
+			}
+			backoff := s.options.PollInterval * time.Duration(serverErrRetries*2)
+			if err := s.options.Sleep(ctx, backoff); err != nil {
+				return Result{}, err
+			}
+			reloadTarget := reloadURL(state.URL, request.URL, a.AllowedOrigins)
+			if navErr := session.Navigate(ctx, reloadTarget); navErr != nil {
+				if ctx.Err() != nil {
+					return Result{}, ctx.Err()
+				}
+				return Result{}, &ClassifiedError{Category: category, Message: fmt.Sprintf("目标站点返回 HTTP %d 且重载失败", state.DocumentStatus)}
+			}
+			consecutiveUnverifiedDone = 0
+			continue
+		}
 		if state.Challenge {
 			return Result{}, manualVerification(step, "step_observation")
 		}
@@ -662,47 +690,6 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		}
 		if !browser.AllowedURL(state.URL, a.AllowedOrigins) {
 			return Result{}, errors.New("页面跳转超出授权来源")
-		}
-		if state.DocumentStatus >= 500 {
-			serverErrRetries++
-			category := fmt.Sprintf("origin_http_%d", state.DocumentStatus)
-			status := "retry"
-			if serverErrRetries > maxServerErrorReloads {
-				status = "failed"
-			}
-			extra := map[string]any{
-				"error_category": category,
-				"http_status":    state.DocumentStatus,
-				"retry_count":    serverErrRetries,
-			}
-			if e := s.trace(ctx, request, a, round, step, "http_5xx", status, "", start, nil, nil, extra); e != nil {
-				return Result{}, e
-			}
-			if serverErrRetries > maxServerErrorReloads {
-				return Result{}, &ClassifiedError{
-					Category: category,
-					Message:  fmt.Sprintf("目标站点持续返回 HTTP %d", state.DocumentStatus),
-				}
-			}
-			backoff := s.options.PollInterval * time.Duration(serverErrRetries*2)
-			if err := s.options.Sleep(ctx, backoff); err != nil {
-				return Result{}, err
-			}
-			reloadTarget := reloadURL(state.URL, request.URL, a.AllowedOrigins)
-			if navErr := session.Navigate(ctx, reloadTarget); navErr != nil {
-				if ctx.Err() != nil {
-					return Result{}, ctx.Err()
-				}
-				if e := s.trace(ctx, request, a, round, step, "reload", "failed", "", start, nil, nil, extra); e != nil {
-					return Result{}, e
-				}
-				return Result{}, &ClassifiedError{
-					Category: category,
-					Message:  fmt.Sprintf("目标站点返回 HTTP %d 且重载失败", state.DocumentStatus),
-				}
-			}
-			consecutiveUnverifiedDone = 0
-			continue
 		}
 		if state.DocumentStatus > 0 && state.DocumentStatus < 500 {
 			serverErrRetries = 0
@@ -729,12 +716,15 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			}
 			if handled {
 				consecutiveUnverifiedDone = 0
-				next, waitErr := s.waitPostLoginTransition(ctx, session, a.Goal, loginURL, wasTOTP)
+				next, transitioned, waitErr := s.waitPostLoginTransition(ctx, session, a.Goal, loginURL, wasTOTP, state.LoginRequired)
 				if waitErr != nil {
 					return Result{}, waitErr
 				}
 				if err := checkDocument(next, "post_login", step); err != nil {
 					return Result{}, err
+				}
+				if transitioned {
+					a.Goal.AuthTransitionObserved = true
 				}
 				continue
 			}
@@ -938,11 +928,8 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				return Result{}, err
 			}
 			if verifyErr != nil {
-				if errors.Is(verifyErr, provider.ErrManualVerificationRequired) {
-					return Result{}, verifyErr
-				}
-				if classified := classifyFatalAgentBrowserError(verifyErr); classified != nil {
-					return Result{}, classified
+				if fatal := classifyPageVerificationError(verifyErr); fatal != nil {
+					return Result{}, fatal
 				}
 			}
 			if matched {
@@ -1000,11 +987,8 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			return Result{}, err
 		}
 		if verifyErr != nil {
-			if errors.Is(verifyErr, provider.ErrManualVerificationRequired) {
-				return Result{}, verifyErr
-			}
-			if classified := classifyFatalAgentBrowserError(verifyErr); classified != nil {
-				return Result{}, classified
+			if fatal := classifyPageVerificationError(verifyErr); fatal != nil {
+				return Result{}, fatal
 			}
 		}
 		if matched {
@@ -1068,35 +1052,38 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	return Result{}, errors.New("交互步数已达到上限，未获得可信成功证据")
 }
 
-func (s *Solver) waitPostLoginTransition(ctx context.Context, session browser.Session, goal browser.Goal, loginURL string, wasTOTP bool) (browser.State, error) {
+func (s *Solver) waitPostLoginTransition(ctx context.Context, session browser.Session, goal browser.Goal, loginURL string, wasTOTP, loginRequired bool) (browser.State, bool, error) {
 	for i := 0; i < postLoginWaitChecks; i++ {
 		if err := s.options.Sleep(ctx, s.options.PollInterval); err != nil {
-			return browser.State{}, err
+			return browser.State{}, false, err
 		}
 		state, err := session.Observe(ctx, goal)
 		if err != nil {
 			if ctx.Err() != nil {
-				return browser.State{}, ctx.Err()
+				return browser.State{}, false, ctx.Err()
 			}
 			continue
 		}
-		if state.Completed || state.DocumentStatus == http.StatusNotFound || state.DocumentStatus >= 500 || state.Challenge {
-			return state, nil
+		if state.DocumentStatus == http.StatusNotFound || state.DocumentStatus >= 500 || state.Challenge {
+			return state, false, nil
+		}
+		if state.Completed {
+			return state, true, nil
 		}
 		if wasTOTP {
-			if !state.TOTPRequired {
-				return state, nil
+			if !state.TOTPRequired && !state.LoginRequired {
+				return state, true, nil
 			}
 		} else {
 			if state.TOTPRequired {
-				return state, nil
+				return state, false, nil
 			}
-			if !state.LoginRequired && (loginURL == "" || !sameURLPath(state.URL, loginURL) || state.Ready) {
-				return state, nil
+			if !state.LoginRequired && (loginRequired || loginURL == "" || !sameURLPath(state.URL, loginURL)) {
+				return state, true, nil
 			}
 		}
 	}
-	return browser.State{}, nil
+	return browser.State{}, false, nil
 }
 
 func (s *Solver) localLogin(ctx context.Context, session browser.Session, a Access, state browser.State, attempts map[string]int) (bool, error) {
@@ -1195,6 +1182,14 @@ func (s *Solver) verifyPageCheckIn(ctx context.Context, session browser.Session,
 		state = observed
 		if state.DocumentStatus == http.StatusNotFound {
 			return state, false, nil
+		}
+		if state.DocumentStatus >= 500 && actionExecuted {
+			category := fmt.Sprintf("origin_http_%d", state.DocumentStatus)
+			extra := map[string]any{"phase": "post_action_observation", "error_category": category, "http_status": state.DocumentStatus}
+			if traceErr := s.trace(ctx, request, a, round, step, "http_5xx", "failed", "", s.options.Now(), nil, nil, extra); traceErr != nil {
+				return state, false, errors.Join(&ClassifiedError{Category: category, Message: fmt.Sprintf("目标站点返回 HTTP %d", state.DocumentStatus)}, traceErr)
+			}
+			return state, false, &ClassifiedError{Category: category, Message: fmt.Sprintf("目标站点返回 HTTP %d", state.DocumentStatus)}
 		}
 		if state.Challenge {
 			return state, false, s.manualVerificationRequired(ctx, request, a, round, step, "post_action_observation")
@@ -1298,6 +1293,20 @@ func classifyFatalAgentBrowserError(err error) *ClassifiedError {
 	default:
 		return nil
 	}
+}
+
+func classifyPageVerificationError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, provider.ErrManualVerificationRequired) {
+		return err
+	}
+	var classified *ClassifiedError
+	if errors.As(err, &classified) {
+		return classified
+	}
+	return classifyFatalAgentBrowserError(err)
 }
 
 func evidenceTraceExtra(state browser.State, engine string) map[string]any {

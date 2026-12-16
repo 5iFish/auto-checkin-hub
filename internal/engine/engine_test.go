@@ -16,6 +16,8 @@ import (
 type fakeProvider struct {
 	run      func(context.Context, provider.Session) (provider.CheckInResult, error)
 	siteType provider.SiteType
+	profile  func(context.Context, provider.Session) (provider.AccountProfile, error)
+	usage    func(context.Context, provider.Session) (provider.UsageSnapshot, error)
 }
 
 func (p fakeProvider) Type() provider.SiteType {
@@ -31,13 +33,19 @@ func (fakeProvider) Validate(context.Context, provider.SiteAccount) error { retu
 func (fakeProvider) TestConnection(context.Context, provider.Session) (provider.ConnectionInfo, error) {
 	return provider.ConnectionInfo{}, nil
 }
-func (fakeProvider) GetProfile(context.Context, provider.Session) (provider.AccountProfile, error) {
+func (p fakeProvider) GetProfile(ctx context.Context, session provider.Session) (provider.AccountProfile, error) {
+	if p.profile != nil {
+		return p.profile(ctx, session)
+	}
 	return provider.AccountProfile{}, nil
 }
 func (p fakeProvider) CheckIn(ctx context.Context, session provider.Session) (provider.CheckInResult, error) {
 	return p.run(ctx, session)
 }
-func (fakeProvider) GetUsage(context.Context, provider.Session) (provider.UsageSnapshot, error) {
+func (p fakeProvider) GetUsage(ctx context.Context, session provider.Session) (provider.UsageSnapshot, error) {
+	if p.usage != nil {
+		return p.usage(ctx, session)
+	}
 	return provider.UsageSnapshot{}, nil
 }
 

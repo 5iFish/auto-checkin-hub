@@ -349,7 +349,7 @@ func TestWAFGoalRetriesOrigin520InsteadOfManualVerification(t *testing.T) {
 	store, id := testStore(t)
 	base := &fakeSession{}
 	base.observe = func(*fakeSession) browser.State {
-		return browser.State{URL: "https://site.test/claim", DocumentStatus: 520}
+		return browser.State{URL: "https://site.test/claim", DocumentStatus: 520, Challenge: true}
 	}
 	navigations := 0
 	session := &countingNavSession{fakeSession: base, onNav: func(string) { navigations++ }}
