@@ -302,7 +302,7 @@ func TestVLMTransientRetriesClassifiedTraceTimeoutAndHTTP5xxReload(t *testing.T)
 	if _, err := sTurnstile.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeWAF, URL: "https://site.test"}); !errors.Is(err, provider.ErrManualVerificationRequired) {
 		t.Fatalf("WAF verification should stop for manual handling: %v (checks=%d)", err, checks)
 	}
-	if checks != 5 || neverVision.calls != 0 {
+	if checks != 12 || neverVision.calls != 0 {
 		t.Fatalf("WAF handling should wait passively and never interact with the challenge page: checks=%d vlmCalls=%d", checks, neverVision.calls)
 	}
 

@@ -256,6 +256,36 @@ func TestPageCheckInContinuesAfterFirstClickUntilConfirmationEvidence(t *testing
 	}
 }
 
+func TestPageCheckInChallengeAfterClickIsTracedAtActualStep(t *testing.T) {
+	store, id := testStore(t)
+	initial := &browser.DOMSnapshot{URL: "https://site.test/console", Refs: []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}}, BodyText: "控制台"}
+	sess := &pageCheckInSession{fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console", Ready: true, DocumentStatus: 200}}, initialDOM: initial, afterDOM: initial, stateAfterExec: &browser.State{URL: "https://site.test/console", Challenge: true, DocumentStatus: 200}}
+	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+		return llm.Decision{Action: llm.ActionClickRef, Ref: "@e1"}, "deepseek", nil
+	}}
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return sess, nil }}, vision, store, baseAccess(id, "browser_action"), nil)
+	_, err := s.Solve(context.Background(), provider.ChallengeRequest{Site: provider.SiteNewAPI, Type: provider.ChallengeUnknown, URL: "https://site.test/console", Metadata: map[string]string{"action": "browser_action"}})
+	if !errors.Is(err, provider.ErrManualVerificationRequired) {
+		t.Fatalf("expected manual verification after post-click challenge, got %v", err)
+	}
+	traces, err := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, trace := range traces {
+		if trace.Status == "manual_verification_required" {
+			found = true
+			if trace.Metadata["phase"] != "post_action_observation" || trace.Metadata["step"] != float64(1) {
+				t.Fatalf("trace should record actual action step and phase, got %+v", trace.Metadata)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("post-click challenge was not audited")
+	}
+}
+
 func TestPageCheckInFatalAgentBrowserErrorsFailClosedImmediately(t *testing.T) {
 	for _, tc := range []struct {
 		name string

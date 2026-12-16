@@ -349,7 +349,7 @@ func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultEr
 		})
 		if err == nil {
 			cache.UsageStats = &stats
-		} else if errors.Is(err, provider.ErrChallengeRequired) {
+		} else if errors.Is(err, provider.ErrChallengeRequired) || errors.Is(err, provider.ErrManualVerificationRequired) {
 			return Cache{}, err
 		} else {
 			if hasExisting && existing.UsageStats != nil {
@@ -366,7 +366,7 @@ func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultEr
 		})
 		if err == nil {
 			cache.Models = models
-		} else if errors.Is(err, provider.ErrChallengeRequired) {
+		} else if errors.Is(err, provider.ErrChallengeRequired) || errors.Is(err, provider.ErrManualVerificationRequired) {
 			return Cache{}, err
 		} else {
 			if hasExisting && len(existing.Models) > 0 {

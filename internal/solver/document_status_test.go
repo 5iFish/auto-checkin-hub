@@ -49,13 +49,16 @@ func TestMainDocumentNotFoundDuringInteraction(t *testing.T) {
 }
 
 func TestOptionalResponse404DoesNotStopPage(t *testing.T) {
-	session := &fakeSession{state: browser.State{DocumentStatus: 200, NetworkEvidence: &browser.NetworkEvidence{StatusCode: 404, Path: "/optional"}}}
+	session := &fakeSession{state: browser.State{URL: "https://site.test/claim", DocumentStatus: 200, NetworkEvidence: &browser.NetworkEvidence{StatusCode: 404, Path: "/optional"}}}
+	session.execute = func(f *fakeSession, _ llm.Decision) error {
+		f.state = browser.State{URL: "https://site.test/claim", Completed: true, Outcome: provider.CheckInOutcomeSucceeded, EvidenceLevel: provider.EvidenceNetwork}
+		return nil
+	}
 	factory := &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}
-	vision := fixedVision{decision: llm.Decision{Action: llm.ActionRetry}}
+	vision := fixedVision{decision: llm.Decision{Action: llm.ActionClickMark, MarkID: 1}}
 	s := makeSolver(t, factory, vision, nil, baseAccess(0, "browser_action"), func(o *Options) { o.MaxSteps = 1 })
-	_, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test/claim"})
-	var classified *ClassifiedError
-	if errors.As(err, &classified) && classified.Category == "origin_http_404" || len(session.actions) != 0 || !session.closed {
+	result, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test/claim"})
+	if err != nil || len(session.actions) != 1 || !result.ActionCompleted || result.EvidenceLevel != provider.EvidenceNetwork || !session.closed {
 		t.Fatalf("actions=%d closed=%v err=%v", len(session.actions), session.closed, err)
 	}
 }

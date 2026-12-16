@@ -90,10 +90,12 @@ type ClassifiedError struct {
 	Category  string
 	Message   string
 	permanent bool
+	audited   bool
 }
 
 // NonRetryable applies to both proxy rotation and the outer check-in job.
-func (e *ClassifiedError) NonRetryable() bool { return e != nil && e.permanent }
+func (e *ClassifiedError) NonRetryable() bool  { return e != nil && e.permanent }
+func (e *ClassifiedError) AuditRecorded() bool { return e != nil && e.audited }
 
 func (e *ClassifiedError) Error() string {
 	if e == nil {
@@ -138,16 +140,6 @@ func pageObserved(state browser.State) bool {
 		!state.Challenge && !state.LoginRequired && !state.TOTPRequired
 }
 
-func pageObservationTraceExtra(state browser.State) map[string]any {
-	return map[string]any{
-		"phase":                 "page_observation",
-		"http_status":           state.DocumentStatus,
-		"business_confirmation": "pending",
-		"outcome":               string(provider.CheckInOutcomeUnknown),
-		"evidence_level":        string(provider.EvidenceNone),
-	}
-}
-
 func (s *Solver) manualVerificationRequired(ctx context.Context, request provider.ChallengeRequest, a Access, round, step int, phase string) error {
 	failure := &ClassifiedError{
 		Category:  "manual_verification_required",
@@ -163,9 +155,13 @@ func (s *Solver) manualVerificationRequired(ctx context.Context, request provide
 		"evidence_level":        string(provider.EvidenceNone),
 	}
 	log.Printf("solver manual_verification_required account=%d goal=%s round=%d step=%d phase=%s challenge_type=%s business_confirmation=pending", a.AccountID, visualCategory(a.Goal.Kind), round, step, phase, request.Type)
+	if s.options.Store == nil {
+		return failure
+	}
 	if err := s.trace(ctx, request, a, round, step, "challenge", "manual_verification_required", "", s.options.Now(), nil, nil, extra); err != nil {
 		return errors.Join(failure, err)
 	}
+	failure.audited = true
 	return failure
 }
 
@@ -541,6 +537,9 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			return Result{}, err
 		}
 		lastPassiveState = state
+		if state.Challenge && s.options.TurnstilePassiveChecks > passiveLimit {
+			passiveLimit = s.options.TurnstilePassiveChecks
+		}
 		if state.Challenge {
 			// Allow bounded passive redirects to settle before escalating.
 			if i+1 < passiveLimit {
@@ -582,9 +581,6 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				browserActionStableCount = 0
 			}
 			prevBrowserActionURL = state.URL
-		}
-		if state.Challenge && s.options.TurnstilePassiveChecks > passiveLimit {
-			passiveLimit = s.options.TurnstilePassiveChecks
 		}
 		if i+1 < passiveLimit {
 			if err := s.options.Sleep(ctx, s.options.PollInterval); err != nil {
@@ -766,11 +762,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		}
 		if isSecurityChallengeGoal(a.Goal.Kind) {
 			if pageObserved(state) {
-				extra := pageObservationTraceExtra(state)
-				if e := s.trace(ctx, request, a, round, step, "observe", "page_observed", "", start, nil, nil, extra); e != nil {
-					return Result{}, e
-				}
-				return s.collectPageObservation(ctx, request, a, state)
+				return Result{}, manualVerification(step, "page_observation")
 			}
 			return Result{}, manualVerification(step, "page_observation")
 		}
@@ -941,7 +933,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			return Result{}, err
 		}
 		if a.Goal.Kind == "browser_action" && (domAction || decision.Action == llm.ActionDone) {
-			verified, matched, verifyErr := s.verifyPageCheckIn(ctx, session, request, a, round, beforeDOM, domAction)
+			verified, matched, verifyErr := s.verifyPageCheckIn(ctx, session, request, a, round, step, beforeDOM, domAction)
 			if err := checkDocument(verified, "verify", step); err != nil {
 				return Result{}, err
 			}
@@ -959,6 +951,19 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 					return Result{}, e
 				}
 				return s.collect(ctx, session, request, a, verified, actionExecuted)
+			}
+			if decision.Action == llm.ActionDone && actionExecuted {
+				extra := map[string]any{
+					"engine":                engineName,
+					"outcome":               string(provider.CheckInOutcomeUnknown),
+					"evidence_level":        string(provider.EvidenceNone),
+					"business_confirmation": "pending",
+					"evidence_summary":      "check-in action executed without confirmation after bounded local observation",
+				}
+				if e := s.trace(ctx, request, a, round, step, "verify", "unknown", model, s.options.Now(), nil, nil, extra); e != nil {
+					return Result{}, e
+				}
+				return s.collectUnknown(ctx, session, request, a, verified, engineName)
 			}
 			// 若模型声称 done 但本地 Tier 1 / Tier 2 均未命中，且确实执行过交互动作，
 			// 则交由上层 Provider 结合 Tier 3 额度增量作最终有界裁决（绝不凭模型口头 done 判成功）。
@@ -990,7 +995,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	}
 	// 最后一步触发的动作仍需一次本地检查，不再消耗模型 Token。
 	if a.Goal.Kind == "browser_action" {
-		verified, matched, verifyErr := s.verifyPageCheckIn(ctx, session, request, a, round, beforeDOM, domAction)
+		verified, matched, verifyErr := s.verifyPageCheckIn(ctx, session, request, a, round, s.options.MaxSteps, beforeDOM, domAction)
 		if err := checkDocument(verified, "final_verify", s.options.MaxSteps); err != nil {
 			return Result{}, err
 		}
@@ -1033,6 +1038,14 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		}
 		if state.Challenge {
 			return Result{}, manualVerification(s.options.MaxSteps, "final_observation")
+		}
+		if state.DocumentStatus >= 500 {
+			category := fmt.Sprintf("origin_http_%d", state.DocumentStatus)
+			extra := map[string]any{"error_category": category, "http_status": state.DocumentStatus, "retry_count": serverErrRetries}
+			if traceErr := s.trace(ctx, request, a, round, s.options.MaxSteps, "http_5xx", "failed", "", start, nil, nil, extra); traceErr != nil {
+				return Result{}, traceErr
+			}
+			return Result{}, &ClassifiedError{Category: category, Message: fmt.Sprintf("目标站点持续返回 HTTP %d", state.DocumentStatus)}
 		}
 	}
 	if err == nil && state.Completed {
@@ -1172,7 +1185,7 @@ func validateAction(d llm.Decision, snapshot browser.Snapshot) error {
 	return nil
 }
 
-func (s *Solver) verifyPageCheckIn(ctx context.Context, session browser.Session, request provider.ChallengeRequest, a Access, round int, beforeDOM *browser.DOMSnapshot, actionExecuted bool) (browser.State, bool, error) {
+func (s *Solver) verifyPageCheckIn(ctx context.Context, session browser.Session, request provider.ChallengeRequest, a Access, round, step int, beforeDOM *browser.DOMSnapshot, actionExecuted bool) (browser.State, bool, error) {
 	var state browser.State
 	for i := 0; i < browserActionSettleChecks; i++ {
 		observed, err := session.Observe(ctx, a.Goal)
@@ -1184,7 +1197,7 @@ func (s *Solver) verifyPageCheckIn(ctx context.Context, session browser.Session,
 			return state, false, nil
 		}
 		if state.Challenge {
-			return state, false, s.manualVerificationRequired(ctx, request, a, round, 0, "post_action_observation")
+			return state, false, s.manualVerificationRequired(ctx, request, a, round, step, "post_action_observation")
 		}
 		if state.Completed && hasVerifiedCheckInEvidence(state) {
 			return state, true, nil
@@ -1207,23 +1220,6 @@ func (s *Solver) verifyPageCheckIn(ctx context.Context, session browser.Session,
 		}
 	}
 	return state, false, nil
-}
-
-func (s *Solver) collectPageObservation(ctx context.Context, request provider.ChallengeRequest, a Access, state browser.State) (Result, error) {
-	if !pageObserved(state) || !browser.AllowedURL(state.URL, a.AllowedOrigins) {
-		return Result{}, errors.New("无有效的授权页面观察")
-	}
-	summary := "page observed; business check-in confirmation pending"
-	result := Result{
-		Solution: provider.ChallengeSolution{
-			Engine:          agentbrowser.EngineName,
-			EvidenceLevel:   provider.EvidenceNone,
-			EvidenceSummary: summary,
-			Cookies:         map[string]string{},
-			ExpiresAt:       request.ExpiresAt,
-		},
-	}
-	return result, nil
 }
 
 func (s *Solver) collectUnknown(ctx context.Context, session browser.Session, request provider.ChallengeRequest, a Access, state browser.State, engine string) (Result, error) {
@@ -1415,21 +1411,38 @@ func (s *Solver) trace(ctx context.Context, request provider.ChallengeRequest, a
 		metadata[k] = v
 	}
 	if decision != nil {
-		if decision.Ref != "" {
-			metadata["ref"] = decision.Ref
+		switch decision.Action {
+		case llm.ActionClickRef:
+			if ref, ok := agentbrowser.NormalizeRef(decision.Ref); ok {
+				metadata["ref"] = ref
+			}
+		case llm.ActionFill, llm.ActionType:
+			if ref, ok := agentbrowser.NormalizeRef(decision.Ref); ok {
+				metadata["ref"] = ref
+			}
+			if decision.MarkID > 0 {
+				metadata["mark_id"] = decision.MarkID
+			}
+		case llm.ActionClickMark:
+			if decision.MarkID > 0 {
+				metadata["mark_id"] = decision.MarkID
+			}
+		case llm.ActionClick:
+			metadata["x"], metadata["y"] = decision.X, decision.Y
+		case llm.ActionDrag:
+			metadata["x"], metadata["y"], metadata["x2"], metadata["y2"] = decision.X, decision.Y, decision.X2, decision.Y2
+		case llm.ActionScroll:
+			if decision.Direction == "up" || decision.Direction == "down" {
+				metadata["direction"] = decision.Direction
+			}
+		case llm.ActionPress:
+			if decision.Key == "Enter" || decision.Key == "Space" || decision.Key == "Tab" || decision.Key == "Escape" {
+				metadata["key"] = decision.Key
+			}
 		}
-		if decision.Direction != "" {
-			metadata["direction"] = decision.Direction
+		if decision.Confidence >= 0 && decision.Confidence <= 1 {
+			metadata["confidence"] = decision.Confidence
 		}
-		if decision.Key != "" {
-			metadata["key"] = decision.Key
-		}
-		metadata["mark_id"] = decision.MarkID
-		metadata["x"] = decision.X
-		metadata["y"] = decision.Y
-		metadata["x2"] = decision.X2
-		metadata["y2"] = decision.Y2
-		metadata["confidence"] = decision.Confidence
 	}
 	// 不存 reason/text、页面 URL、响应正文、密码或 OTP；只保存结构化动作坐标与脱敏错误分类。
 	evidence := []byte(nil)

@@ -62,6 +62,11 @@ func TestSiteVerificationUsesWebLogin(t *testing.T) {
 			if challenge.Challenge.URL != site.URL+"/app/login" || challenge.Challenge.Type == provider.ChallengeOAuth || challenge.RetryAfter != 17*time.Second {
 				t.Fatalf("unexpected challenge %+v retry=%v", challenge.Challenge, challenge.RetryAfter)
 			}
+			if tc.path == "/api/v1/auth/login" || tc.name == "profile redirect after refresh" {
+				if challenge.Challenge.Metadata["action"] != "login" {
+					t.Fatalf("session renewal challenge must retain the login goal, metadata=%v", challenge.Challenge.Metadata)
+				}
+			}
 		})
 	}
 }

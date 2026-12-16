@@ -329,6 +329,36 @@ func TestRunnerSolvesOAuthThenBrowserActionAsDistinctStages(t *testing.T) {
 	}
 }
 
+func TestRunnerAllowsFreshOAuthStateAfterPreviousCodeWasConsumed(t *testing.T) {
+	store := testEngineStore(t)
+	id := addTestAccount(t, store)
+	var providerCalls, solverCalls atomic.Int32
+	p := fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
+		switch providerCalls.Add(1) {
+		case 1:
+			return provider.CheckInResult{}, metadataTestChallenge{provider.ChallengeRequest{Site: provider.SiteNewAPI, Type: provider.ChallengeOAuth, URL: "https://idp.test/auth", Metadata: map[string]string{"action": "oauth", "provider": "github", "state": "state-one"}}}
+		case 2:
+			return provider.CheckInResult{}, metadataTestChallenge{provider.ChallengeRequest{Site: provider.SiteNewAPI, Type: provider.ChallengeOAuth, URL: "https://idp.test/auth", Metadata: map[string]string{"action": "oauth", "provider": "github", "state": "state-two"}}}
+		default:
+			return provider.CheckInResult{Succeeded: true}, nil
+		}
+	}}
+	s := solverFunc(func(context.Context, provider.ChallengeRequest) (provider.ChallengeSolution, error) {
+		solverCalls.Add(1)
+		return provider.ChallengeSolution{Code: "one-time-code"}, nil
+	})
+	r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{ChallengeSolver: s, Sleeper: noSleep, Random: noRandom})
+	defer r.Close()
+	job, err := r.Enqueue(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := awaitJob(t, r, job.ID)
+	if finished.Status != JobSucceeded || providerCalls.Load() != 3 || solverCalls.Load() != 2 {
+		t.Fatalf("fresh state is a new OAuth stage, job=%+v provider=%d solver=%d", finished, providerCalls.Load(), solverCalls.Load())
+	}
+}
+
 type solverFunc func(context.Context, provider.ChallengeRequest) (provider.ChallengeSolution, error)
 
 func (f solverFunc) Solve(ctx context.Context, req provider.ChallengeRequest) (provider.ChallengeSolution, error) {

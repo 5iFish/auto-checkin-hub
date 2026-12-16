@@ -436,17 +436,17 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 		timedOut := isTimeoutError(runErr)
 		if errors.Is(runErr, provider.ErrChallengeRequired) {
 			if challengeErr == nil {
-				r.finishManualVerification(jobID, account, attemptedPlan, retry+1, provider.ChallengeRequest{}, lastCategory, wallStart)
+				r.finishManualVerification(jobID, account, attemptedPlan, retry+1, provider.ChallengeRequest{}, lastCategory, false, wallStart)
 				return
 			}
-			challengeKey := string(challenge.Type) + "|" + challenge.Metadata["action"] + "|" + challenge.Metadata["provider"]
+			challengeKey := strings.Join([]string{string(challenge.Type), challenge.Metadata["action"], challenge.Metadata["provider"], challenge.Metadata["state"], challenge.Metadata["callback_url"]}, "|")
 			if challengeKey == solvedChallengeKey {
-				r.finishManualVerification(jobID, account, attemptedPlan, retry+1, challenge, lastCategory, wallStart)
+				r.finishManualVerification(jobID, account, attemptedPlan, retry+1, challenge, lastCategory, false, wallStart)
 				return
 			}
 			if retry == maxRetries {
 				if (lastSolverErr == nil || lastSolverKey != challengeKey) && (challenge.Type == provider.ChallengeWAF || challenge.Type == provider.ChallengeTurnstile) {
-					r.finishManualVerification(jobID, account, attemptedPlan, retry+1, challenge, lastCategory, wallStart)
+					r.finishManualVerification(jobID, account, attemptedPlan, retry+1, challenge, lastCategory, false, wallStart)
 					return
 				}
 				if lastSolverKey == challengeKey {
@@ -455,7 +455,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 				break
 			}
 			if r.solver == nil {
-				r.finishManualVerification(jobID, account, attemptedPlan, retry+1, challenge, lastCategory, wallStart)
+				r.finishManualVerification(jobID, account, attemptedPlan, retry+1, challenge, lastCategory, false, wallStart)
 				return
 			}
 			solveStart := time.Now()
@@ -463,7 +463,12 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 			if solveErr != nil {
 				timedOut = timedOut || isTimeoutError(solveErr)
 				if errors.Is(solveErr, provider.ErrManualVerificationRequired) {
-					r.finishManualVerification(jobID, account, attemptedPlan, retry+1, challenge, classifyErrorLabel(solveErr), wallStart)
+					audited := false
+					var auditState interface{ AuditRecorded() bool }
+					if errors.As(solveErr, &auditState) {
+						audited = auditState.AuditRecorded()
+					}
+					r.finishManualVerification(jobID, account, attemptedPlan, retry+1, challenge, classifyErrorLabel(solveErr), audited, wallStart)
 					return
 				}
 				lastCategory = classifyErrorLabel(solveErr)
@@ -542,7 +547,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 	r.finish(jobID, JobFailed, "", message)
 }
 
-func (r *Runner) finishManualVerification(jobID string, account storage.Account, attemptedPlan *time.Time, attempts int, challenge provider.ChallengeRequest, errorCategory string, wallStart time.Time) {
+func (r *Runner) finishManualVerification(jobID string, account storage.Account, attemptedPlan *time.Time, attempts int, challenge provider.ChallengeRequest, errorCategory string, auditRecorded bool, wallStart time.Time) {
 	challengeType := strings.TrimSpace(string(challenge.Type))
 	if challengeType == "" {
 		challengeType = string(provider.ChallengeUnknown)
@@ -552,7 +557,7 @@ func (r *Runner) finishManualVerification(jobID string, account storage.Account,
 	}
 	saveCtx, saveCancel := r.terminalContext()
 	defer saveCancel()
-	if errorCategory != "manual_verification_required" {
+	if !auditRecorded {
 		if _, err := r.store.SaveChallengeTrace(saveCtx, storage.ChallengeTrace{
 			AccountID:     account.ID,
 			ChallengeType: challengeType,

@@ -627,6 +627,7 @@ func (s *rodSession) Observe(ctx context.Context, goal Goal) (State, error) {
 		// A page observation or a challenge token does not confirm business success.
 		state.Completed = false
 	}
+	state = markAuthenticationComplete(state, goal)
 	if state.Completed && goal.SessionTokenKey != "" && AllowedURL(state.URL, []string{goal.SessionOrigin}) {
 		// 只读取本地明确配置的单个存储键，绝不把 localStorage 或 Token 发送给模型。
 		value, err := s.page.Context(ctx).Eval(`(key) => localStorage.getItem(key) || ''`, goal.SessionTokenKey)
@@ -635,6 +636,15 @@ func (s *rodSession) Observe(ctx context.Context, goal Goal) (State, error) {
 		}
 	}
 	return state, nil
+}
+
+func markAuthenticationComplete(state State, goal Goal) State {
+	if (goal.Kind == "login" || goal.Kind == "totp") && state.Ready && state.DocumentStatus >= 200 && state.DocumentStatus < 400 && !state.Challenge && !state.LoginRequired && !state.TOTPRequired {
+		// Authentication completion may be established by a successful local transition
+		// even when the account has no optional success selector configured.
+		state.Completed = true
+	}
+	return state
 }
 
 func looksLikeWAFInterstitial(title, bodySnippet string) bool {

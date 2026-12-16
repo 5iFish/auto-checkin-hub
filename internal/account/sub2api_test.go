@@ -61,6 +61,56 @@ func TestRefreshPreservesManualVerificationErrorClassification(t *testing.T) {
 	}
 }
 
+type challengeRefreshProvider struct {
+	provider.SiteProvider
+	stage string
+}
+
+func (challengeRefreshProvider) Type() provider.SiteType { return provider.SiteNewAPI }
+func (challengeRefreshProvider) GetProfile(context.Context, provider.Session) (provider.AccountProfile, error) {
+	return provider.AccountProfile{UserID: "7", Username: "user", Quota: 100}, nil
+}
+func (challengeRefreshProvider) GetUsage(context.Context, provider.Session) (provider.UsageSnapshot, error) {
+	return provider.UsageSnapshot{}, nil
+}
+func (p challengeRefreshProvider) GetUsageStats(context.Context, provider.Session) (provider.UsageStats, error) {
+	if p.stage == "stats" {
+		return provider.UsageStats{}, refreshStageChallenge()
+	}
+	return provider.UsageStats{}, nil
+}
+func (p challengeRefreshProvider) GetModels(context.Context, provider.Session) ([]string, error) {
+	if p.stage == "models" {
+		return nil, refreshStageChallenge()
+	}
+	return []string{}, nil
+}
+func refreshStageChallenge() error {
+	return &newapi.ChallengeError{Challenge: provider.ChallengeRequest{Site: provider.SiteNewAPI, Type: provider.ChallengeWAF, URL: "https://site.test"}}
+}
+
+func TestRefreshPreservesManualVerificationFromStatsAndModelsStages(t *testing.T) {
+	ctx := context.Background()
+	for _, stage := range []string{"stats", "models"} {
+		t.Run(stage, func(t *testing.T) {
+			store := testSub2Store(t)
+			id, err := store.CreateAccountWithOptions(ctx, storage.AccountInput{Name: "refresh", SiteType: string(provider.SiteNewAPI), BaseURL: "https://site.test", Enabled: true, AuthMode: "token", CheckInMode: "api"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.PutCredential(ctx, id, "access_token", []byte("secret-access-token"), 0); err != nil {
+				t.Fatal(err)
+			}
+			service := NewService(store, provider.NewRegistry(challengeRefreshProvider{stage: stage}), nil, nil)
+			service.SetChallengeSolver(manualRefreshSolver{})
+			_, err = service.Refresh(ctx, id)
+			if !errors.Is(err, provider.ErrManualVerificationRequired) || strings.Contains(err.Error(), "签到结果尚未确认") {
+				t.Fatalf("%s refresh must preserve manual-verification classification: %v", stage, err)
+			}
+		})
+	}
+}
+
 func TestSub2APICredentialsCASPersistEvenAfterDownstreamFailure(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprint(fail), func(t *testing.T) {

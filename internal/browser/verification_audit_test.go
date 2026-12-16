@@ -308,6 +308,20 @@ func TestWAFInterstitialAndEmpty200AreNotPageObservations(t *testing.T) {
 	}
 }
 
+func TestLoginAndTOTPGoalsCompleteOnAuthenticatedPageWithoutOptionalSelector(t *testing.T) {
+	base := State{Ready: true, DocumentStatus: 200}
+	for _, kind := range []string{"login", "totp"} {
+		if got := markAuthenticationComplete(base, Goal{Kind: kind}); !got.Completed {
+			t.Fatalf("%s goal should accept a clean authenticated transition", kind)
+		}
+	}
+	for _, blocked := range []State{{Ready: true, DocumentStatus: 200, LoginRequired: true}, {Ready: true, DocumentStatus: 200, TOTPRequired: true}, {Ready: true, DocumentStatus: 200, Challenge: true}, {Ready: true, DocumentStatus: 502}, {Ready: false, DocumentStatus: 200}} {
+		if got := markAuthenticationComplete(blocked, Goal{Kind: "login"}); got.Completed {
+			t.Fatalf("blocked or transitional page completed login: %+v", got)
+		}
+	}
+}
+
 func TestTier1RejectsContradictoryNestedFailureAndTier2RequiresAffirmativeTimedState(t *testing.T) {
 	for _, mode := range []struct {
 		name string

@@ -251,6 +251,28 @@ func TestL3SanitizesVisionAndAuditAndKeepsScreenshotEvidence(t *testing.T) {
 	}
 }
 
+func TestAuditMetadataOnlyStoresActionSpecificAllowlistedFields(t *testing.T) {
+	store, id := testStore(t)
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return &fakeSession{}, nil }}, nil, store, baseAccess(id, "page_interaction"), nil)
+	decision := &llm.Decision{Action: llm.ActionClickMark, MarkID: 1, Ref: "@e1", Direction: "secret-direction", Key: "secret-key", X: 111, Y: 222, X2: 333, Y2: 444, Confidence: .8, Reason: "free-form secret", Text: "typed secret"}
+	if err := s.trace(context.Background(), provider.ChallengeRequest{}, baseAccess(id, "page_interaction"), 1, 1, "click_mark", "executed", "test", time.Now(), decision, []byte("image"), nil); err != nil {
+		t.Fatal(err)
+	}
+	traces, err := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
+	if err != nil || len(traces) != 1 {
+		t.Fatalf("traces=%+v err=%v", traces, err)
+	}
+	metadata := traces[0].Metadata
+	if metadata["mark_id"] != float64(1) || metadata["confidence"] != .8 {
+		t.Fatalf("missing allowlisted action metadata: %v", metadata)
+	}
+	for _, field := range []string{"ref", "direction", "key", "x", "y", "x2", "y2", "reason", "text"} {
+		if _, ok := metadata[field]; ok {
+			t.Fatalf("field %s is not allowed for click_mark action: %v", field, metadata)
+		}
+	}
+}
+
 func TestOAuthLocalLoginTOTPAndCookieSeparation(t *testing.T) {
 	store, id := testStore(t)
 	session := &fakeSession{state: browser.State{LoginRequired: true}, cookies: []browser.Cookie{{Name: "session", Value: "rotated-idp", Domain: "identity.test"}, {Name: "session", Value: "site-cookie", Domain: "site.test"}}}
