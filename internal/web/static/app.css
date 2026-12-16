@@ -283,6 +283,10 @@ dialog::backdrop { background: rgba(15, 34, 27, .47); backdrop-filter: blur(3px)
 .field textarea { width: 100%; min-height: 100px; resize: vertical; padding: 12px; border: 1px solid var(--line); border-radius: 9px; background: #fbfcfb; color: var(--ink); font: 12px/1.6 ui-monospace, Consolas, monospace; }
 .field input[type=checkbox] { width: 20px; min-height: 20px; accent-color: var(--green); }
 .audit-image { width: 100%; height: auto; border: 1px solid var(--line); border-radius: 8px; }
+.audit-image[role="button"] { cursor: zoom-in; }
+.image-viewer { width: min(96vw, 1400px); max-width: 96vw; max-height: 96vh; padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.image-viewer::backdrop { background: rgb(0 0 0 / 82%); }
+.image-viewer img { display: block; max-width: 100%; max-height: calc(96vh - 72px); margin: 12px auto 0; object-fit: contain; }
 summary { cursor: pointer; font-size: 13px; line-height: 1.8; }
 .account-facts { overflow-wrap: anywhere; }
 

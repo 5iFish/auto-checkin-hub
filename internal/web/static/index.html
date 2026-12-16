@@ -124,10 +124,12 @@
       <p class="form-message" id="notify-message" role="status"></p><div id="notify-list" class="accounts-list"></div>
     </section>
     <section id="traces-panel" class="tab-panel" hidden>
-      <div class="section-heading"><div><p class="eyebrow">AUDIT TRAIL</p><h2>过检审计回放</h2></div></div>
+      <div class="section-heading"><div><p class="eyebrow">BROWSER EVIDENCE</p><h2>过程浏览器截图</h2></div></div>
+      <p class="lead">按账号、运行轮次和步骤查看已采集的脱敏截图。展开步骤卡片可查看截图，点击图片可放大。截图仅通过已登录接口读取。</p>
       <form id="traces-filter" class="filter-row"><label class="field"><span>账号 ID（留空显示全部）</span><input name="account_id" type="number" min="1"></label><button class="button button-primary" type="submit">查询最近 100 步</button></form>
       <div class="audit-setting"><p class="lead">记录步骤动作、模型、坐标、耗时和验证结果。不保存模型自由文本。</p><label class="switch-row"><input id="retain-audit-screenshots" type="checkbox"><span>保留脱敏截图</span></label><span id="audit-setting-status" role="status" aria-live="polite">读取实际设置中…</span></div>
       <p id="traces-message" class="form-message" role="status"></p><div id="traces-list" class="accounts-list"></div>
+      <dialog id="trace-image-dialog" class="image-viewer"><button class="button button-quiet" type="button" data-close-image>关闭</button><img alt="放大的脱敏过程截图"></dialog>
     </section>
     <footer><span>仅用于自有账号及明确授权的站点</span><span>独立运行 · 凭证加密 · 零 CGO</span></footer>
   </main>

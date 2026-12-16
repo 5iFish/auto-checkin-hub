@@ -168,6 +168,7 @@
     const list = document.querySelector('#traces-list'); const message = document.querySelector('#traces-message');
     try {
       const data = await api(`challenge-traces?limit=100${id ? `&account_id=${encodeURIComponent(id)}` : ''}`);
+      const preferences = await api('preferences');
       list.replaceChildren(); message.textContent = '';
       for (const trace of data.challenge_traces || []) {
         const meta = trace.metadata || {}; const card = el('details', undefined, 'account-card');
@@ -175,6 +176,7 @@
           new Date(trace.created_at).toLocaleString(),
           `账号 #${trace.account_id || '已删除'}`,
           trace.challenge_type,
+          `运行 ${meta.round ?? '—'}`,
           `步骤 ${meta.step ?? '—'} / ${meta.action || '—'}`,
           trace.status,
         ];
@@ -187,7 +189,11 @@
         }
         card.append(el('pre', JSON.stringify(meta, null, 2), 'history-content'));
         if (trace.screenshot_data_url?.startsWith('data:image/png;base64,')) {
-          const image = document.createElement('img'); image.src = trace.screenshot_data_url; image.alt = '当前步骤的脱敏截图'; image.className = 'audit-image'; image.loading = 'lazy'; card.append(image);
+          const image = document.createElement('img'); image.src = trace.screenshot_data_url; image.alt = '当前步骤的脱敏截图，点击放大'; image.className = 'audit-image'; image.loading = 'lazy'; image.tabIndex = 0; image.setAttribute('role', 'button');
+          const enlarge = () => { const dialog = document.querySelector('#trace-image-dialog'); dialog.querySelector('img').src = image.src; dialog.showModal(); };
+          image.addEventListener('click', enlarge); image.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); enlarge(); } }); card.append(image);
+        } else {
+          card.append(el('p', preferences.retain_redacted_screenshots ? '此步骤未采集或未能保存截图。' : '未开启脱敏截图保留，因此此步骤没有截图。', 'empty-state'));
         }
         list.append(card);
       }
@@ -195,6 +201,7 @@
     } catch (error) { message.textContent = error.message; }
   }
   document.querySelector('#traces-filter').addEventListener('submit', (event) => { event.preventDefault(); traces(); });
+  document.querySelector('[data-close-image]').addEventListener('click', () => document.querySelector('#trace-image-dialog').close());
   document.querySelectorAll('[data-add]').forEach((node) => node.addEventListener('click', () => edit(node.dataset.add)));
   document.querySelectorAll('[data-tab]').forEach((node) => node.addEventListener('click', () => {
     document.querySelectorAll('.tab-panel').forEach((panel) => { panel.hidden = panel.id !== node.dataset.tab; });
