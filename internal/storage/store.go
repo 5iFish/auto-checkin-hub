@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -221,7 +222,7 @@ func migrateLegacyBrowserFalseSuccess(ctx context.Context, tx *sql.Tx) error {
 		return err
 	}
 	for _, c := range candidates {
-		tz := c.timezone
+		tz := strings.TrimSpace(c.timezone)
 		if tz == "" {
 			tz = "Asia/Shanghai"
 		}

@@ -254,30 +254,45 @@ func TestV6MigrationSchedulesOnlyLegacyBrowserFalseSuccessForRecheck(t *testing.
 		{9, "sub2api", "browser_action", "", time.Date(2026, 12, 15, 0, 30, 0, 0, time.UTC)},
 		{10, "sub2api", "browser_action", "", time.Date(2026, 12, 15, 0, 30, 0, 0, time.UTC)},
 		{11, "sub2api", "browser_action", "", time.Date(2026, 12, 15, 0, 30, 0, 0, time.UTC)},
+		{12, "sub2api", "browser_action", "", time.Date(2026, 12, 15, 0, 30, 0, 0, time.UTC)},
+		{13, "sub2api", "browser_action", "", time.Date(2026, 12, 31, 23, 30, 0, 0, time.UTC)},
+		{14, "sub2api", "browser_action", "", time.Date(2026, 12, 15, 0, 30, 0, 0, time.UTC)},
+		{15, "sub2api", "browser_action", "", time.Date(2026, 12, 31, 23, 30, 0, 0, time.UTC)},
 	}
 	for _, row := range rows {
 		loc := time.FixedZone("CST", 8*60*60)
-		row.at = time.Date(2026, 12, 15, row.at.Hour(), row.at.Minute(), row.at.Second(), 0, loc).UTC()
+		row.at = time.Date(row.at.Year(), row.at.Month(), row.at.Day(), row.at.Hour(), row.at.Minute(), row.at.Second(), 0, loc).UTC()
 		minute := 30
 		if row.id == 6 {
 			minute = 20
 		}
-		plannedDay := 16
+		plannedYear, plannedMonth, plannedDay := 2026, time.December, 16
 		plannedHour, plannedMinute := 12, minute
 		if row.id == 9 {
 			plannedDay, plannedHour, plannedMinute = 15, 9, 0
 		}
-		if row.id == 10 || row.id == 11 {
+		if row.id == 10 || row.id == 11 || row.id == 12 || row.id == 14 {
 			plannedDay, plannedHour, plannedMinute = 16, 9, 0
 		}
-		planned := time.Date(2026, 12, plannedDay, plannedHour, plannedMinute, 0, 0, loc).UTC()
+		if row.id == 13 {
+			plannedYear, plannedMonth, plannedDay, plannedHour, plannedMinute = 2027, time.January, 1, 9, 0
+		}
+		if row.id == 15 {
+			plannedYear, plannedMonth, plannedDay, plannedHour, plannedMinute = 2027, time.January, 2, 9, 0
+		}
+		planned := time.Date(plannedYear, plannedMonth, plannedDay, plannedHour, plannedMinute, 0, 0, loc).UTC()
 		message := "already checked in today"
 		if row.id == 1 {
 			message = "browser action check-in succeeded [network]"
 		}
 		tz := "Asia/Shanghai"
-		if row.id == 11 {
+		switch row.id {
+		case 11:
 			tz = ""
+		case 12:
+			tz = "   "
+		case 14:
+			tz = "Invalid/Timezone"
 		}
 		_, err := db.ExecContext(ctx, `INSERT INTO accounts(id,name,site_type,base_url,enabled,auth_mode,checkin_mode,checkin_at,jitter_minutes,timezone,status,last_checkin_at,planned_at) VALUES(?, 'acct' || ?,'' || ?, 'https://legacy.test',1,'token',?, '12:30',0,?,'succeeded',?,?)`, row.id, row.id, row.site, row.mode, tz, row.at.Format(time.RFC3339Nano), planned.Format(time.RFC3339Nano))
 		if err != nil {
@@ -300,18 +315,21 @@ func TestV6MigrationSchedulesOnlyLegacyBrowserFalseSuccessForRecheck(t *testing.
 		t.Fatal(err)
 	}
 	defer store.Close()
-	for id := int64(1); id <= 11; id++ {
+	for id := int64(1); id <= 15; id++ {
 		a, err := store.GetAccount(ctx, id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if id == 5 || id == 6 || id == 8 || id == 10 || id == 11 {
+		if id == 5 || id == 6 || id == 8 || id == 10 || id == 11 || id == 12 || id == 13 {
 			wantAttempt := time.Date(2026, 12, 15, 4, 32, 39, 0, time.UTC)
 			if id == 6 {
 				wantAttempt = time.Date(2026, 12, 15, 9, 51, 13, 0, time.UTC)
 			}
-			if id == 10 || id == 11 {
+			if id == 10 || id == 11 || id == 12 {
 				wantAttempt = time.Date(2026, 12, 14, 16, 30, 0, 0, time.UTC)
+			}
+			if id == 13 {
+				wantAttempt = time.Date(2026, 12, 31, 15, 30, 0, 0, time.UTC)
 			}
 			if a.Status != "unknown" || a.LastCheckInAt != nil || a.LastAttemptAt == nil || !a.LastAttemptAt.Equal(wantAttempt) || a.PlannedAt != nil {
 				t.Fatalf("expected narrowly matched legacy false-success to become recheckable only: %+v", a)

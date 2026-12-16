@@ -533,3 +533,187 @@ func TestChatFlowsAISameOriginIframeAlreadyAndTransitionEvidence(t *testing.T) {
 		}
 	})
 }
+
+func TestTier2ButtonDoneAndCTAAntiFalsePositives(t *testing.T) {
+	origins := []string{"https://site.test"}
+	now := time.Date(2026, 12, 16, 0, 18, 0, 0, time.UTC)
+
+	t.Run("negated, instructional, enabled-cycle, and promo buttons never trigger already_checked_in", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			ref  agentbrowser.Ref
+			body string
+		}{
+			{
+				name: "unclaimed with next reset",
+				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "Unclaimed, next reset 12:00", Disabled: true},
+				body: "Daily Check-in\nUnclaimed, next reset 12:00",
+			},
+			{
+				name: "haven't claimed wait until tomorrow",
+				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "Haven't claimed, wait until tomorrow", Disabled: true},
+				body: "Daily Check-in\nHaven't claimed, wait until tomorrow",
+			},
+			{
+				name: "have not claimed",
+				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "Have not claimed, next reset 12:00", Disabled: true},
+				body: "Daily Check-in",
+			},
+			{
+				name: "didn't claim / did not claim / cannot be claimed",
+				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "Cannot be claimed, next reset", Disabled: true},
+				body: "Daily Check-in\nDidn't claim today\nDid not claim",
+			},
+			{
+				name: "unclaimed today disabled button and text",
+				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "Unclaimed today", Disabled: true},
+				body: "Daily Check-in\nUnclaimed today",
+			},
+			{
+				name: "unclaimed today enabled button",
+				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "Unclaimed today", Disabled: false},
+				body: "Daily Check-in",
+			},
+			{
+				name: "check-in history button",
+				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "已签到记录", Disabled: false},
+				body: "每日签到\n已签到记录",
+			},
+			{
+				name: "check-in history disabled button",
+				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "已签到记录", Disabled: true},
+				body: "每日签到",
+			},
+			{
+				name: "check-in rule button mentioning already checked in",
+				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "签到规则：本轮已签到", Disabled: false},
+				body: "每日签到\n签到规则：本轮已签到",
+			},
+			{
+				name: "enabled cycle wait button must require Disabled=true",
+				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "已领取，等待下次 12:00", Disabled: false},
+				body: "每日签到",
+			},
+			{
+				name: "coupon promo disabled button",
+				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "优惠券已领取，等待下次活动", Disabled: true},
+				body: "活动中心",
+			},
+			{
+				name: "english coupon/promo disabled button",
+				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "Coupon claimed, next promo tomorrow", Disabled: true},
+				body: "Promotions",
+			},
+			{
+				name: "word boundary rejects preset/context for wait cue",
+				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "Claimed, preset context 12:00", Disabled: true},
+				body: "Daily Check-in",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dom := &DOMSnapshot{
+					URL:        "https://site.test/checkin",
+					Refs:       []agentbrowser.Ref{tc.ref},
+					BodyText:   tc.body,
+					Timezone:   "Asia/Shanghai",
+					CapturedAt: now,
+				}
+				if outcome, summary, ok := EvaluateDOMTransition(nil, dom, false, origins); ok {
+					t.Fatalf("case %q falsely yielded %q (%s)", tc.name, outcome, summary)
+				}
+			})
+		}
+	})
+
+	t.Run("promo CTAs and uncontextualized claim links are rejected while real CTAs pass", func(t *testing.T) {
+		for _, bad := range []struct {
+			role, label string
+		}{
+			{"link", "立即领取新人优惠券"},
+			{"button", "立即领取新人优惠券"},
+			{"link", "点击领取红包"},
+			{"button", "立即领取邀请返利"},
+			{"button", "Claim promo voucher"},
+			{"link", "立即领取新人大礼包"},
+			{"link", "点击领取会员好礼"},
+			{"button", "Check-in rules"},
+			{"button", "签到规则"},
+			{"button", "已签到记录"},
+		} {
+			if IsCheckInControl(bad.role, bad.label) {
+				t.Errorf("IsCheckInControl(%q, %q) must be false", bad.role, bad.label)
+			}
+		}
+		for _, good := range []struct {
+			role, label string
+		}{
+			{"button", "立即领取"},
+			{"button", "点击领取"},
+			{"button", "立即领取 50 额度"},
+			{"link", "立即领取"},
+			{"link", "点击领取"},
+			{"link", "立即领取今日签到奖励"},
+			{"link", "点击领取 50 额度"},
+		} {
+			if !IsCheckInControl(good.role, good.label) {
+				t.Errorf("IsCheckInControl(%q, %q) must be true", good.role, good.label)
+			}
+		}
+	})
+
+	t.Run("informational Check-in rules button is excluded from actionableButtons", func(t *testing.T) {
+		// Presence of "Check-in rules" button must not count as an actionable check-in button
+		// or block pre-action already_checked_in.
+		alreadyDOM := &DOMSnapshot{
+			URL: "https://site.test/checkin",
+			Refs: []agentbrowser.Ref{
+				{ID: "e1", Role: "button", Name: "Check-in rules", Disabled: false},
+				{ID: "e2", Role: "button", Name: "已领取，等待下次 12:00", Disabled: true},
+			},
+			BodyText:   "Daily Check-in",
+			Timezone:   "Asia/Shanghai",
+			CapturedAt: now,
+		}
+		analyzed := analyzeDOMCheckInState(alreadyDOM)
+		if len(analyzed.actionableButtons) != 0 {
+			t.Fatalf("Check-in rules button must not appear in actionableButtons: %+v", analyzed.actionableButtons)
+		}
+		outcome, _, ok := EvaluateDOMTransition(nil, alreadyDOM, false, origins)
+		if !ok || outcome != provider.CheckInOutcomeAlreadyCheckedIn {
+			t.Fatalf("Check-in rules button blocked valid already_checked_in: got %q %v", outcome, ok)
+		}
+
+		// Disappearance of "Check-in rules" button must not count as an actionable check-in transition.
+		before := &DOMSnapshot{
+			URL:        "https://site.test/checkin",
+			Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "Check-in rules", Disabled: false}},
+			BodyText:   "Daily Check-in",
+			CapturedAt: now,
+		}
+		after := &DOMSnapshot{
+			URL:        "https://site.test/checkin",
+			Refs:       []agentbrowser.Ref{{ID: "e2", Role: "button", Name: "Claimed today", Disabled: true}},
+			BodyText:   "Daily Check-in\nClaimed today",
+			CapturedAt: now.Add(time.Second),
+		}
+		if outcome, summary, ok := EvaluateDOMTransition(before, after, true, origins); ok && outcome == provider.CheckInOutcomeSucceeded {
+			t.Fatalf("Check-in rules button disappearance falsely promoted to succeeded (%s)", summary)
+		}
+	})
+
+	t.Run("real disabled English and Chinese cycle-claimed buttons still match", func(t *testing.T) {
+		for _, label := range []string{"已领取，等待下次 12:00", "Claimed, next reset 12:00", "Claimed today"} {
+			dom := &DOMSnapshot{
+				URL:        "https://site.test/checkin",
+				Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: label, Disabled: true}},
+				BodyText:   "Daily Check-in",
+				Timezone:   "Asia/Shanghai",
+				CapturedAt: now,
+			}
+			outcome, _, ok := EvaluateDOMTransition(nil, dom, false, origins)
+			if !ok || outcome != provider.CheckInOutcomeAlreadyCheckedIn {
+				t.Fatalf("expected valid disabled button %q to yield already_checked_in, got %q %v", label, outcome, ok)
+			}
+		}
+	})
+}

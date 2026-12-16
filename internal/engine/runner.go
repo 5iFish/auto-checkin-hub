@@ -436,7 +436,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 					Status:          "challenge_required",
 					Outcome:         "challenge_required",
 					Message:         "interactive challenge required",
-					CheckedInAt:     time.Now().UTC(),
+					CheckedInAt:     r.now().UTC(),
 				}); err != nil {
 					log.Printf("checkin job=%s account=%d persist challenge_required log failed: %v", jobID, account.ID, err)
 					if statusErr := r.store.SetAccountStatus(saveCtx, account.ID, "challenge_required", "interactive challenge required"); statusErr != nil {
@@ -515,7 +515,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 		Status:          "failed",
 		Outcome:         "failed",
 		Message:         message,
-		CheckedInAt:     time.Now().UTC(),
+		CheckedInAt:     r.now().UTC(),
 	}); err != nil {
 		log.Printf("checkin job=%s account=%d persist failure log failed: %v", jobID, account.ID, err)
 		if statusErr := r.store.SetAccountStatus(saveCtx, account.ID, "failed", message); statusErr != nil {
@@ -630,7 +630,7 @@ func (r *Runner) fail(jobID string, accountID int64, err error, attemptedPlan *t
 		Status:          "failed",
 		Outcome:         "failed",
 		Message:         err.Error(),
-		CheckedInAt:     time.Now().UTC(),
+		CheckedInAt:     r.now().UTC(),
 	}); saveErr != nil {
 		log.Printf("checkin job=%s account=%d persist fail log failed: %v", jobID, accountID, saveErr)
 		if setErr := r.store.SetAccountStatus(saveCtx, accountID, "failed", err.Error()); setErr != nil {

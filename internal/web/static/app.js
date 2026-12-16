@@ -771,6 +771,8 @@
 
   async function loadUsageSummary(forceRefresh = false) {
     const seq = ++statsSeq;
+    const epoch = authEpoch;
+    const token = sessionToken();
     const metaEl = document.querySelector("#stats-meta");
     const refreshBtn = document.querySelector("#stats-refresh");
     if (metaEl) {
@@ -786,12 +788,14 @@
         ? `/api/v1/usage/summary/refresh?window=${encodeURIComponent(statsWindow)}`
         : `/api/v1/usage/summary?window=${encodeURIComponent(statsWindow)}`;
       const data = await api(path, { method: forceRefresh ? "POST" : "GET", timeoutMs: API_LONG_TIMEOUT_MS });
-      if (seq !== statsSeq) return;
+      if (seq !== statsSeq || epoch !== authEpoch || token !== sessionToken()) return;
       statsData = data;
       renderUsageSummary();
     } catch (error) {
       if (seq !== statsSeq) return;
-      if (!setAuthError(error) && metaEl) {
+      if (setAuthError(error, epoch, token)) return;
+      if (epoch !== authEpoch || token !== sessionToken()) return;
+      if (metaEl) {
         metaEl.classList.add("is-warn");
         metaEl.textContent = `用量统计加载失败：${error.message}`;
       }
@@ -1264,6 +1268,7 @@
 
   async function loadAccounts() {
     const requestID = ++accountLoadSequence;
+    const epoch = authEpoch;
     const token = sessionToken();
     const stateEpoch = accountStateEpoch;
     try {
@@ -1272,7 +1277,7 @@
         api("/api/v1/proxies"),
         api("/api/v1/jobs").catch(() => ({ jobs: null })),
       ]);
-      if (requestID !== accountLoadSequence || token !== sessionToken() || stateEpoch !== accountStateEpoch) return;
+      if (requestID !== accountLoadSequence || epoch !== authEpoch || token !== sessionToken() || stateEpoch !== accountStateEpoch) return;
       proxies = proxyResult.proxies || [];
       const accounts = result.accounts || [];
       const { activeCount } = syncActiveRuns(accounts, jobsResult.jobs);
@@ -1284,11 +1289,10 @@
         stopPolling(false);
       }
     } catch (error) {
-      if (requestID !== accountLoadSequence || token !== sessionToken() || stateEpoch !== accountStateEpoch) return;
-      if (!setAuthError(error)) {
-        accountsMessage.textContent = error.message;
-        if (!accountsList.querySelector("article")) accountsList.replaceChildren(el("p", "读取账号失败，请刷新页面重试。", "empty-state"));
-      }
+      if (setAuthError(error, epoch, token)) return;
+      if (requestID !== accountLoadSequence || epoch !== authEpoch || token !== sessionToken() || stateEpoch !== accountStateEpoch) return;
+      accountsMessage.textContent = error.message;
+      if (!accountsList.querySelector("article")) accountsList.replaceChildren(el("p", "读取账号失败，请刷新页面重试。", "empty-state"));
     }
   }
 
@@ -1567,12 +1571,17 @@
 
   async function deleteAccount(account) {
     if (!await consoleDialogs.confirmDelete('签到账号', `将永久删除“${account.name}”及其加密凭证和签到历史。此操作无法撤销。`)) return;
+    const epoch = authEpoch;
+    const token = sessionToken();
     try {
       await api(`/api/v1/accounts/${account.id}`, { method: "DELETE" });
+      if (epoch !== authEpoch || token !== sessionToken()) return;
       accountsMessage.textContent = "账号已删除。";
       await loadAccounts();
     } catch (error) {
-      if (!setAuthError(error)) accountsMessage.textContent = error.message;
+      if (setAuthError(error, epoch, token)) return;
+      if (epoch !== authEpoch || token !== sessionToken()) return;
+      accountsMessage.textContent = error.message;
     }
   }
 
@@ -1596,19 +1605,24 @@
 
   settingsForm.addEventListener("submit", async (event) => {
     event.preventDefault();
+    const epoch = authEpoch;
+    const token = sessionToken();
     settingsMessage.textContent = "正在保存…";
     const values = new FormData(settingsForm);
     const buttonEl = settingsForm.querySelector("button[type=submit]");
     buttonEl.disabled = true;
     try {
       schedule = await api("/api/v1/settings", { method: "PUT", body: JSON.stringify({ checkin_at: values.get("checkin_at"), jitter_minutes: Number(values.get("jitter_minutes")), timezone: values.get("timezone") }) });
+      if (epoch !== authEpoch || token !== sessionToken()) return;
       settingsForm.elements.checkin_at.value = schedule.checkin_at;
       settingsForm.elements.jitter_minutes.value = schedule.jitter_minutes;
       settingsForm.elements.timezone.value = schedule.timezone;
       settingsMessage.textContent = "排程已保存并应用到账号。";
       await loadAccounts();
     } catch (error) {
-      if (!setAuthError(error)) settingsMessage.textContent = error.message;
+      if (setAuthError(error, epoch, token)) return;
+      if (epoch !== authEpoch || token !== sessionToken()) return;
+      settingsMessage.textContent = error.message;
     } finally {
       buttonEl.disabled = false;
     }
@@ -1636,20 +1650,27 @@
     };
     const cleared = clearedPageCheckInFields();
     if (id && cleared.length) payload.clear_page_checkin_fields = cleared;
+    const epoch = authEpoch;
+    const token = sessionToken();
     const current = consoleDialogs.busy(accountForm, true);
     try {
       await api(id ? `/api/v1/accounts/${id}` : "/api/v1/accounts", { method: id ? "PUT" : "POST", body: JSON.stringify(payload) });
+      if (epoch !== authEpoch || token !== sessionToken()) return;
       if (current()) accountDialog.close();
       accountsMessage.textContent = "账号已保存。";
       await loadAccounts();
     } catch (error) {
-      if (!setAuthError(error) && current()) consoleDialogs.saveError(accountForm, error.message);
+      if (setAuthError(error, epoch, token)) return;
+      if (epoch !== authEpoch || token !== sessionToken()) return;
+      if (current()) consoleDialogs.saveError(accountForm, error.message);
     } finally {
       if (current()) consoleDialogs.busy(accountForm, false);
     }
   });
 
   document.querySelector("#probe-site").addEventListener("click", async () => {
+    const epoch = authEpoch;
+    const token = sessionToken();
     const message = document.querySelector("#probe-message");
     const address = accountForm.elements.base_url;
     if (!consoleDialogs.validate(address)) return consoleDialogs.reveal(address);
@@ -1657,13 +1678,14 @@
     message.textContent = "正在探测…";
     try {
       const result = await api("/api/v1/providers/probe", { method: "POST", body: JSON.stringify({ site_type: accountForm.elements.site_type.value, base_url: accountForm.elements.base_url.value, proxy_id: Number(accountForm.elements.proxy_id.value || 0) }) });
+      if (epoch !== authEpoch || token !== sessionToken()) return;
       const capabilities = result.capabilities || {};
       message.textContent = `探测成功${capabilities.legacy ? "（legacy 兼容模式）" : capabilities.version ? `（${capabilities.version}）` : ""}：签到 ${capabilities.check_in ? "可尝试" : "关闭"} · OAuth ${capabilities.oauth_providers?.join(" / ") || (capabilities.oauth ? "支持" : "未启用")} · Turnstile ${capabilities.turnstile ? "检测到" : "未检测到"}`;
     } catch (error) {
-      if (!setAuthError(error)) {
-        message.classList.add("error-message");
-        message.textContent = error.message;
-      }
+      if (setAuthError(error, epoch, token)) return;
+      if (epoch !== authEpoch || token !== sessionToken()) return;
+      message.classList.add("error-message");
+      message.textContent = error.message;
     }
   });
 

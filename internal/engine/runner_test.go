@@ -224,3 +224,69 @@ func TestRunnerPersistsSucceededResultNearContextExpiry(t *testing.T) {
 		t.Fatal("impossible")
 	}
 }
+
+func TestRunnerUsesInjectedClockForFailureAndChallengeCheckedInAt(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 16, 4, 5, 6, 0, time.UTC)
+	clock := func() time.Time { return fixedNow }
+
+	t.Run("challenge_required uses r.now().UTC()", func(t *testing.T) {
+		store := testEngineStore(t)
+		id := addTestAccount(t, store)
+		p := fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
+			return provider.CheckInResult{}, testChallenge{}
+		}}
+		r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{Sleeper: noSleep, Random: noRandom, Now: clock})
+		defer r.Close()
+		job, err := r.Enqueue(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fin := awaitJob(t, r, job.ID); fin.Status != JobNeedsChallenge {
+			t.Fatalf("expected JobNeedsChallenge, got %+v", fin)
+		}
+		logs, err := store.ListCheckInLogs(context.Background(), id, time.Time{})
+		if err != nil || len(logs) != 1 || !logs[0].CheckedInAt.Equal(fixedNow) {
+			t.Fatalf("expected challenge_required CheckedInAt=%v, got logs=%+v err=%v", fixedNow, logs, err)
+		}
+	})
+
+	t.Run("failed after retries uses r.now().UTC()", func(t *testing.T) {
+		store := testEngineStore(t)
+		id := addTestAccount(t, store)
+		p := fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
+			return provider.CheckInResult{}, errors.New("upstream error")
+		}}
+		r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{Sleeper: noSleep, Random: noRandom, Now: clock})
+		defer r.Close()
+		job, err := r.Enqueue(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fin := awaitJob(t, r, job.ID); fin.Status != JobFailed {
+			t.Fatalf("expected JobFailed, got %+v", fin)
+		}
+		logs, err := store.ListCheckInLogs(context.Background(), id, time.Time{})
+		if err != nil || len(logs) != 1 || !logs[0].CheckedInAt.Equal(fixedNow) {
+			t.Fatalf("expected failed CheckedInAt=%v, got logs=%+v err=%v", fixedNow, logs, err)
+		}
+	})
+
+	t.Run("preflight fail() uses r.now().UTC()", func(t *testing.T) {
+		store := testEngineStore(t)
+		id := addTestAccount(t, store)
+		// Empty registry causes preflight r.fail() with "provider unavailable".
+		r := NewRunner(store, provider.NewRegistry(), RunnerOptions{Sleeper: noSleep, Random: noRandom, Now: clock})
+		defer r.Close()
+		job, err := r.Enqueue(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fin := awaitJob(t, r, job.ID); fin.Status != JobFailed {
+			t.Fatalf("expected JobFailed, got %+v", fin)
+		}
+		logs, err := store.ListCheckInLogs(context.Background(), id, time.Time{})
+		if err != nil || len(logs) != 1 || !logs[0].CheckedInAt.Equal(fixedNow) {
+			t.Fatalf("expected preflight fail CheckedInAt=%v, got logs=%+v err=%v", fixedNow, logs, err)
+		}
+	})
+}

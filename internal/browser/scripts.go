@@ -1,19 +1,20 @@
 package browser
 
 // maskOverlayScript 在通过 agent-browser 截图前，于本地遮罩所有表单输入值、
-// contenteditable、TokenSelector、跨来源/不可访问 iframe 及已知敏感文本节点。
-// 对严格同源且位于账号 AllowedOrigins 白名单内、非认证/人机验证路径的可访问 iframe，
+// contenteditable、TokenSelector、跨来源/不可访问/sandbox/srcdoc iframe 及已知敏感文本节点。
+// 对严格同源且位于账号 AllowedOrigins 白名单内、非 sandbox/srcdoc、非认证/人机验证路径的可访问 iframe，
 // 递归进入其 contentDocument 执行同等敏感遮罩；其余所有 iframe 均 fail-closed 整块涂黑。
 // 绝不读取 input.value、Cookie 或 localStorage，也不注入任何可被滥用的全局引用。
 const maskOverlayScript = `(secrets,tokenSelector,allowedOrigins) => {
  secrets=secrets||[];
- const allowed=(allowedOrigins||[]).map(v=>{try{return new URL(String(v||'')).origin.toLowerCase();}catch(_){return String(v||'').trim().replace(/\/+$/,'').toLowerCase();}}).filter(Boolean);
+ const allowed=(allowedOrigins||[]).map(v=>{try{return new URL(String(v||'')).origin.toLowerCase();}catch(_){return '';}}).filter(Boolean);
  const topOrigin=(location.origin||'').toLowerCase();
  const masks=[];
- const sensitive=e=>e.matches('input,textarea,[contenteditable="true"],[data-sensitive],[autocomplete="one-time-code"]')||/password|secret|token|otp|totp|api.?key/i.test((e.name||'')+' '+(e.id||''));
+ const sensitive=e=>e.matches('input,textarea,[contenteditable]:not([contenteditable="false"]),[data-sensitive],[autocomplete="one-time-code"]')||/password|secret|token|otp|totp|api.?key/i.test((e.name||'')+' '+(e.id||''));
  const canEnterFrame=(frame,depth)=>{
   if(depth>=4)return null;
   try{
+   if(frame.hasAttribute('sandbox')||frame.hasAttribute('srcdoc'))return null;
    const doc=frame.contentDocument;
    const win=frame.contentWindow;
    if(!doc||!win||!doc.documentElement||!doc.body||doc.readyState==='loading')return null;
@@ -21,9 +22,9 @@ const maskOverlayScript = `(secrets,tokenSelector,allowedOrigins) => {
    if(proto!=='http:'&&proto!=='https:')return null;
    const origin=(win.location&&win.location.origin||'').toLowerCase();
    if(!origin||origin==='null'||origin!==topOrigin)return null;
-   if(allowed.length>0&&!allowed.includes(origin))return null;
-   const path=(win.location.pathname||'').toLowerCase();
-   if(/(?:turnstile|hcaptcha|recaptcha|geetest|captcha|oauth|login|auth|signin|sign-in)/i.test(path))return null;
+   if(!allowed.includes(origin))return null;
+   const path=((win.location.pathname||'')+(win.location.hash||'')).toLowerCase();
+   if(/(?:turnstile|hcaptcha|recaptcha|geetest|captcha|oauth|login|auth|signin|sign-in|sso|2fa|mfa|totp|challenge)/i.test(path))return null;
    return doc;
   }catch(_){return null;}
  };
@@ -42,10 +43,10 @@ const maskOverlayScript = `(secrets,tokenSelector,allowedOrigins) => {
     if(e.shadowRoot)roots.push(e.shadowRoot);
     if(!visible(e))continue;
     const r=e.getBoundingClientRect();
-    if(e.tagName==='IFRAME'){
+    if((e.tagName||'').toUpperCase()==='IFRAME'){
      if(sensitive(e)||(tokenSelector&&e.matches(tokenSelector))){cover(r);continue;}
      const childDoc=canEnterFrame(e,depth);
-     if(childDoc){maskDoc(childDoc,depth+1,ox+r.left,oy+r.top);}else{cover(r);}
+     if(childDoc){try{maskDoc(childDoc,depth+1,ox+r.left,oy+r.top);}catch(_){cover(r);}}else{cover(r);}
      continue;
     }
     if(sensitive(e)||(tokenSelector&&e.matches(tokenSelector)))cover(r);
@@ -61,13 +62,14 @@ const maskOverlayScript = `(secrets,tokenSelector,allowedOrigins) => {
 
 const clearOverlayScript = `() => {
  const clearDoc=(doc,depth)=>{
-  if(!doc||depth>=4)return;
+  if(!doc)return;
   const e=doc.getElementById('__ach_overlay'); if(e)e.remove();
+  if(depth>=4)return;
   const roots=[doc];
   for(let ri=0;ri<roots.length;ri++){
    for(const n of roots[ri].querySelectorAll('*')){
     if(n.shadowRoot)roots.push(n.shadowRoot);
-    if(n.tagName==='IFRAME'){try{if(n.contentDocument)clearDoc(n.contentDocument,depth+1);}catch(_){}}
+    if((n.tagName||'').toUpperCase()==='IFRAME'){try{if(n.contentDocument)clearDoc(n.contentDocument,depth+1);}catch(_){}}
    }
   }
  };
@@ -75,10 +77,10 @@ const clearOverlayScript = `() => {
 }`
 
 // sameOriginFrameTextScript 仅用于本地确定性 DOM 证据复核（Tier 2），
-// 严格限制在同源且位于 AllowedOrigins 白名单内的可见 iframe，绝不读取 input.value、
-// Cookie 或 localStorage，返回值绝不发给视觉模型或写入日志。
+// 严格限制在同源、非 sandbox/srcdoc、非认证/人机验证路径且位于 AllowedOrigins 白名单内的可见 iframe，
+// 绝不读取 input.value、Cookie 或 localStorage，返回值绝不发给视觉模型或写入日志。
 const sameOriginFrameTextScript = `(allowedOrigins) => {
- const allowed=(allowedOrigins||[]).map(v=>{try{return new URL(String(v||'')).origin.toLowerCase();}catch(_){return String(v||'').trim().replace(/\/+$/,'').toLowerCase();}}).filter(Boolean);
+ const allowed=(allowedOrigins||[]).map(v=>{try{return new URL(String(v||'')).origin.toLowerCase();}catch(_){return '';}}).filter(Boolean);
  const topOrigin=(location.origin||'').toLowerCase();
  const parts=[];
  let total=0;
@@ -91,16 +93,19 @@ const sameOriginFrameTextScript = `(allowedOrigins) => {
   for(let ri=0;ri<roots.length;ri++){
    for(const e of roots[ri].querySelectorAll('*')){
     if(e.shadowRoot)roots.push(e.shadowRoot);
-    if(e.tagName!=='IFRAME'||!visible(e))continue;
+    if((e.tagName||'').toUpperCase()!=='IFRAME'||!visible(e))continue;
     try{
+     if(e.hasAttribute('sandbox')||e.hasAttribute('srcdoc'))continue;
      const childDoc=e.contentDocument;
      const childWin=e.contentWindow;
-     if(!childDoc||!childWin||!childDoc.body||childDoc.readyState==='loading')continue;
+     if(!childDoc||!childWin||!childDoc.documentElement||!childDoc.body||childDoc.readyState==='loading')continue;
      const proto=(childWin.location&&childWin.location.protocol||'').toLowerCase();
      if(proto!=='http:'&&proto!=='https:')continue;
      const origin=(childWin.location&&childWin.location.origin||'').toLowerCase();
      if(!origin||origin==='null'||origin!==topOrigin)continue;
-     if(allowed.length>0&&!allowed.includes(origin))continue;
+     if(!allowed.includes(origin))continue;
+     const path=((childWin.location.pathname||'')+(childWin.location.hash||'')).toLowerCase();
+     if(/(?:turnstile|hcaptcha|recaptcha|geetest|captcha|oauth|login|auth|signin|sign-in|sso|2fa|mfa|totp|challenge)/i.test(path))continue;
      const text=(childDoc.body.innerText||'').trim();
      if(text){
       const remain=maxChars-total;
@@ -120,10 +125,10 @@ const sameOriginFrameTextScript = `(allowedOrigins) => {
 }`
 
 // sameOriginFrameSelectorVisibleScript 仅在顶层未命中显式配置的 Success/Already 选择器时，
-// 在严格同源且位于 AllowedOrigins 白名单内的可见 iframe 中检查该选择器是否可见。
+// 在严格同源、非 sandbox/srcdoc、非认证/人机验证路径且位于 AllowedOrigins 白名单内的可见 iframe 中检查该选择器是否可见。
 const sameOriginFrameSelectorVisibleScript = `(selector,allowedOrigins) => {
  if(!selector)return false;
- const allowed=(allowedOrigins||[]).map(v=>{try{return new URL(String(v||'')).origin.toLowerCase();}catch(_){return String(v||'').trim().replace(/\/+$/,'').toLowerCase();}}).filter(Boolean);
+ const allowed=(allowedOrigins||[]).map(v=>{try{return new URL(String(v||'')).origin.toLowerCase();}catch(_){return '';}}).filter(Boolean);
  const topOrigin=(location.origin||'').toLowerCase();
  const walk=(doc,depth)=>{
   if(!doc||depth>=4)return false;
@@ -133,16 +138,19 @@ const sameOriginFrameSelectorVisibleScript = `(selector,allowedOrigins) => {
   for(let ri=0;ri<roots.length;ri++){
    for(const e of roots[ri].querySelectorAll('*')){
     if(e.shadowRoot)roots.push(e.shadowRoot);
-    if(e.tagName!=='IFRAME'||!visible(e))continue;
+    if((e.tagName||'').toUpperCase()!=='IFRAME'||!visible(e))continue;
     try{
+     if(e.hasAttribute('sandbox')||e.hasAttribute('srcdoc'))continue;
      const childDoc=e.contentDocument;
      const childWin=e.contentWindow;
-     if(!childDoc||!childWin||!childDoc.body||childDoc.readyState==='loading')continue;
+     if(!childDoc||!childWin||!childDoc.documentElement||!childDoc.body||childDoc.readyState==='loading')continue;
      const proto=(childWin.location&&childWin.location.protocol||'').toLowerCase();
      if(proto!=='http:'&&proto!=='https:')continue;
      const origin=(childWin.location&&childWin.location.origin||'').toLowerCase();
      if(!origin||origin==='null'||origin!==topOrigin)continue;
-     if(allowed.length>0&&!allowed.includes(origin))continue;
+     if(!allowed.includes(origin))continue;
+     const path=((childWin.location.pathname||'')+(childWin.location.hash||'')).toLowerCase();
+     if(/(?:turnstile|hcaptcha|recaptcha|geetest|captcha|oauth|login|auth|signin|sign-in|sso|2fa|mfa|totp|challenge)/i.test(path))continue;
      const cWin=childDoc.defaultView||childWin;
      const cVisible=el=>{const r=el.getBoundingClientRect(),s=cWin.getComputedStyle(el);return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'};
      const cRoots=[childDoc];

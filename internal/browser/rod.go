@@ -802,15 +802,15 @@ func (s *rodSession) Snapshot(ctx context.Context) (Snapshot, error) {
 	// 严格同源且位于 AllowedOrigins 内的非认证 iframe 递归内部遮罩），
 	// 再通过统一 agent-browser screenshot 获取截图，结束后立即移除遮罩层。
 	secrets := s.collectRedactionSecretsLocked(ctx)
-	p := s.page.Context(ctx)
-	if _, err := p.Eval(maskOverlayScript, secrets, goal.TokenSelector, s.options.AllowedOrigins); err != nil {
-		return Snapshot{}, err
-	}
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		_, _ = s.page.Context(cleanup).Eval(clearOverlayScript)
 	}()
+	p := s.page.Context(ctx)
+	if _, err := p.Eval(maskOverlayScript, secrets, goal.TokenSelector, s.options.AllowedOrigins); err != nil {
+		return Snapshot{}, err
+	}
 
 	img, width, height, err := ab.ScreenshotWithVerifiedURL(ctx, stepURL)
 	if err != nil {

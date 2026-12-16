@@ -746,7 +746,7 @@ func analyzeDOMCheckInState(dom *DOMSnapshot) domCheckInAnalysis {
 			out.doneButtonKeys[name+"|done"] = true
 			continue
 		}
-		if isCheckInButtonLabel(name) && !ref.Disabled {
+		if isCheckInButtonLabel(name) && !ref.Disabled && !isNegatedOrInstructionalCheckInLine(name) && !informationalControlPattern.MatchString(name) {
 			out.actionableButtons = append(out.actionableButtons, ref.ID)
 		}
 	}
@@ -843,7 +843,8 @@ func isNegatedOrInstructionalCheckInLine(line string) bool {
 		return true
 	}
 	for _, neg := range []string{
-		"\u9886\u53d6\u89c4\u5219", "\u9886\u53d6\u8bf4\u660e", "\u6d3b\u52a8\u8bf4\u660e", "\u4e0d\u53ef\u91cd\u590d\u7b7e\u5230", "\u7981\u6b62\u91cd\u590d\u7b7e\u5230", "\u8fd8\u672a\u9886\u53d6", "not claimed", "not yet claimed",
+		"\u9886\u53d6\u89c4\u5219", "\u9886\u53d6\u8bf4\u660e", "\u6d3b\u52a8\u8bf4\u660e", "\u4e0d\u53ef\u91cd\u590d\u7b7e\u5230", "\u7981\u6b62\u91cd\u590d\u7b7e\u5230", "\u8fd8\u672a\u9886\u53d6",
+		"not claimed", "not yet claimed", "unclaimed", "haven't claimed", "have not claimed", "didn't claim", "did not claim", "cannot be claimed",
 		"尚未签到", "还未签到", "未签到", "未完成签到", "未领取", "尚未领取",
 		"未能签到成功", "未能签到", "签到失败", "打卡失败", "领取失败", "无法领取", "无法签到",
 		"签到未成功", "领取未成功", "未能领取", "签到异常", "领取异常",
@@ -853,7 +854,7 @@ func isNegatedOrInstructionalCheckInLine(line string) bool {
 		"didn't check in", "did not check in", "check-in failed", "checkin failed", "failed to check in",
 		"claim failed", "unable to claim", "cannot claim", "could not check in",
 		"not successful", "unsuccessful", "sold out", "quota full", "limit reached", "maintenance",
-		"check in daily to", "daily check-in rules",
+		"check in daily to", "daily check-in rules", "check-in rules", "claim rules",
 	} {
 		if strings.Contains(line, neg) {
 			return true
@@ -862,9 +863,43 @@ func isNegatedOrInstructionalCheckInLine(line string) bool {
 	return false
 }
 
+var (
+	wordClaimedPattern      = regexp.MustCompile(`\bclaimed\b`)
+	wordClaimedTodayPattern = regexp.MustCompile(`\bclaimed today\b`)
+	wordWaitCuePattern      = regexp.MustCompile(`\b(?:next|tomorrow|reset)\b`)
+)
+
+var nonCheckInPromoKeywords = []string{
+	"优惠券", "折扣券", "代金券", "礼券", "满减", "红包",
+	"邀请", "返利", "会员", "试用", "商品", "订单",
+	"coupon", "voucher", "discount", "promo", "invite", "referral",
+}
+
+func hasNonCheckInPromoContext(name string) bool {
+	for _, kw := range nonCheckInPromoKeywords {
+		if strings.Contains(name, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCheckInClaimContext(name string) bool {
+	for _, kw := range []string{"签到", "奖励", "额度"} {
+		if strings.Contains(name, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func isDoneButtonLabel(name string) bool {
+	if isNegatedOrInstructionalCheckInLine(name) || informationalControlPattern.MatchString(name) {
+		return false
+	}
 	for _, negative := range []string{
-		"\u9886\u53d6\u89c4\u5219", "\u9886\u53d6\u8bf4\u660e", "\u6d3b\u52a8\u8bf4\u660e", "\u4e0d\u53ef\u91cd\u590d\u7b7e\u5230", "\u7981\u6b62\u91cd\u590d\u7b7e\u5230", "\u8fd8\u672a\u9886\u53d6", "not claimed", "not yet claimed",
+		"\u9886\u53d6\u89c4\u5219", "\u9886\u53d6\u8bf4\u660e", "\u6d3b\u52a8\u8bf4\u660e", "\u4e0d\u53ef\u91cd\u590d\u7b7e\u5230", "\u7981\u6b62\u91cd\u590d\u7b7e\u5230", "\u8fd8\u672a\u9886\u53d6",
+		"not claimed", "not yet claimed", "unclaimed", "haven't claimed", "have not claimed", "didn't claim", "did not claim", "cannot be claimed",
 		"未签到", "尚未", "失败", "名额已满",
 		"not checked in", "not yet checked in", "haven't checked in", "have not checked in",
 	} {
@@ -874,11 +909,22 @@ func isDoneButtonLabel(name string) bool {
 	}
 	for _, phrase := range []string{
 		"今日已签到", "今天已签到", "已签到", "已完成签到", "本轮已签到", "本轮已完成签到",
-		"今日已领取", "本轮已领取", "已领取今日", "已领取奖励",
-		"已领取，等待下次", "已领取,等待下次", "已领取，下次", "已领取,下次",
-		"checked in", "already checked in", "claimed today", "already claimed", "reward claimed",
+		"checked in", "already checked in",
 	} {
 		if strings.Contains(name, phrase) {
+			return true
+		}
+	}
+	if !hasNonCheckInPromoContext(name) {
+		for _, phrase := range []string{
+			"今日已领取", "本轮已领取", "已领取今日", "已领取奖励",
+			"already claimed", "reward claimed",
+		} {
+			if strings.Contains(name, phrase) {
+				return true
+			}
+		}
+		if wordClaimedTodayPattern.MatchString(name) {
 			return true
 		}
 	}
@@ -888,29 +934,30 @@ func isDoneButtonLabel(name string) bool {
 // isDisabledCycleClaimedButtonLabel matches disabled check-in/claim CTA buttons
 // that report the current cycle has already been claimed and explicitly name a
 // next reset/wait window (e.g. "已领取，等待下次 12:00"), without matching generic
-// enabled "已领取" badges or negated/instructional text.
+// enabled "已领取" badges, commercial/promo labels, or negated/instructional text.
 func isDisabledCycleClaimedButtonLabel(name string) bool {
-	if isNegatedOrInstructionalCheckInLine(name) {
+	if isNegatedOrInstructionalCheckInLine(name) || informationalControlPattern.MatchString(name) || hasNonCheckInPromoContext(name) {
 		return false
 	}
 	for _, negative := range []string{
 		"未签到", "尚未", "失败", "名额已满", "未领取", "还未领取",
 		"not checked in", "not yet checked in", "not claimed", "not yet claimed",
+		"unclaimed", "haven't claimed", "have not claimed", "didn't claim", "did not claim", "cannot be claimed",
 	} {
 		if strings.Contains(name, negative) {
 			return false
 		}
 	}
-	hasClaimed := strings.Contains(name, "已领取") || strings.Contains(name, "claimed")
+	hasClaimed := strings.Contains(name, "已领取") || wordClaimedPattern.MatchString(name)
 	if !hasClaimed {
 		return false
 	}
-	for _, waitCue := range []string{"等待", "下次", "明天", "明日", "重置", "次日", "next", "tomorrow", "reset"} {
+	for _, waitCue := range []string{"等待", "下次", "明天", "明日", "重置", "次日"} {
 		if strings.Contains(name, waitCue) {
 			return true
 		}
 	}
-	return false
+	return wordWaitCuePattern.MatchString(name)
 }
 
 var informationalControlPattern = regexp.MustCompile(`\b(rules?|history|guides?|instructions?|how[ -]+to)\b`)
@@ -937,24 +984,55 @@ func IsCheckInControl(role, label string) bool {
 func isCheckInButtonLabel(name string) bool {
 	for _, phrase := range []string{
 		"立即签到", "点击签到", "每日签到", "今日签到", "去签到", "我要签到", "签到领",
-		"领取奖励", "领取今日奖励", "立即领取", "点击领取", "领取额度", "领取本轮", "每日打卡", "立即打卡",
-		"check in", "check-in", "daily check-in", "claim reward", "claim daily",
+		"每日打卡", "立即打卡",
+		"check in", "check-in", "daily check-in",
 	} {
 		if strings.Contains(name, phrase) {
 			return true
 		}
 	}
-	return name == "签到" || name == "打卡" || name == "领取"
+	if !hasNonCheckInPromoContext(name) {
+		for _, phrase := range []string{
+			"领取奖励", "领取今日奖励", "立即领取", "点击领取", "领取额度", "领取本轮",
+			"claim reward", "claim daily",
+		} {
+			if strings.Contains(name, phrase) {
+				return true
+			}
+		}
+		if name == "领取" {
+			return true
+		}
+	}
+	return name == "签到" || name == "打卡"
 }
 
 func isStrongActionCTA(name string) bool {
+	if isNegatedOrInstructionalCheckInLine(name) || informationalControlPattern.MatchString(name) {
+		return false
+	}
 	for _, phrase := range []string{
-		"立即签到", "点击签到", "领取奖励", "领取今日奖励", "立即领取", "点击领取", "立即打卡",
-		"check in now", "claim reward", "claim daily",
+		"立即签到", "点击签到", "立即打卡", "check in now",
 	} {
 		if strings.Contains(name, phrase) {
 			return true
 		}
+	}
+	if hasNonCheckInPromoContext(name) {
+		return false
+	}
+	for _, phrase := range []string{
+		"领取奖励", "领取今日奖励", "claim reward", "claim daily",
+	} {
+		if strings.Contains(name, phrase) {
+			return true
+		}
+	}
+	if name == "立即领取" || name == "点击领取" {
+		return true
+	}
+	if (strings.Contains(name, "立即领取") || strings.Contains(name, "点击领取")) && hasCheckInClaimContext(name) {
+		return true
 	}
 	return false
 }

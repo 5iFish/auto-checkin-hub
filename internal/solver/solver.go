@@ -591,6 +591,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 					Message:  fmt.Sprintf("目标站点返回 HTTP %d 且重载失败", state.DocumentStatus),
 				}
 			}
+			consecutiveUnverifiedDone = 0
 			continue
 		}
 		if state.DocumentStatus > 0 && state.DocumentStatus < 500 {
@@ -617,6 +618,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				return Result{}, err
 			}
 			if handled {
+				consecutiveUnverifiedDone = 0
 				next, waitErr := s.waitPostLoginTransition(ctx, session, a.Goal, loginURL, wasTOTP)
 				if waitErr != nil {
 					return Result{}, waitErr
@@ -645,6 +647,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			loginRelocated = true
 			beforeDOM = nil
 			actionExecuted, domAction = false, false
+			consecutiveUnverifiedDone = 0
 			continue
 		}
 		if s.options.Vision == nil {
