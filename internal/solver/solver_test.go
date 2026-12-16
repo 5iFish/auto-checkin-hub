@@ -289,6 +289,45 @@ func TestAuditMetadataOnlyStoresActionSpecificAllowlistedFields(t *testing.T) {
 	}
 }
 
+func TestScreenshotRetentionPreferenceOverridesLegacyDefault(t *testing.T) {
+	tests := []struct {
+		name          string
+		legacyEnabled bool
+		preference    *bool
+		wantSaved     bool
+	}{
+		{name: "default disabled"},
+		{name: "legacy explicit enabled", legacyEnabled: true, wantSaved: true},
+		{name: "saved off overrides legacy enabled", legacyEnabled: true, preference: boolPointer(false)},
+		{name: "saved on overrides legacy disabled", preference: boolPointer(true), wantSaved: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store, id := testStore(t)
+			if tt.preference != nil {
+				if err := store.SetSetting(context.Background(), "dashboard_preferences", struct {
+					RetainRedactedScreenshots bool `json:"retain_redacted_screenshots"`
+				}{RetainRedactedScreenshots: *tt.preference}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s := &Solver{options: Options{Store: store, SaveScreenshots: tt.legacyEnabled, Now: time.Now}}
+			if err := s.trace(context.Background(), provider.ChallengeRequest{}, baseAccess(id, "turnstile"), 1, 1, "snapshot", "observed", "", time.Now(), nil, []byte("redacted-test-image"), nil); err != nil {
+				t.Fatal(err)
+			}
+			traces, err := store.ListChallengeTraces(context.Background(), id, time.Time{}, 10)
+			if err != nil || len(traces) != 1 {
+				t.Fatalf("trace was not persisted: count=%d err=%v", len(traces), err)
+			}
+			if saved := len(traces[0].Evidence) > 0; saved != tt.wantSaved {
+				t.Fatalf("screenshot saved=%v, want %v", saved, tt.wantSaved)
+			}
+		})
+	}
+}
+
+func boolPointer(value bool) *bool { return &value }
+
 func TestOAuthLocalLoginTOTPAndCookieSeparation(t *testing.T) {
 	store, id := testStore(t)
 	session := &fakeSession{state: browser.State{LoginRequired: true}, cookies: []browser.Cookie{{Name: "session", Value: "rotated-idp", Domain: "identity.test"}, {Name: "session", Value: "site-cookie", Domain: "site.test"}}}

@@ -18,6 +18,9 @@
   let statsDim = "account";
   let statsData = null;
   let statsSeq = 0;
+  let refreshIntervalSeconds = 0;
+  let dashboardRefreshTimer = null;
+  let dashboardRefreshInFlight = false;
   let latestAccounts = [];
   const activeRunStarts = new Map();
   const activeJobIDs = new Map();
@@ -1252,6 +1255,7 @@
 
   function renderAccountsList(accounts) {
     latestAccounts = Array.isArray(accounts) ? accounts : [];
+    renderCheckinOverview(latestAccounts);
     const restore = consoleDialogs.rememberListFocus(accountsList, document.querySelector("#add-account"));
     accountsList.replaceChildren();
     if (!latestAccounts.length) {
@@ -1264,6 +1268,15 @@
     }
     filterAccounts(filters.querySelector("[aria-pressed=true]")?.dataset.filter || "all");
     restore();
+  }
+
+  function renderCheckinOverview(accounts) {
+    const today = new Date().toDateString();
+    const done = accounts.filter((a) => a.last_checkin_at && new Date(a.last_checkin_at).toDateString() === today).length;
+    document.querySelector("#checkin-total").textContent = String(accounts.length);
+    document.querySelector("#checkin-done").textContent = String(done);
+    document.querySelector("#checkin-attention").textContent = String(accounts.filter((a) => ["failed", "challenge_required"].includes(a.status)).length);
+    document.querySelector("#checkin-overview-meta").textContent = `更新于 ${new Date().toLocaleTimeString()}`;
   }
 
   async function loadAccounts() {
@@ -1300,9 +1313,15 @@
     const epoch = authEpoch;
     const token = sessionToken();
     try {
-      const [settings, system] = await Promise.all([api("/api/v1/settings"), api("/api/v1/system/info")]);
+      const [settings, system, preferences] = await Promise.all([api("/api/v1/settings"), api("/api/v1/system/info"), api("/api/v1/preferences")]);
       if (epoch !== authEpoch || token !== sessionToken()) return;
       schedule = settings;
+      refreshIntervalSeconds = Number(preferences.auto_refresh_seconds || 0);
+      applyRefreshIntervalControl(refreshIntervalSeconds);
+      resetDashboardRefreshTimer();
+      const auditToggle = document.querySelector("#retain-audit-screenshots");
+      auditToggle.checked = Boolean(preferences.retain_redacted_screenshots);
+      document.querySelector("#audit-setting-status").textContent = auditToggle.checked ? "已启用，后续仅保留脱敏成功的截图" : "已关闭，不保存新截图";
       settingsForm.elements.checkin_at.value = settings.checkin_at;
       settingsForm.elements.jitter_minutes.value = settings.jitter_minutes;
       settingsForm.elements.timezone.value = settings.timezone;
@@ -1327,6 +1346,40 @@
       if (epoch !== authEpoch || token !== sessionToken()) return;
       settingsMessage.textContent = error.message;
     }
+  }
+
+  function applyRefreshIntervalControl(seconds) {
+    const select = document.querySelector("#dashboard-refresh-interval");
+    const custom = document.querySelector("#dashboard-refresh-custom");
+    const common = [0, 30, 60, 300, 900];
+    if (common.includes(seconds)) { select.value = String(seconds); custom.hidden = true; }
+    else { select.value = "custom"; custom.hidden = false; custom.value = String(seconds); }
+  }
+  function resetDashboardRefreshTimer() {
+    if (dashboardRefreshTimer) window.clearInterval(dashboardRefreshTimer);
+    dashboardRefreshTimer = null;
+    if (refreshIntervalSeconds > 0 && sessionToken()) {
+      dashboardRefreshTimer = window.setInterval(async () => {
+        if (dashboardRefreshInFlight || !sessionToken() || document.hidden) return;
+        dashboardRefreshInFlight = true;
+        try { await Promise.all([loadUsageSummary(true), refreshCheckinOverview()]); } finally { dashboardRefreshInFlight = false; }
+      }, refreshIntervalSeconds * 1000);
+    }
+  }
+  async function refreshCheckinOverview() {
+    const epoch = authEpoch;
+    const token = sessionToken();
+    try {
+      const result = await api("/api/v1/accounts");
+      if (epoch !== authEpoch || token !== sessionToken()) return;
+      renderCheckinOverview(result.accounts || []);
+    } catch (error) {
+      if (setAuthError(error, epoch, token)) return;
+      if (epoch === authEpoch && token === sessionToken()) document.querySelector("#checkin-overview-meta").textContent = `签到统计更新失败：${error.message}`;
+    }
+  }
+  async function saveDashboardPreferences(patch) {
+    return api("/api/v1/preferences", { method: "PUT", body: JSON.stringify({ retain_redacted_screenshots: document.querySelector("#retain-audit-screenshots").checked, auto_refresh_seconds: refreshIntervalSeconds, ...patch }) });
   }
 
   function defaultPageCheckInPath(siteType) {
@@ -1735,10 +1788,36 @@
   document.querySelector("#stats-refresh")?.addEventListener("click", () => {
     void loadUsageSummary(true);
   });
+  const intervalSelect = document.querySelector("#dashboard-refresh-interval");
+  const intervalCustom = document.querySelector("#dashboard-refresh-custom");
+  intervalSelect?.addEventListener("change", async () => {
+    const prior = refreshIntervalSeconds;
+    if (intervalSelect.value === "custom") { intervalCustom.hidden = false; intervalCustom.focus(); return; }
+    intervalCustom.hidden = true;
+    refreshIntervalSeconds = Number(intervalSelect.value);
+    intervalSelect.disabled = true;
+    try { await saveDashboardPreferences({ auto_refresh_seconds: refreshIntervalSeconds }); resetDashboardRefreshTimer(); }
+    catch (error) { refreshIntervalSeconds = prior; applyRefreshIntervalControl(prior); document.querySelector("#stats-meta").textContent = `自动刷新设置未保存：${error.message}`; }
+    finally { intervalSelect.disabled = false; }
+  });
+  intervalCustom?.addEventListener("change", async () => {
+    const value = Number(intervalCustom.value), prior = refreshIntervalSeconds;
+    if (!Number.isInteger(value) || value < 15 || value > 3600) { intervalCustom.setCustomValidity("间隔须为 15 至 3600 秒"); intervalCustom.reportValidity(); return; }
+    intervalCustom.setCustomValidity(""); refreshIntervalSeconds = value;
+    try { await saveDashboardPreferences({ auto_refresh_seconds: value }); resetDashboardRefreshTimer(); }
+    catch (error) { refreshIntervalSeconds = prior; applyRefreshIntervalControl(prior); document.querySelector("#stats-meta").textContent = `自动刷新设置未保存：${error.message}`; }
+  });
+  document.querySelector("#retain-audit-screenshots")?.addEventListener("change", async (event) => {
+    const toggle = event.currentTarget, desired = toggle.checked, status = document.querySelector("#audit-setting-status");
+    toggle.disabled = true; status.textContent = "保存中…";
+    try { const saved = await saveDashboardPreferences({ retain_redacted_screenshots: desired }); toggle.checked = saved.retain_redacted_screenshots; status.textContent = toggle.checked ? "已启用，后续仅保留脱敏成功的截图" : "已关闭，不保存新截图"; }
+    catch (error) { toggle.checked = !desired; status.textContent = `保存失败，已恢复原设置：${error.message}`; }
+    finally { toggle.disabled = false; }
+  });
 
   logoutButton.addEventListener("click", () => { authEpoch += 1; stopPolling(true); sessionStorage.removeItem(tokenKey); window.dispatchEvent(new Event('ach:expired')); displayLogin(); });
   window.addEventListener('ach:expired', () => { setAuthError({ status: 401 }); });
-  window.addEventListener('beforeunload', () => { stopPolling(false); });
+  window.addEventListener('beforeunload', () => { stopPolling(false); if (dashboardRefreshTimer) window.clearInterval(dashboardRefreshTimer); });
 
   refreshHealth();
   if (sessionToken()) loadDashboard();

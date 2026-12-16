@@ -39,18 +39,18 @@ type scheduleSettings struct {
 	Timezone      string `json:"timezone"`
 }
 type Server struct {
-	config         config.Config
-	store          *storage.Store
-	auth           *auth.Authenticator
-	providers      map[provider.SiteType]provider.SiteProvider
-	accounts       *account.Service
-	notifications  *notify.Engine
-	version        string
-	diagMu         sync.Mutex
-	diagProbeMu    sync.Mutex
-	diagCached     agentbrowser.Diagnostic
-	diagCachedBin  string
-	diagCachedAt   time.Time
+	config        config.Config
+	store         *storage.Store
+	auth          *auth.Authenticator
+	providers     map[provider.SiteType]provider.SiteProvider
+	accounts      *account.Service
+	notifications *notify.Engine
+	version       string
+	diagMu        sync.Mutex
+	diagProbeMu   sync.Mutex
+	diagCached    agentbrowser.Diagnostic
+	diagCachedBin string
+	diagCachedAt  time.Time
 }
 
 func New(cfg config.Config, store *storage.Store, authenticator *auth.Authenticator, providers []provider.SiteProvider) http.Handler {
@@ -73,6 +73,8 @@ func NewWithAccounts(cfg config.Config, store *storage.Store, authenticator *aut
 	mux.HandleFunc("POST /api/v1/auth/login", s.login)
 	mux.Handle("GET /api/v1/settings", s.requireAuth(http.HandlerFunc(s.getSettings)))
 	mux.Handle("PUT /api/v1/settings", s.requireAuth(http.HandlerFunc(s.putSettings)))
+	mux.Handle("GET /api/v1/preferences", s.requireAuth(http.HandlerFunc(s.getPreferences)))
+	mux.Handle("PUT /api/v1/preferences", s.requireAuth(http.HandlerFunc(s.putPreferences)))
 	mux.Handle("GET /api/v1/system/info", s.requireAuth(http.HandlerFunc(s.systemInfo)))
 	mux.Handle("GET /api/v1/accounts", s.requireAuth(http.HandlerFunc(s.listAccounts)))
 	mux.Handle("POST /api/v1/accounts", s.requireAuth(http.HandlerFunc(s.createAccount)))
@@ -246,6 +248,57 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, settings)
 }
+
+const preferencesKey = "dashboard_preferences"
+
+type dashboardPreferences struct {
+	RetainRedactedScreenshots bool `json:"retain_redacted_screenshots"`
+	AutoRefreshSeconds        int  `json:"auto_refresh_seconds"`
+}
+
+func (s *Server) screenshotsEnabled(ctx context.Context) bool {
+	p := dashboardPreferences{RetainRedactedScreenshots: os.Getenv("ACH_BROWSER_SAVE_SCREENSHOTS") == "true"}
+	if s.store != nil {
+		if exists, err := s.store.GetSetting(ctx, preferencesKey, &p); err == nil && exists {
+			return p.RetainRedactedScreenshots
+		}
+	}
+	return p.RetainRedactedScreenshots
+}
+func (p dashboardPreferences) validate() bool {
+	switch p.AutoRefreshSeconds {
+	case 0, 30, 60, 300, 900:
+		return true
+	default:
+		return p.AutoRefreshSeconds >= 15 && p.AutoRefreshSeconds <= 3600
+	}
+}
+func (s *Server) getPreferences(w http.ResponseWriter, r *http.Request) {
+	p := dashboardPreferences{RetainRedactedScreenshots: os.Getenv("ACH_BROWSER_SAVE_SCREENSHOTS") == "true", AutoRefreshSeconds: 0}
+	if s.store != nil {
+		if _, err := s.store.GetSetting(r.Context(), preferencesKey, &p); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to read preferences")
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+func (s *Server) putPreferences(w http.ResponseWriter, r *http.Request) {
+	var p dashboardPreferences
+	if err := decodeJSON(w, r, &p); err != nil || !p.validate() {
+		writeError(w, http.StatusBadRequest, "invalid preferences")
+		return
+	}
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "storage is not configured")
+		return
+	}
+	if err := s.store.SetSetting(r.Context(), preferencesKey, p); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to save preferences")
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
 func (s *Server) systemInfo(w http.ResponseWriter, r *http.Request) {
 	types := make([]string, 0, len(s.providers))
 	caps := make(map[string]provider.SiteCapabilities, len(s.providers))
@@ -277,7 +330,7 @@ func (s *Server) systemInfo(w http.ResponseWriter, r *http.Request) {
 			"status":              status,
 			"engine":              diag.Engine,
 			"shared_cdp":          sharedCDP,
-			"screenshots_enabled": os.Getenv("ACH_BROWSER_SAVE_SCREENSHOTS") == "true",
+			"screenshots_enabled": s.screenshotsEnabled(r.Context()),
 		},
 	})
 }

@@ -1,5 +1,7 @@
 # Auto Checkin Hub
 
+站内融合标志位于 `internal/web/static/brand-mark.svg`。右侧 Sub2API 交错 S 形轮廓与渐变色参照其上游 `Wei-Shaw/sub2api` 的 `assets/logo.svg`，并简化适配 16px favicon。New API 上游标志位于 `QuantumNous/new-api` 的 `web/public/logo.png`，官方文档说明 Logo 与商标不属于代码开源许可且保留所有权利，因此没有复制该图；工作区也没有可复用素材。左侧是本项目绘制的蓝色 N 字形。来源：`https://github.com/Wei-Shaw/sub2api/blob/main/assets/logo.svg`、`https://github.com/QuantumNous/new-api/blob/main/web/public/logo.png`、`https://github.com/QuantumNous/new-api-docs/blob/main/LICENSE`。
+
 独立运行的 NewAPI / Sub2API 授权账号自动签到中心。单个零 CGO Go 二进制包含 SQLite、AES-256-GCM Vault、中文控制台、调度与重试、浏览器/VLM 交互及多渠道通知。不依赖原站数据库，不需要 Node 运行时。
 
 > 仅用于自有账号和明确允许自动化的站点。浏览器不是万能验证码破解器：需要真实授权、可用会话和可信成功条件；硬件密钥、未配置的登录页面或复杂验证会有界失败并告警。
