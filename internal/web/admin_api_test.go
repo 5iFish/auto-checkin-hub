@@ -37,13 +37,27 @@ func adminHandler(t *testing.T) (http.Handler, *storage.Store) {
 func TestAdminAPICRUDAndAuthentication(t *testing.T) {
 	handler, store := adminHandler(t)
 	ctx := context.Background()
+	modelServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" || r.Header.Get("Authorization") != "Bearer llm-private-secret" {
+			t.Errorf("unexpected model request: %s %s", r.URL.Path, r.Header.Get("Authorization"))
+		}
+		fmt.Fprint(w, `{"data":[{"id":"vision"},{"id":"vision2"}]}`)
+	}))
+	defer modelServer.Close()
 	for _, path := range []string{"llm-providers", "proxies", "notify-channels", "challenge-traces"} {
 		if got := doRequest(handler, "GET", "/api/v1/"+path, "", nil); got.Code != 401 {
 			t.Fatalf("%s not protected: %d", path, got.Code)
 		}
 	}
+	if got := doRequest(handler, "POST", "/api/v1/llm-models", "", []byte(`{"base_url":"https://example.com/v1","api_key":"secret"}`)); got.Code != 401 {
+		t.Fatalf("model list endpoint is not protected: %d", got.Code)
+	}
+	modelList := doRequest(handler, "POST", "/api/v1/llm-models", "test-administrator", []byte(fmt.Sprintf(`{"base_url":%q,"api_key":"llm-private-secret"}`, modelServer.URL+"/v1")))
+	if modelList.Code != 200 || !strings.Contains(modelList.Body.String(), `"vision"`) || strings.Contains(modelList.Body.String(), "llm-private-secret") {
+		t.Fatalf("model list response: %d %s", modelList.Code, modelList.Body.String())
+	}
 	for _, tc := range []struct{ path, create, update string }{
-		{"llm-providers", `{"name":"vision","provider_type":"openai","config":{"base_url":"https://example.com","model":"vision"},"api_key":"llm-private-secret","enabled":true}`, `{"name":"vision2","provider_type":"openai","config":{"base_url":"https://example.com","model":"vision2"},"enabled":true}`},
+		{"llm-providers", fmt.Sprintf(`{"name":"vision","provider_type":"openai","config":{"base_url":%q,"model":"vision"},"api_key":"llm-private-secret","enabled":true}`, modelServer.URL+"/v1"), fmt.Sprintf(`{"name":"vision2","provider_type":"openai","config":{"base_url":%q,"model":"vision2"},"enabled":true}`, modelServer.URL+"/v1")},
 		{"proxies", `{"name":"proxy","url":"http://user:proxy-private-secret@localhost:9090","enabled":true}`, `{"name":"proxy2","url":"http://localhost:9090","enabled":true}`},
 		{"notify-channels", `{"name":"notify","type":"webhook","secrets":{"webhook_url":"https://example.com/notify-private-secret"},"enabled":true}`, `{"name":"notify2","type":"webhook","enabled":true}`},
 	} {
@@ -96,8 +110,15 @@ func TestAdminAPICRUDAndAuthentication(t *testing.T) {
 		t.Fatal(err)
 	}
 	trace := doRequest(handler, "GET", fmt.Sprintf("/api/v1/challenge-traces?account_id=%d", id), "test-administrator", nil)
-	if trace.Code != 200 || !strings.Contains(trace.Body.String(), "screenshot_data_url") {
+	if trace.Code != 200 || strings.Contains(trace.Body.String(), "screenshot_data_url") || !strings.Contains(trace.Body.String(), "has_screenshot") {
 		t.Fatalf("trace: %s", trace.Body.String())
+	}
+	screenshot := doRequest(handler, "GET", fmt.Sprintf("/api/v1/challenge-traces/%d/screenshot", 1), "test-administrator", nil)
+	if screenshot.Code != 200 || !strings.Contains(screenshot.Body.String(), "screenshot_data_url") {
+		t.Fatalf("screenshot: %d %s", screenshot.Code, screenshot.Body.String())
+	}
+	if got := doRequest(handler, "GET", "/api/v1/challenge-traces/1/screenshot", "", nil); got.Code != 401 {
+		t.Fatalf("screenshot endpoint is not protected: %d", got.Code)
 	}
 	if got := doRequest(handler, "GET", "/api/v1/challenge-traces?account_id=bad", "test-administrator", nil); got.Code != 400 {
 		t.Fatal("invalid filter")

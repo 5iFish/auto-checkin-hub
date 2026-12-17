@@ -26,11 +26,10 @@
       <h1><a class="brand" href="/" aria-label="New API 与 Sub2API 自动签到中心首页"><img class="brand-mark" src="/brand-mark.svg" alt=""><span>New API × Sub2API <small>自动签到中心</small></span></a></h1>
       <nav class="tabs" aria-label="控制台导航">
         <button type="button" class="tab active" data-tab="accounts-panel" aria-current="page">账号与签到</button>
-        <button type="button" class="tab" data-tab="llm-panel">大模型 VLM</button>
-        <button type="button" class="tab" data-tab="proxies-panel">代理池</button>
+        <button type="button" class="tab" data-tab="automation-panel">自动化设置</button>
         <button type="button" class="tab" data-tab="notify-panel">通知渠道</button>
         <button type="button" class="tab" data-tab="traces-panel">过检审计</button>
-        <button type="button" class="tab" data-tab="system-panel">系统与排程</button>
+        <button type="button" class="tab" data-tab="system-panel">系统状态</button>
       </nav>
       <button class="button button-quiet" id="logout" type="button" hidden>退出登录</button>
     </header>
@@ -49,30 +48,29 @@
         </dl>
       </article>
 
+    </section>
+
+    <section id="automation-panel" class="tab-panel" hidden>
+      <div class="section-heading"><div><p class="eyebrow">AUTOMATION</p><h2>自动化设置</h2></div></div>
       <article class="card schedule-card">
-        <div class="card-heading">
-          <div><p class="eyebrow">SCHEDULE</p><h2>签到排程</h2></div>
-          <span class="quiet-label">本地时间</span>
-        </div>
+        <div class="card-heading"><div><p class="eyebrow">SCHEDULE</p><h2>签到排程</h2></div><span class="quiet-label">本地时间</span></div>
         <form id="settings-form" class="settings-form">
-          <label class="field">
-            <span>每日签到时间</span>
-            <input name="checkin_at" type="time" value="09:00" required>
-          </label>
-          <label class="field">
-            <span>随机延迟（分钟）</span>
-            <input name="jitter_minutes" type="number" min="0" max="1440" value="10" required>
-          </label>
-          <label class="field">
-            <span>时区</span>
-            <input name="timezone" type="text" value="Asia/Shanghai" placeholder="Asia/Shanghai" required>
-          </label>
-          <div class="form-footer">
-            <p id="settings-message" class="form-message" role="status" aria-live="polite"></p>
-            <button class="button button-primary" type="submit">保存设置 <span aria-hidden="true">→</span></button>
-          </div>
+          <label class="field"><span>每日签到时间</span><input name="checkin_at" type="time" value="09:00" required></label>
+          <label class="field"><span>随机延迟（分钟）</span><input name="jitter_minutes" type="number" min="0" max="1440" value="10" required></label>
+          <label class="field"><span>时区</span><input name="timezone" type="text" value="Asia/Shanghai" placeholder="Asia/Shanghai" required></label>
+          <div class="form-footer"><p id="settings-message" class="form-message" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">保存设置 <span aria-hidden="true">→</span></button></div>
         </form>
       </article>
+      <section id="llm-panel">
+        <div class="section-heading"><div><p class="eyebrow">VISION MODEL</p><h2>视觉模型</h2></div><button class="button button-primary" data-add="llm" type="button">配置模型</button></div>
+        <p class="lead">配置一个 OpenAI 兼容视觉服务；先验证地址与 API Key 并获取模型列表，再选择模型保存。</p>
+        <p class="form-message" id="llm-message" role="status"></p><div id="llm-list" class="accounts-list"></div>
+      </section>
+      <section id="proxies-panel">
+        <div class="section-heading"><div><p class="eyebrow">NETWORK</p><h2>代理池配置</h2></div><button class="button button-primary" data-add="proxies" type="button">添加代理</button></div>
+        <p class="lead">支持 HTTP / HTTPS / SOCKS5（含认证）。代理不会全局生效，仅对账号编辑页显式绑定的账号生效；未绑定代理的账号一律直连，编辑账号时可随时绑定。</p>
+        <p class="form-message" id="proxies-message" role="status"></p><div id="proxies-list" class="accounts-list"></div>
+      </section>
     </section>
 
     <section id="accounts-panel" class="accounts-section tab-panel" aria-labelledby="accounts-title">
@@ -108,16 +106,6 @@
 
     </section>
 
-    <section id="llm-panel" class="tab-panel" hidden>
-      <div class="section-heading"><div><p class="eyebrow">VISION MODELS</p><h2>大模型配置</h2></div><button class="button button-primary" data-add="llm" type="button">添加模型</button></div>
-      <p class="lead">OpenAI 兼容视觉端点，优先级越小越优先；主模型失败自动切换备用。图片仅在配置的授权站点自动化时发往此端点。</p>
-      <p class="form-message" id="llm-message" role="status"></p><div id="llm-list" class="accounts-list"></div>
-    </section>
-    <section id="proxies-panel" class="tab-panel" hidden>
-      <div class="section-heading"><div><p class="eyebrow">NETWORK</p><h2>代理池配置</h2></div><button class="button button-primary" data-add="proxies" type="button">添加代理</button></div>
-      <p class="lead">支持 HTTP / HTTPS / SOCKS5（含用户名密码认证）。代理不会全局生效，仅对在账号编辑页显式绑定的账号生效；未绑定代理的账号一律直连。已绑定账号的探测、余额/用量/模型刷新、签到、OAuth 回放与浏览器过检均强制走该代理，代理停用或不健康时报错并禁止静默直连；连续三次连接失败标记不健康，可编辑保存后恢复。</p>
-      <p class="form-message" id="proxies-message" role="status"></p><div id="proxies-list" class="accounts-list"></div>
-    </section>
     <section id="notify-panel" class="tab-panel" hidden>
       <div class="section-heading"><div><p class="eyebrow">NOTIFICATIONS</p><h2>通知渠道</h2></div><button class="button button-primary" data-add="notify" type="button">添加渠道</button></div>
       <p class="lead">签到批次完成后推送汇总与奖励，重试耗尽推送异常告警。Webhook 地址和自定义 Header 均加密保存。</p>

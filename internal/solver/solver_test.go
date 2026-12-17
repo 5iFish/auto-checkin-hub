@@ -31,7 +31,9 @@ func TestCompactRedactedPNGBoundsOversizedEvidence(t *testing.T) {
 		}
 	}
 	var encoded bytes.Buffer
-	if err := png.Encode(&encoded, img); err != nil { t.Fatal(err) }
+	if err := png.Encode(&encoded, img); err != nil {
+		t.Fatal(err)
+	}
 	oversized := append(append([]byte(nil), encoded.Bytes()...), bytes.Repeat([]byte{1}, (2<<20)+1)...)
 	result := compactRedactedPNG(oversized, 2<<20)
 	if len(result) == 0 || len(result) > 2<<20 {
@@ -278,14 +280,20 @@ func TestL3SanitizesVisionAndAuditAndKeepsScreenshotEvidence(t *testing.T) {
 		}
 	}
 	foundScreenshot := false
+	var screenshotTraceID int64
 	for _, trace := range traces {
-		if len(trace.Evidence) > 0 {
+		if trace.HasEvidence {
 			foundScreenshot = true
+			screenshotTraceID = trace.ID
 			break
 		}
 	}
 	if !foundScreenshot {
 		t.Fatal("screenshot evidence was not retained when enabled")
+	}
+	evidence, err := store.GetChallengeTraceEvidence(context.Background(), screenshotTraceID)
+	if err != nil || len(evidence) == 0 {
+		t.Fatalf("screenshot evidence could not be read on demand: bytes=%d err=%v", len(evidence), err)
 	}
 }
 
@@ -341,7 +349,7 @@ func TestScreenshotRetentionPreferenceOverridesLegacyDefault(t *testing.T) {
 			if err != nil || len(traces) != 1 {
 				t.Fatalf("trace was not persisted: count=%d err=%v", len(traces), err)
 			}
-			if saved := len(traces[0].Evidence) > 0; saved != tt.wantSaved {
+			if saved := traces[0].HasEvidence; saved != tt.wantSaved {
 				t.Fatalf("screenshot saved=%v, want %v", saved, tt.wantSaved)
 			}
 		})
