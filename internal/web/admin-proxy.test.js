@@ -146,9 +146,9 @@ function createAdminEnv(fetchHandler) {
   const addProxyBtn = makeNode("button");
   addProxyBtn.dataset.add = "proxies";
   const proxiesTabBtn = makeNode("button");
-  proxiesTabBtn.dataset.tab = "proxies-panel";
-  const proxiesPanel = getNode("#proxies-panel");
-  proxiesPanel.id = "proxies-panel";
+  proxiesTabBtn.dataset.tab = "automation-panel";
+  const proxiesPanel = getNode("#automation-panel");
+  proxiesPanel.id = "automation-panel";
 
   const dispatchedEvents = [];
   const ctx = {
@@ -198,6 +198,27 @@ test("proxy UI copy removes global proxy wording and explains explicit per-accou
   assert.match(indexHTML, /代理不会全局生效/);
   assert.match(indexHTML, /未绑定代理的账号一律直连/);
   assert.match(indexHTML, /留空直连，不会全局生效/);
+});
+
+test("automation settings consolidate schedule, model, and proxy configuration", () => {
+  assert.match(indexHTML, /data-tab="automation-panel">自动化设置/);
+  assert.match(indexHTML, /id="automation-panel"/);
+  assert.match(indexHTML, /id="settings-form"/);
+  assert.match(indexHTML, /id="llm-list"/);
+  assert.match(indexHTML, /id="proxies-list"/);
+  assert.doesNotMatch(indexHTML, /data-tab="llm-panel"|data-tab="proxies-panel"/);
+});
+
+test("trace images load from the authenticated endpoint only after expansion", () => {
+  assert.match(adminJS, /card\.addEventListener\('toggle'/);
+  assert.match(adminJS, /challenge-traces\/\$\{trace\.id\}\/screenshot/);
+  assert.doesNotMatch(adminJS, /trace\.screenshot_data_url/);
+});
+
+test("VLM configuration fetches available models before enabling selection", () => {
+  assert.match(adminJS, /api\('llm-models'/);
+  assert.match(adminJS, /model\.disabled = false/);
+  assert.match(adminJS, /config: \{ base_url: val\('base_url'\), model: val\('model'\) \}/);
 });
 
 test("creating a proxy in admin.js omits account_id and notifies app.js to refresh proxy options", async () => {

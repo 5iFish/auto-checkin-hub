@@ -5,16 +5,16 @@
 ## 模块与现有接口
 
 - `totp.GenerateAt` / `totp.Generator`：RFC 6238、SHA1/SHA256、6/8 位、默认 30 秒、宽松 Base32、可注入时钟。
-- `storage.LLMProvider`：已有 `llm_providers` 表。优先级和开关放在 `config_json`，API Key 由现有 Vault 加密并用行 ID 绑定 AAD。查询默认返回掩码；内部主备列表显式解密。
+- `storage.LLMProvider`：已有 `llm_providers` 表。优先级和开关放在 `config_json`，API Key 由现有 Vault 加密并用行 ID 绑定 AAD。查询默认返回掩码；内部仅选取优先级最高的启用配置。
 - `storage.Proxy`：已有 `proxies` 表。URL 中的用户名/密码被移入加密 `auth_ciphertext`。账号绑定、优先级、启用状态、健康状态同样存于此加密封装，无 schema 变更。三次连续连接失败标记不健康；成功重置。
 - `storage.ChallengeTrace`：已有 `challenge_traces` 表。截图经脱敏后以压缩 PNG 保存，并在落库时再次加密；默认不保存截图。solver 每次运行清理超过 7 天的记录；无任务运行时可由调度器主动调用 `CleanupChallengeTraces`。
-- `llm.Client`：OpenAI-compatible `/v1/chat/completions`，支持 PNG/JPEG data URL、Markdown fence 和文本 block 响应。主模型超时、HTTP 错误、JSON/动作/SoM 校验失败时切备用。禁止 HTTP 重定向携带图片离开配置端点。
+- `llm.Client`：OpenAI-compatible `/v1/chat/completions`，支持 PNG/JPEG data URL、Markdown fence 和文本 block 响应。配置界面仅保留一个 active provider。禁止 HTTP 重定向携带图片离开配置端点。
 - `browser.Manager` / `browser.Session`：本地 Rod 浏览器与可 Mock 接口。按身份哈希持久化到 `data_dir/profiles/<hash>`；系统 Chrome/Chromium/Edge、`ACH_BROWSER_BIN`、`ACH_BROWSER_CDP_URL`（WS 或 HTTP 发现）均支持。不会自动下载浏览器。
 - `solver.Solver`：实现现有 `Solve(context.Context, provider.ChallengeRequest) (provider.ChallengeSolution, error)`，不是不存在的 `ChallengeResult` 类型。
 
 ## Phase 5 接线约定
 
-`New(Options{Browser, Vision, Store, Resolve, Persist, ...})` 返回 solver。`VisionFromStore` 从现有存储构造主备模型网关，模型配置键为 `base_url`、`model`；不绑定厂商 SDK。
+`New(Options{Browser, Vision, Store, Resolve, Persist, ...})` 返回 solver。`VisionFromStore` 从现有存储构造单 active 模型网关，模型配置键为 `base_url`、`model`；不绑定厂商 SDK。
 
 `Resolve` 是可信本地配置入口，返回 `Access`：
 
@@ -30,7 +30,7 @@
 1. 本地策略与凭据：来源白名单、Profile/Cookie 恢复、本地登录及 TOTP 填写。
 2. 被动等待：默认 5 次观察，页面满足成功证据直接返回，不调用模型。
 3. 视觉交互：SoM + 遮罩截图 → 模型单动作 → 浏览器点击/拖动/非敏感输入/等待 → 本地复核。默认每轮最多 10 步；模型 `done` 绝不是成功证据。
-4. 容错：单步瞬时错误有界继续，模型自动主备切换；仅使用该账号显式绑定的代理（整轮失败最多两个可用绑定代理），不继承未绑定/全局代理，未绑定代理的账号一律直连。已绑定代理全部失效或停用时禁止静默直连。只有连接级故障计入代理健康，模型失败不会误判代理损坏。
+4. 容错：单步瞬时错误有界继续；仅使用该账号显式绑定的代理（整轮失败最多两个可用绑定代理），不继承未绑定/全局代理，未绑定代理的账号一律直连。已绑定代理全部失效或停用时禁止静默直连。只有连接级故障计入代理健康，模型失败不会误判代理损坏。
 
 `Goal.Kind` 支持 `waf`、`turnstile`、`slider`、`oauth`、`browser_action` 及普通页面交互：
 

@@ -3,8 +3,12 @@ package web
 import (
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +24,12 @@ type llmProviderInput struct {
 	APIKey       string         `json:"api_key"`
 	Priority     int            `json:"priority"`
 	Enabled      *bool          `json:"enabled"`
+}
+
+type llmModelsInput struct {
+	BaseURL    string `json:"base_url"`
+	APIKey     string `json:"api_key"`
+	ProviderID int64  `json:"provider_id"`
 }
 
 func (in llmProviderInput) record(id int64) storage.LLMProvider {
@@ -39,10 +49,85 @@ func (s *Server) listLLMProviders(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"llm_providers": items})
 }
 
+func (s *Server) llmModels(w http.ResponseWriter, r *http.Request) {
+	var input llmModelsInput
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid model-list request")
+		return
+	}
+	if input.ProviderID > 0 && input.APIKey == "" {
+		provider, err := s.store.GetLLMProvider(r.Context(), input.ProviderID, true)
+		if err != nil {
+			writeAdminStorageError(w, err, "VLM provider not found")
+			return
+		}
+		storedURL, _ := provider.Config["base_url"].(string)
+		if storedURL != input.BaseURL {
+			writeError(w, http.StatusBadRequest, "base URL does not match saved provider")
+			return
+		}
+		input.APIKey = provider.APIKey
+	}
+	if strings.TrimSpace(input.APIKey) == "" {
+		writeError(w, http.StatusBadRequest, "API key is required")
+		return
+	}
+	models, err := fetchLLMModels(r, input.BaseURL, input.APIKey)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "failed to fetch models from the configured service")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"models": models})
+}
+
+func fetchLLMModels(r *http.Request, baseURL, apiKey string) ([]string, error) {
+	endpoint, err := url.Parse(strings.TrimRight(strings.TrimSpace(baseURL), "/"))
+	if err != nil || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" || strings.TrimSpace(apiKey) == "" {
+		return nil, fmt.Errorf("invalid model service configuration")
+	}
+	endpoint.Path = strings.TrimRight(endpoint.Path, "/") + "/models"
+	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("model endpoint returned status %d", resp.StatusCode)
+	}
+	var payload struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
+		return nil, err
+	}
+	models := make([]string, 0, len(payload.Data))
+	for _, model := range payload.Data {
+		if name := strings.TrimSpace(model.ID); name != "" {
+			models = append(models, name)
+		}
+	}
+	if len(models) == 0 {
+		return nil, fmt.Errorf("model endpoint returned no models")
+	}
+	return models, nil
+}
+
 func (s *Server) createLLMProvider(w http.ResponseWriter, r *http.Request) {
 	var input llmProviderInput
 	if err := decodeJSON(w, r, &input); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid VLM provider request")
+		return
+	}
+	if err := s.validateLLMModel(r, input, ""); err != nil {
+		writeError(w, http.StatusBadRequest, "select a model returned by the configured service")
 		return
 	}
 	id, err := s.store.CreateLLMProvider(r.Context(), input.record(0))
@@ -53,6 +138,10 @@ func (s *Server) createLLMProvider(w http.ResponseWriter, r *http.Request) {
 	created, err := s.store.GetLLMProvider(r.Context(), id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to read VLM provider")
+		return
+	}
+	if err := s.deactivateOtherLLMProviders(r, id); err != nil {
+		writeError(w, http.StatusInternalServerError, "provider saved but could not enforce a single active provider")
 		return
 	}
 	writeJSON(w, http.StatusCreated, created)
@@ -77,6 +166,10 @@ func (s *Server) updateLLMProvider(w http.ResponseWriter, r *http.Request) {
 		}
 		input.APIKey = current.APIKey
 	}
+	if err := s.validateLLMModel(r, input, input.APIKey); err != nil {
+		writeError(w, http.StatusBadRequest, "select a model returned by the configured service")
+		return
+	}
 	if err := s.store.UpdateLLMProvider(r.Context(), input.record(id)); err != nil {
 		writeAdminStorageError(w, err, "failed to update VLM provider")
 		return
@@ -86,7 +179,48 @@ func (s *Server) updateLLMProvider(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to read VLM provider")
 		return
 	}
+	if updated.Enabled {
+		if err := s.deactivateOtherLLMProviders(r, id); err != nil {
+			writeError(w, http.StatusInternalServerError, "provider saved but could not enforce a single active provider")
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) deactivateOtherLLMProviders(r *http.Request, activeID int64) error {
+	providers, err := s.store.ListLLMProviders(r.Context(), true)
+	if err != nil {
+		return err
+	}
+	for _, provider := range providers {
+		if provider.ID == activeID || !provider.Enabled {
+			continue
+		}
+		provider.Enabled = false
+		if err := s.store.UpdateLLMProvider(r.Context(), provider); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Server) validateLLMModel(r *http.Request, input llmProviderInput, apiKey string) error {
+	if apiKey == "" {
+		apiKey = input.APIKey
+	}
+	baseURL, _ := input.Config["base_url"].(string)
+	model, _ := input.Config["model"].(string)
+	models, err := fetchLLMModels(r, baseURL, apiKey)
+	if err != nil {
+		return err
+	}
+	for _, available := range models {
+		if model == available {
+			return nil
+		}
+	}
+	return fmt.Errorf("model is not available")
 }
 
 func (s *Server) deleteLLMProvider(w http.ResponseWriter, r *http.Request) {
@@ -360,6 +494,7 @@ type challengeTraceResponse struct {
 	Status        string         `json:"status"`
 	Metadata      map[string]any `json:"metadata,omitempty"`
 	CreatedAt     time.Time      `json:"created_at"`
+	HasScreenshot bool           `json:"has_screenshot"`
 	Screenshot    string         `json:"screenshot_data_url,omitempty"`
 }
 
@@ -398,13 +533,35 @@ func (s *Server) listChallengeTraces(w http.ResponseWriter, r *http.Request) {
 	}
 	response := make([]challengeTraceResponse, 0, len(items))
 	for _, item := range items {
-		trace := challengeTraceResponse{ID: item.ID, AccountID: item.AccountID, ChallengeType: item.ChallengeType, Status: item.Status, Metadata: item.Metadata, CreatedAt: item.CreatedAt}
+		trace := challengeTraceResponse{ID: item.ID, AccountID: item.AccountID, ChallengeType: item.ChallengeType, Status: item.Status, Metadata: item.Metadata, CreatedAt: item.CreatedAt, HasScreenshot: item.HasEvidence}
 		if len(item.Evidence) > 0 {
 			trace.Screenshot = "data:image/png;base64," + base64.StdEncoding.EncodeToString(item.Evidence)
 		}
 		response = append(response, trace)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"challenge_traces": response})
+}
+
+func (s *Server) challengeTraceScreenshot(w http.ResponseWriter, r *http.Request) {
+	id, err := parseAdminID(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid trace id")
+		return
+	}
+	evidence, err := s.store.GetChallengeTraceEvidence(r.Context(), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "trace not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to read trace screenshot")
+		return
+	}
+	if len(evidence) == 0 {
+		writeError(w, http.StatusNotFound, "screenshot unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"screenshot_data_url": "data:image/png;base64," + base64.StdEncoding.EncodeToString(evidence)})
 }
 
 func parseAdminID(raw string) (int64, error) {

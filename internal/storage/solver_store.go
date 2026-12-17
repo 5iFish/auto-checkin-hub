@@ -166,10 +166,10 @@ func (s *Store) ListEnabledLLMProviders(ctx context.Context) ([]LLMProvider, err
 	if err != nil {
 		return nil, err
 	}
-	enabled := all[:0]
+	enabled := make([]LLMProvider, 0, 1)
 	for _, provider := range all {
 		if provider.Enabled {
-			enabled = append(enabled, provider)
+			return append(enabled, provider), nil
 		}
 	}
 	return enabled, nil
@@ -552,6 +552,7 @@ type ChallengeTrace struct {
 	Status        string         `json:"status"`
 	Metadata      map[string]any `json:"metadata,omitempty"`
 	Evidence      []byte         `json:"-"`
+	HasEvidence   bool           `json:"has_evidence,omitempty"`
 	CreatedAt     time.Time      `json:"created_at,omitempty"`
 }
 
@@ -609,7 +610,7 @@ func (s *Store) ListChallengeTraces(ctx context.Context, accountID int64, since 
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
-	query := `SELECT id, COALESCE(account_id, 0), challenge_type, status, metadata_json, evidence_ciphertext, created_at FROM challenge_traces`
+	query := `SELECT id, COALESCE(account_id, 0), challenge_type, status, metadata_json, COALESCE(length(evidence_ciphertext), 0), created_at FROM challenge_traces`
 	args := make([]any, 0, 3)
 	where := make([]string, 0, 2)
 	if accountID > 0 {
@@ -634,8 +635,8 @@ func (s *Store) ListChallengeTraces(ctx context.Context, accountID int64, since 
 	for rows.Next() {
 		var trace ChallengeTrace
 		var metadata, created string
-		var ciphertext []byte
-		if err := rows.Scan(&trace.ID, &trace.AccountID, &trace.ChallengeType, &trace.Status, &metadata, &ciphertext, &created); err != nil {
+		var hasEvidence int
+		if err := rows.Scan(&trace.ID, &trace.AccountID, &trace.ChallengeType, &trace.Status, &metadata, &hasEvidence, &created); err != nil {
 			return nil, fmt.Errorf("scan challenge trace: %w", err)
 		}
 		if err := json.Unmarshal([]byte(metadata), &trace.Metadata); err != nil {
@@ -648,11 +649,8 @@ func (s *Store) ListChallengeTraces(ctx context.Context, accountID int64, since 
 		if err != nil {
 			return nil, fmt.Errorf("parse challenge trace time: %w", err)
 		}
-		if len(ciphertext) > 0 {
-			trace.Evidence, err = s.vault.Decrypt(ciphertext, traceAAD(trace.ID))
-			if err != nil {
-				return nil, fmt.Errorf("decrypt challenge trace evidence: %w", err)
-			}
+		if hasEvidence > 0 {
+			trace.HasEvidence = true
 		}
 		traces = append(traces, trace)
 	}
@@ -660,6 +658,21 @@ func (s *Store) ListChallengeTraces(ctx context.Context, accountID int64, since 
 		return nil, fmt.Errorf("read challenge traces: %w", err)
 	}
 	return traces, nil
+}
+
+func (s *Store) GetChallengeTraceEvidence(ctx context.Context, id int64) ([]byte, error) {
+	var ciphertext []byte
+	if err := s.db.QueryRowContext(ctx, `SELECT evidence_ciphertext FROM challenge_traces WHERE id = ?`, id).Scan(&ciphertext); err != nil {
+		return nil, err
+	}
+	if len(ciphertext) == 0 {
+		return nil, nil
+	}
+	evidence, err := s.vault.Decrypt(ciphertext, traceAAD(id))
+	if err != nil {
+		return nil, fmt.Errorf("decrypt challenge trace evidence: %w", err)
+	}
+	return evidence, nil
 }
 
 func (s *Store) CleanupChallengeTraces(ctx context.Context, now time.Time) (int64, error) {

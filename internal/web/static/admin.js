@@ -49,7 +49,16 @@
       const data = await api(spec.path);
       const restore = consoleDialogs.rememberListFocus(list, document.querySelector(`[data-add="${kind}"]`));
       list.replaceChildren(); message.textContent = '';
-      for (const item of data[spec.key] || []) {
+      const items = data[spec.key] || [];
+      if (kind === 'llm') {
+        let activeFound = false;
+        for (const item of items) {
+          if (!item.enabled) continue;
+          if (activeFound) item.enabled = false;
+          else activeFound = true;
+        }
+      }
+      for (const item of items) {
         const card = el('article', undefined, 'account-card account-card--split resource-card');
         const main = el('div', undefined, 'account-main');
         const heading = el('div', undefined, 'account-card-heading');
@@ -112,10 +121,23 @@
     name.autofocus = true;
     field('enabled', '启用', item.enabled ?? true, 'checkbox');
     if (kind === 'llm') {
-      field('base_url', 'OpenAI 兼容 API Base URL', item.config?.base_url, 'url').required = true;
-      field('model', '模型 ID', item.config?.model).required = true;
-      field('api_key', 'API Key（留空保留）', '', 'password');
-      field('priority', '优先级（越小越优先）', item.priority ?? 0, 'number');
+      const baseURL = field('base_url', 'OpenAI 兼容服务地址', item.config?.base_url, 'url'); baseURL.required = true;
+      const apiKey = field('api_key', item.id ? 'API Key（留空使用已保存密钥）' : 'API Key', '', 'password');
+      apiKey.required = !item.id;
+      apiKey.placeholder = item.api_key_masked || '仅发送到模型目录查询接口，不会回显';
+      const fetchButton = action('获取模型列表', async () => {
+        const message = document.querySelector('#resource-message'); message.textContent = '正在验证服务并读取模型…';
+        try {
+          const result = await api('llm-models', { method: 'POST', body: JSON.stringify({ base_url: baseURL.value, api_key: apiKey.value, provider_id: item.id || 0 }) });
+          const model = fields.querySelector('[name="model"]'); model.replaceChildren();
+          for (const name of result.models || []) { const option = document.createElement('option'); option.value = name; option.textContent = name; model.append(option); }
+          model.disabled = false; if (item.config?.model && [...model.options].some(option => option.value === item.config.model)) model.value = item.config.model;
+          message.textContent = `${model.options.length} 个模型已加载，请选择后保存。`;
+        } catch (error) { message.textContent = error.message; }
+      }, 'button-soft');
+      fetchButton.classList.add('field-wide'); fields.append(fetchButton);
+      const model = field('model', '已验证模型'); model.required = true; model.disabled = true;
+      if (item.config?.model) { const option = document.createElement('option'); option.value = item.config.model; option.textContent = `请重新获取列表验证（现有：${item.config.model}）`; model.append(option); }
     } else if (kind === 'proxies') {
       field('url', 'HTTP(S) / SOCKS5 代理地址', item.url, 'url').required = true;
       field('username', '用户名（留空保留）', '', 'password');
@@ -155,7 +177,7 @@
     event.preventDefault(); const { kind, item } = editing; const spec = resources[kind];
     const val = (name) => form.elements.namedItem(name)?.value || '';
     const data = { name: val('name'), enabled: form.elements.enabled.checked };
-    if (kind === 'llm') Object.assign(data, { provider_type: 'openai', config: { base_url: val('base_url'), model: val('model') }, api_key: val('api_key'), priority: Number(val('priority')) });
+    if (kind === 'llm') Object.assign(data, { provider_type: 'openai-compatible', config: { base_url: val('base_url'), model: val('model') }, api_key: val('api_key'), priority: 0, enabled: true });
     else if (kind === 'proxies') {
       Object.assign(data, { url: val('url'), username: val('username'), password: val('password'), priority: Number(val('priority')) });
       if (item.account_id) {
@@ -204,8 +226,15 @@
           card.append(el('p', `证据摘要（脱敏）：${meta.evidence_summary}`, 'trace-evidence'));
         }
         card.append(el('pre', JSON.stringify(meta, null, 2), 'history-content'));
-        if (trace.screenshot_data_url?.startsWith('data:image/png;base64,')) {
-          const image = document.createElement('img'); image.src = trace.screenshot_data_url; image.alt = '当前步骤的脱敏截图，点击放大'; image.className = 'audit-image'; image.loading = 'lazy'; image.tabIndex = 0; image.setAttribute('role', 'button');
+        if (trace.has_screenshot) {
+          const image = document.createElement('img'); image.alt = '当前步骤的脱敏截图，点击放大'; image.className = 'audit-image'; image.tabIndex = 0; image.setAttribute('role', 'button');
+          let loaded = false;
+          card.addEventListener('toggle', async () => {
+            if (!card.open || loaded) return;
+            image.alt = '正在读取脱敏截图';
+            try { image.src = (await api(`challenge-traces/${trace.id}/screenshot`)).screenshot_data_url; loaded = true; image.alt = '当前步骤的脱敏截图，点击放大'; }
+            catch (error) { image.alt = error.message; }
+          });
           const enlarge = () => { const dialog = document.querySelector('#trace-image-dialog'); dialog.querySelector('img').src = image.src; dialog.showModal(); };
           image.addEventListener('click', enlarge); image.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); enlarge(); } }); card.append(image);
         } else {
@@ -222,8 +251,7 @@
   document.querySelectorAll('[data-tab]').forEach((node) => node.addEventListener('click', () => {
     document.querySelectorAll('.tab-panel').forEach((panel) => { panel.hidden = panel.id !== node.dataset.tab; });
     document.querySelectorAll('[data-tab]').forEach((tab) => { tab.classList.toggle('active', tab === node); if (tab === node) tab.setAttribute('aria-current', 'page'); else tab.removeAttribute('aria-current'); });
-    if (node.dataset.tab === 'llm-panel') load('llm');
-    if (node.dataset.tab === 'proxies-panel') load('proxies');
+    if (node.dataset.tab === 'automation-panel') { load('llm'); load('proxies'); }
     if (node.dataset.tab === 'notify-panel') load('notify');
     if (node.dataset.tab === 'traces-panel') traces();
   }));
