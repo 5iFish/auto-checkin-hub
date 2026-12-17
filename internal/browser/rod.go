@@ -118,6 +118,18 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 		}
 		release()
 	}
+	if !remote {
+		// 上一个容器被重建后，Profile 里会残留指向旧容器主机名的 Chromium 锁，
+		// 直接启动会被 Chromium 拒绝。仅在确认锁指向的主机与进程都不存在、且没有进程
+		// 使用该 Profile 时清理，无法确认时保留锁。
+		if report, cleaned, lockErr := CleanupStaleProfileLock(path); lockErr != nil {
+			log.Printf("browser stale_lock_check_failed profile=%s reason=%v", filepath.Base(path), lockErr)
+		} else if cleaned {
+			log.Printf("browser stale_lock_removed profile=%s lock_target=%s reason=%s", filepath.Base(path), report.LockTarget, report.Reason)
+		} else if report.LockTarget != "" {
+			log.Printf("browser lock_retained profile=%s lock_target=%s reason=%s", filepath.Base(path), report.LockTarget, report.Reason)
+		}
+	}
 	proxyURL := ""
 	if options.Proxy != nil {
 		parsed, e := url.Parse(strings.TrimSpace(options.Proxy.URL))
@@ -164,6 +176,14 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 		launch = buildLauncher(life, bin, path, m.config.Headful, m.config.Stealth, proxyURL)
 		endpoint, err = launch.Launch()
 		if err != nil {
+			if options.Proxy != nil {
+				// 启动失败可能只是 Profile 锁或浏览器自身问题；只有探测确认代理本身不可达时
+				// 才把它归为代理故障，避免误判后把代理标记为不健康。
+				if probeErr := ProbeProxy(context.Background(), *options.Proxy, "", 10*time.Second); probeErr != nil {
+					fail()
+					return nil, fmt.Errorf("启动浏览器失败且代理不可达: %w", probeErr)
+				}
+			}
 			fail()
 			return nil, fmt.Errorf("启动浏览器失败: %w", err)
 		}
@@ -697,6 +717,7 @@ func looksLikeWAFInterstitial(title, bodySnippet string) bool {
 		"please verify you are a human", "complete the security check", "enable javascript and cookies to continue",
 		"请完成人机验证", "请完成安全验证", "正在验证您的浏览器", "请拖动滑块完成验证", "点击下方验证",
 		"行为验证", "人机身份验证", "防火墙已拦截", "aliyun_waf", "acw_sc__v2",
+		"cf_app_waf",
 	} {
 		if strings.Contains(lowerBody, marker) {
 			return true

@@ -86,12 +86,14 @@ type DOMSnapshot struct {
 }
 
 type State struct {
-	URL             string
-	Ready           bool
-	PageObserved    bool
-	Challenge       bool
-	LoginRequired   bool
-	TOTPRequired    bool
+	URL           string
+	Ready         bool
+	PageObserved  bool
+	Challenge     bool
+	LoginRequired bool
+	TOTPRequired  bool
+	// SubmitLocked 表示页面上的提交控件全部被站点锁定（disabled），此时本地登录提交必然无效。
+	SubmitLocked    bool
 	Completed       bool
 	Token           string
 	Code            string

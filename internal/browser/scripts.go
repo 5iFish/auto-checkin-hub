@@ -173,12 +173,22 @@ const inspectScript = `(goal) => {
  const all=s=>roots.flatMap(r=>Array.from(r.querySelectorAll(s)));
  const visible=e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'};
  const has=s=>s&&all(s).some(visible);
- const challenge=has(goal.ChallengeSelector||'[data-ach-challenge],#challenge-running,#challenge-stage,[id^="cf-chl"],.cf-turnstile,iframe[src*="challenges.cloudflare.com"],iframe[src*="hcaptcha.com"],iframe[src*="recaptcha"],.h-captcha,.g-recaptcha,.geetest_widget,#nc_1_wrapper,.aliyun-captcha,#aliyunCaptcha-window-popup');
+ // 标准 Turnstile 的响应框是 type=hidden 的零尺寸 input，按可见性判断会漏掉；
+ // 响应框尚未写入一次性 Token（或可见组件尚未渲染出响应框）即视为待完成。
+ // 已写入 Token 说明站点侧挑战已通过，此时残留的 iframe 不再视为待处理挑战。
+ const turnstileInputs=all('input[name="cf-turnstile-response"]');
+ const turnstileWidget=has('[id^="cf-chl"],.cf-turnstile,iframe[src*="challenges.cloudflare.com"]');
+ const turnstilePending=turnstileInputs.some(e=>((e.value||'').trim()).length===0)||(turnstileInputs.length===0&&turnstileWidget);
+ const otherChallenge=has('[data-ach-challenge],#challenge-running,#challenge-stage,iframe[src*="hcaptcha.com"],iframe[src*="recaptcha"],.h-captcha,.g-recaptcha,.geetest_widget,#nc_1_wrapper,.aliyun-captcha,#aliyunCaptcha-window-popup,.nc-container,#captcha-element,#capture-container,#_umfp')||!!document.querySelector('meta[name^="aliyun_waf"]');
+ const challenge=goal.ChallengeSelector?has(goal.ChallengeSelector):(otherChallenge||turnstilePending);
+ // 提交控件被站点锁定（disabled）时本地登录必然无效，由调用方决定是否等待。
+ const submits=all('button[type="submit"],input[type="submit"]');
+ const submitLocked=submits.length>0&&submits.every(e=>e.disabled||e.getAttribute('aria-disabled')==='true');
  const login=has('input[type="password"]');
  const otp=has('input[autocomplete="one-time-code"],input[name="otp"],input[name="totp"]');
  let token='';if(goal.TokenSelector){const e=all(goal.TokenSelector)[0];if(e)token=e.value||e.textContent||'';}
  const bodyText=((document.body&&document.body.innerText)||'').trim().slice(0,1500);
- return {URL:location.href,Ready:document.readyState!=='loading',Challenge:!!challenge,LoginRequired:!!login,TOTPRequired:!!otp,Completed:!!has(goal.SuccessSelector),Token:token,Title:document.title||'',BodySnippet:bodyText};
+ return {URL:location.href,Ready:document.readyState!=='loading',Challenge:!!challenge,LoginRequired:!!login,TOTPRequired:!!otp,SubmitLocked:!!submitLocked,Completed:!!has(goal.SuccessSelector),Token:token,Title:document.title||'',BodySnippet:bodyText};
 }`
 
 const fillScript = `(login) => {
@@ -190,6 +200,7 @@ const fillScript = `(login) => {
  changed=put(login.UsernameSelector||'input[autocomplete="username"],input[name="login"],input[name="username"],input[type="email"]',login.Username)||changed;
  changed=put(login.PasswordSelector||'input[type="password"]',login.Password)||changed;
  changed=put(login.OTPSelector||'input[autocomplete="one-time-code"],input[name="otp"],input[name="totp"]',login.OTP)||changed;
- if(changed){const submit=query(login.SubmitSelector||'button[type="submit"],input[type="submit"]');if(submit)submit.click();}
+ // 提交按钮仍被挑战锁定（disabled）时不得点击：此时提交必然失败，只会白白消耗登录次数。
+ if(changed){const submit=query(login.SubmitSelector||'button[type="submit"],input[type="submit"]');if(submit&&!submit.disabled&&submit.getAttribute('aria-disabled')!=='true')submit.click();}
  return changed;
 }`

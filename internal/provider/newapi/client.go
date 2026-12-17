@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -162,7 +163,9 @@ func (c *Client) request(ctx context.Context, base, method, path, token string, 
 	decErr := json.Unmarshal(raw, &env)
 	if decErr != nil {
 		if isChallengePage(raw) {
-			return nil, res, challengeError(base, "waf", res)
+			// 只记录 method/path/status 与命中的标记名，绝不记录请求头、Cookie、Token 或响应正文。
+			log.Printf("newapi challenge_detected method=%s path=%s status=%d content_type=%s marker=%s", method, path, res.StatusCode, res.Header.Get("Content-Type"), firstChallengeMarker(raw))
+			return nil, res, challengeError(base, "waf", res, path)
 		}
 		return nil, res, errors.New("unsupported NewAPI response")
 	}
@@ -173,7 +176,8 @@ func (c *Client) request(ctx context.Context, base, method, path, token string, 
 			if strings.Contains(text, "turnstile") {
 				kind = "turnstile"
 			}
-			return nil, res, challengeError(base, kind, res)
+			log.Printf("newapi challenge_detected method=%s path=%s status=%d content_type=%s kind=%s envelope=true", method, path, res.StatusCode, res.Header.Get("Content-Type"), kind)
+			return nil, res, challengeError(base, kind, res, path)
 		}
 		return nil, res, apiError(res, &env)
 	}
@@ -249,6 +253,20 @@ func hasCheckInResponseFailure(method, outerMessage string, data map[string]any)
 	return hasCheckInFailureMessage(outerMessage) || hasCheckInFailureMessage(message)
 }
 
+// firstChallengeMarker 只返回命中的挑战标记名，用于脱敏日志；不返回响应正文。
+func firstChallengeMarker(raw []byte) string {
+	if len(raw) > 16<<10 {
+		raw = raw[:16<<10]
+	}
+	text := strings.ToLower(string(raw))
+	for _, marker := range challengeMarkers {
+		if strings.Contains(text, marker) {
+			return marker
+		}
+	}
+	return "unknown"
+}
+
 func isChallengePage(raw []byte) bool {
 	if len(raw) > 16<<10 {
 		raw = raw[:16<<10]
@@ -262,13 +280,35 @@ func isChallengePage(raw []byte) bool {
 	return false
 }
 
-func challengeError(base, kind string, res *http.Response) error {
+// challengeURL 返回被挑战的那个请求地址：浏览器必须访问真正触发 WAF 的路径，
+// 否则页面上的挑战脚本不会运行，也拿不到放行 Cookie。路径非法时回落到站点根地址。
+func challengeURL(base, path string) string {
+	normalized, err := NormalizeBaseURL(base)
+	if err != nil {
+		return base
+	}
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "//") {
+		return normalized
+	}
+	candidate, parseErr := url.Parse(normalized + trimmed)
+	if parseErr != nil || candidate.User != nil {
+		return normalized
+	}
+	baseURL, baseErr := url.Parse(normalized)
+	if baseErr != nil || candidate.Scheme != baseURL.Scheme || candidate.Host != baseURL.Host {
+		return normalized
+	}
+	return candidate.String()
+}
+
+func challengeError(base, kind string, res *http.Response, path string) error {
 	challengeType := provider.ChallengeWAF
 	if kind == "turnstile" {
 		challengeType = provider.ChallengeTurnstile
 	}
 	retry := retryAfter(res)
-	return &ChallengeError{Challenge: provider.ChallengeRequest{Site: provider.SiteNewAPI, Type: challengeType, URL: base, ExpiresAt: time.Now().Add(10 * time.Minute)}, RetryAfter: retry}
+	return &ChallengeError{Challenge: provider.ChallengeRequest{Site: provider.SiteNewAPI, Type: challengeType, URL: challengeURL(base, path), ExpiresAt: time.Now().Add(10 * time.Minute)}, RetryAfter: retry}
 }
 
 func apiError(res *http.Response, env *envelope) error {

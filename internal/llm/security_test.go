@@ -83,3 +83,25 @@ func TestBlockResponseAndEndpointForms(t *testing.T) {
 		t.Fatal("元素超限")
 	}
 }
+
+// 挑战待完成时的提示词不得携带任何页面自由文本或凭据，只给出固定的验证指引。
+func TestChallengePendingPromptIsFixedAndCarriesNoPageText(t *testing.T) {
+	raw, err := makePayload("mock", DecisionRequest{Image: []byte("image"), Challenge: "browser_action", ChallengePending: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, "Verify you are human") || !strings.Contains(text, "click (x,y)") {
+		t.Fatalf("挑战待完成时必须给出固定验证指引: %s", text)
+	}
+	if strings.Contains(text, "private-token") {
+		t.Fatal("自由文本进入提示词")
+	}
+	rawOff, err := makePayload("mock", DecisionRequest{Image: []byte("image"), Challenge: "browser_action"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawOff), "Verify you are human") {
+		t.Fatal("未确认挑战待完成时不应注入验证指引")
+	}
+}

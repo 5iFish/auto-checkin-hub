@@ -86,6 +86,7 @@ const (
 	maxConsecutiveVLMFailures    = 3
 	maxConsecutiveUnverifiedDone = 3
 	maxServerErrorReloads        = 2
+	proxyProbeTimeout            = 10 * time.Second
 )
 
 // ClassifiedError represents a sanitized, categorized solver failure safe for logs and alerts.
@@ -136,6 +137,12 @@ func hasVerifiedCheckInEvidence(state browser.State) bool {
 
 func isSecurityChallengeGoal(kind string) bool {
 	return kind == string(provider.ChallengeWAF) || kind == string(provider.ChallengeTurnstile)
+}
+
+// autoVerifyChallenges 仅在账号凭据显式写入 challenge_auto_verify=true 时启用：
+// WAF/Turnstile 目标允许进入视觉模型交互路径；未授权账号保持原有的 fail-closed 行为。
+func autoVerifyChallenges(a Access) bool {
+	return strings.EqualFold(strings.TrimSpace(string(a.CredentialValues["challenge_auto_verify"])), "true")
 }
 
 func isManualVerificationState(state browser.State) bool {
@@ -193,7 +200,16 @@ func ErrorSummary(err error) string {
 	}
 	var conn *connectionError
 	if errors.As(err, &conn) {
-		return "browser_connection_error: " + conn.message
+		switch conn.category {
+		case "proxy_unreachable":
+			return "proxy_unreachable: " + conn.message
+		case "browser_open_failed":
+			return "browser_open_failed: " + conn.message
+		case "browser_navigate_failed":
+			return "browser_navigate_failed: " + conn.message
+		default:
+			return "browser_connection_error: " + conn.message
+		}
 	}
 	msg := strings.TrimSpace(err.Error())
 	msg = strings.ReplaceAll(msg, "\r", " ")
@@ -347,8 +363,9 @@ func (s *Solver) SolveDetailed(ctx context.Context, request provider.ChallengeRe
 			return Result{}, err
 		}
 		last = err
-		var connection *connectionError
-		if errors.As(err, &connection) && s.options.Store != nil && p.ID != 0 {
+		// 只有真正的代理连通性故障才计入代理健康；浏览器打开失败、页面导航失败、
+		// 挑战响应各自单独归类，不得把代理标记为不健康。
+		if s.options.Store != nil && p.ID != 0 && browser.IsProxyConnectivityError(err) {
 			if updateErr := s.options.Store.ReportProxyResult(ctx, p.ID, false); updateErr != nil {
 				return Result{}, updateErr
 			}
@@ -440,9 +457,34 @@ func (s *Solver) proxyCandidates(ctx context.Context, accountID int64) ([]storag
 	return candidates, nil
 }
 
-type connectionError struct{ message string }
+// connectionError 表示浏览器会话层面的失败，并保留根因以便区分真正的代理连通性故障。
+type connectionError struct {
+	message  string
+	category string
+	cause    error
+}
 
 func (e *connectionError) Error() string { return e.message }
+
+func (e *connectionError) Unwrap() error { return e.cause }
+
+// classifyTransportFailure 只在探测确认代理本身不可达时归因为代理故障；
+// 浏览器打开失败、页面导航失败各自单独归类，不影响代理健康状态。
+func (s *Solver) classifyTransportFailure(ctx context.Context, p storage.Proxy, category, message string, cause error) error {
+	failure := &connectionError{message: message, category: category, cause: cause}
+	if p.ID == 0 {
+		return failure
+	}
+	// 使用独立超时探测，避免父 ctx 已取消时把取消误判为代理不可达。
+	probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), proxyProbeTimeout)
+	defer cancel()
+	probe := browser.Proxy{URL: p.URL, Username: p.Username, Password: p.Password}
+	if probeErr := browser.ProbeProxy(probeCtx, probe, "", proxyProbeTimeout); probeErr != nil {
+		log.Printf("solver proxy_unreachable account_proxy=%d category=%s", p.ID, category)
+		return &connectionError{message: "代理不可达", category: "proxy_unreachable", cause: probeErr}
+	}
+	return failure
+}
 
 type auditError struct{ err error }
 
@@ -476,7 +518,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		if e := s.trace(ctx, request, a, round, 0, "open", "failed", "", start, nil, nil, nil); e != nil {
 			return Result{}, e
 		}
-		return Result{}, &connectionError{"无法打开浏览器会话"}
+		return Result{}, s.classifyTransportFailure(ctx, p, "browser_open_failed", "无法打开浏览器会话", err)
 	}
 	defer session.Close()
 	if err := session.SetCookies(ctx, a.Cookies); err != nil {
@@ -488,7 +530,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		if e := s.trace(ctx, request, a, round, 0, "navigate", "failed", "", start, nil, nil, nil); e != nil {
 			return Result{}, e
 		}
-		return Result{}, &connectionError{"浏览器导航失败"}
+		return Result{}, s.classifyTransportFailure(ctx, p, "browser_navigate_failed", "浏览器导航失败", err)
 	}
 	log.Printf("solver ready account=%d goal=%s round=%d requested_route=%s open_ms=%d nav_ms=%d", a.AccountID, visualCategory(a.Goal.Kind), round, documentRoute(request.URL, request.URL), navStart.Sub(openStart).Milliseconds(), time.Since(navStart).Milliseconds())
 	// DocumentStatus is the main frame only. Do not infer a missing page from
@@ -517,6 +559,11 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	manualVerification := func(step int, phase string) error {
 		return s.manualVerificationRequired(ctx, request, a, round, step, phase)
 	}
+	// challengeAware 让所有目标（含登录/签到页）在账号显式授权时，把检测到的交互挑战
+	// 交给视觉模型处理，而不是立刻转人工；未授权账号一律保持 fail-closed。
+	challengeAware := autoVerifyChallenges(a) && s.options.Vision != nil
+	// autoVerify 表示该目标本身就是 WAF/Turnstile 挑战：挑战解除即视为本次求解完成。
+	autoVerify := isSecurityChallengeGoal(a.Goal.Kind) && challengeAware
 	// L2：只使用本地观测和等待，不调用视觉模型；检测到 Turnstile/Cloudflare 质询时适当延长被动等待。
 	// 对 browser_action 进行有界 SPA 稳定探测（最多 3 次，约 2-3s），等待前端路由从 /dashboard 跳到 /login 或挂载稳定，
 	// 避免第 0 轮即退入 Step 1 在过渡页白耗一轮 VLM 推理与失效点击。
@@ -537,14 +584,16 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			if ctx.Err() != nil {
 				return Result{}, ctx.Err()
 			}
-			if isSecurityChallengeGoal(a.Goal.Kind) {
+			if isSecurityChallengeGoal(a.Goal.Kind) && !autoVerify {
 				lastPassiveErr = err
 			}
 			break
 		}
 		if isSecurityChallengeGoal(a.Goal.Kind) {
 			state.Completed = false
-			state.Token = ""
+			if !autoVerify {
+				state.Token = ""
+			}
 		}
 		if err := checkDocument(state, "passive", 0); err != nil {
 			return Result{}, err
@@ -566,6 +615,13 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			continue
 		}
 		if isSecurityChallengeGoal(a.Goal.Kind) && pageObserved(state) {
+			if autoVerify {
+				extra := map[string]any{"phase": "page_observation", "business_confirmation": "pending", "outcome": string(provider.CheckInOutcomeUnknown), "evidence_level": string(provider.EvidenceNone)}
+				if err := s.trace(ctx, request, a, round, 0, "passive", "challenge_cleared", "", start, nil, nil, extra); err != nil {
+					return Result{}, err
+				}
+				return s.collectChallengeCleared(ctx, session, request, a, state)
+			}
 			break
 		}
 		if state.Completed {
@@ -604,7 +660,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	if lastPassiveErr != nil {
 		return Result{}, lastPassiveErr
 	}
-	if isSecurityChallengeGoal(a.Goal.Kind) && lastPassiveState.DocumentStatus < 500 && isManualVerificationState(lastPassiveState) {
+	if isSecurityChallengeGoal(a.Goal.Kind) && !autoVerify && lastPassiveState.DocumentStatus < 500 && isManualVerificationState(lastPassiveState) {
 		return Result{}, manualVerification(0, "page_observation")
 	}
 	passiveStatus := "pending_interaction"
@@ -657,13 +713,22 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		}
 		if isSecurityChallengeGoal(a.Goal.Kind) {
 			state.Completed = false
-			state.Token = ""
+			if !autoVerify {
+				state.Token = ""
+			}
 		}
 		if err := checkDocument(state, "observe", step); err != nil {
 			return Result{}, err
 		}
 		if !browser.AllowedURL(state.URL, a.AllowedOrigins) {
 			return Result{}, errors.New("页面跳转超出授权来源")
+		}
+		if autoVerify && pageObserved(state) {
+			extra := map[string]any{"phase": "step_observation", "business_confirmation": "pending", "outcome": string(provider.CheckInOutcomeUnknown), "evidence_level": string(provider.EvidenceNone)}
+			if err := s.trace(ctx, request, a, round, step, "observe", "challenge_cleared", "", start, nil, nil, extra); err != nil {
+				return Result{}, err
+			}
+			return s.collectChallengeCleared(ctx, session, request, a, state)
 		}
 		if state.DocumentStatus >= 500 {
 			serverErrRetries++
@@ -699,7 +764,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			consecutiveUnverifiedDone = 0
 			continue
 		}
-		if state.Challenge {
+		if state.Challenge && !challengeAware {
 			return Result{}, manualVerification(step, "step_observation")
 		}
 		if state.Completed {
@@ -716,8 +781,10 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		if state.DocumentStatus > 0 && state.DocumentStatus < 500 {
 			serverErrRetries = 0
 		}
-		if state.LoginRequired || state.TOTPRequired {
-			if isSecurityChallengeGoal(a.Goal.Kind) {
+		// 页面同时存在交互挑战与登录框，或提交控件仍被站点锁定时，先由视觉模型完成挑战，
+		// 再提交本地登录，避免白白消耗本地登录次数；未授权账号保持原有行为。
+		if (state.LoginRequired || state.TOTPRequired) && !(challengeAware && (state.Challenge || state.SubmitLocked)) {
+			if isSecurityChallengeGoal(a.Goal.Kind) && !autoVerify {
 				return Result{}, manualVerification(step, "page_observation")
 			}
 			loginStart := time.Now()
@@ -788,7 +855,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			consecutiveUnverifiedDone = 0
 			continue
 		}
-		if isSecurityChallengeGoal(a.Goal.Kind) {
+		if isSecurityChallengeGoal(a.Goal.Kind) && !autoVerify {
 			if isManualVerificationState(state) {
 				return Result{}, manualVerification(step, "page_observation")
 			}
@@ -839,16 +906,17 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		// 不使用 request.PageText、Metadata、Image 或任意提示词作为模型上下文；
 		// 仅传递经 agent-browser 本地严格脱敏并包裹不可信数据边界的快照与遮罩截图。
 		visual := llm.DecisionRequest{
-			Image:         snapshot.Image,
-			MIMEType:      snapshot.MIMEType,
-			Challenge:     visualCategory(a.Goal.Kind),
-			SnapshotText:  snapshot.UntrustedBlock,
-			Refs:          snapshot.Refs,
-			Marks:         snapshot.Marks,
-			Width:         snapshot.Width,
-			Height:        snapshot.Height,
-			Attempt:       step,
-			StartProvider: modelOffset,
+			Image:            snapshot.Image,
+			MIMEType:         snapshot.MIMEType,
+			Challenge:        visualCategory(a.Goal.Kind),
+			SnapshotText:     snapshot.UntrustedBlock,
+			Refs:             snapshot.Refs,
+			Marks:            snapshot.Marks,
+			Width:            snapshot.Width,
+			Height:           snapshot.Height,
+			Attempt:          step,
+			ChallengePending: challengeAware && (state.Challenge || state.SubmitLocked),
+			StartProvider:    modelOffset,
 		}
 		vlmStart := time.Now()
 		decision, model, err := s.options.Vision.Decide(ctx, visual)
@@ -1052,6 +1120,10 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			}
 			return s.collectUnknown(ctx, session, request, a, verified, agentbrowser.EngineName)
 		}
+		// 步数用尽而交互验证仍未解除时，如实转人工确认，绝不伪造通过或继续消耗站点额度。
+		if challengeAware && verified.Challenge {
+			return Result{}, manualVerification(s.options.MaxSteps, "final_observation")
+		}
 	} else {
 		state, err := session.Observe(ctx, a.Goal)
 		if err != nil {
@@ -1076,7 +1148,16 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			return Result{}, &ClassifiedError{Category: category, Message: fmt.Sprintf("目标站点持续返回 HTTP %d", state.DocumentStatus)}
 		}
 		if state.Challenge {
-			return Result{}, manualVerification(s.options.MaxSteps, "final_observation")
+			if !autoVerify || !pageObserved(state) {
+				return Result{}, manualVerification(s.options.MaxSteps, "final_observation")
+			}
+		}
+		if autoVerify && pageObserved(state) {
+			extra := map[string]any{"phase": "final_observation", "business_confirmation": "pending", "outcome": string(provider.CheckInOutcomeUnknown), "evidence_level": string(provider.EvidenceNone)}
+			if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "observe", "challenge_cleared", "", start, nil, nil, extra); err != nil {
+				return Result{}, err
+			}
+			return s.collectChallengeCleared(ctx, session, request, a, state)
 		}
 		if state.Completed {
 			extra := evidenceTraceExtra(state, agentbrowser.EngineName)
@@ -1085,7 +1166,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			}
 			return s.collect(ctx, session, request, a, state, actionExecuted)
 		}
-		if isSecurityChallengeGoal(a.Goal.Kind) {
+		if isSecurityChallengeGoal(a.Goal.Kind) && !autoVerify {
 			if isManualVerificationState(state) {
 				return Result{}, manualVerification(s.options.MaxSteps, "final_observation")
 			}
@@ -1094,6 +1175,10 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	}
 	if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "budget", "exhausted", "", s.options.Now(), nil, nil, map[string]any{"engine": agentbrowser.EngineName}); err != nil {
 		return Result{}, err
+	}
+	// 视觉模型无法完成 WAF/Turnstile 交互时转人工确认，绝不伪造通过。
+	if autoVerify {
+		return Result{}, manualVerification(s.options.MaxSteps, "vlm_unresolved")
 	}
 	if lastVLMError != nil {
 		return Result{}, lastVLMError
@@ -1214,6 +1299,9 @@ func validateAction(d llm.Decision, snapshot browser.Snapshot) error {
 
 func (s *Solver) verifyPageCheckIn(ctx context.Context, session browser.Session, request provider.ChallengeRequest, a Access, round, step int, beforeDOM *browser.DOMSnapshot, actionExecuted bool) (browser.State, bool, error) {
 	var state browser.State
+	// 显式授权自动验证的账号，签到动作后若出现交互挑战，交回主循环由视觉模型处理；
+	// 未授权账号保持原有的 fail-closed 行为。
+	challengeAware := autoVerifyChallenges(a) && s.options.Vision != nil
 	for i := 0; i < browserActionSettleChecks; i++ {
 		observed, err := session.Observe(ctx, a.Goal)
 		if err != nil {
@@ -1234,7 +1322,7 @@ func (s *Solver) verifyPageCheckIn(ctx context.Context, session browser.Session,
 			}
 			return state, false, &ClassifiedError{Category: category, Message: fmt.Sprintf("目标站点返回 HTTP %d", state.DocumentStatus)}
 		}
-		if state.Challenge {
+		if state.Challenge && !challengeAware {
 			return state, false, s.manualVerificationRequired(ctx, request, a, round, step, "post_action_observation")
 		}
 		if state.Completed && hasVerifiedCheckInEvidence(state) {
@@ -1258,6 +1346,26 @@ func (s *Solver) verifyPageCheckIn(ctx context.Context, session browser.Session,
 		}
 	}
 	return state, false, nil
+}
+
+// collectChallengeCleared 在视觉模型完成 WAF/Turnstile 交互、页面已无挑战时回传浏览器会话：
+// 只带回站点的 Cookie 与一次性挑战 Token，供上层 Provider 重试；绝不声明签到成功。
+func (s *Solver) collectChallengeCleared(ctx context.Context, session browser.Session, request provider.ChallengeRequest, a Access, state browser.State) (Result, error) {
+	if state.URL != "" && !browser.AllowedURL(state.URL, a.AllowedOrigins) {
+		return Result{}, errors.New("页面跳转超出授权来源")
+	}
+	result, err := s.collectUnknown(ctx, session, request, a, state, agentbrowser.EngineName)
+	if err != nil {
+		return Result{}, err
+	}
+	result.Solution.ActionExecuted = false
+	result.Solution.ActionCompleted = false
+	result.Solution.ActionOutcome = ""
+	result.Solution.EvidenceSummary = "interactive verification completed by the visual model; business result not confirmed here"
+	// 一次性 Token 仅用于当前重试，不写入持久凭据（StorePersister 只在 SiteToken 非空时写 access_token）。
+	result.Solution.Token = state.Token
+	result.SiteToken = ""
+	return result, nil
 }
 
 func (s *Solver) collectUnknown(ctx context.Context, session browser.Session, request provider.ChallengeRequest, a Access, state browser.State, engine string) (Result, error) {

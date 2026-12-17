@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -1097,13 +1098,17 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
 		_ = resp.Body.Close()
 		if isChallengePage(body) || resp.Header.Get("Cf-Mitigated") == "challenge" {
+			// 只记录主机与路径，绝不记录查询串（state）与任何凭据。
+			log.Printf("newapi oauth_hop_challenge host=%s path=%s status=%d cf_mitigated=%s marker=%s", providerURL.Host, providerURL.Path, resp.StatusCode, resp.Header.Get("Cf-Mitigated"), firstChallengeMarker(body))
 			return nil, oauthChallenge(session.Account.BaseURL, "waf", resp, jar, providerURL, providerName, cookie, state, current)
 		}
 		if resp.StatusCode/100 != 3 {
 			if resp.StatusCode == 403 || resp.StatusCode == 401 {
+				log.Printf("newapi oauth_hop_blocked host=%s path=%s status=%d", providerURL.Host, providerURL.Path, resp.StatusCode)
 				return nil, oauthChallenge(session.Account.BaseURL, "waf", resp, jar, providerURL, providerName, cookie, state, current)
 			}
 			if resp.StatusCode == http.StatusOK {
+				log.Printf("newapi oauth_hop_unexpected host=%s path=%s status=%d", providerURL.Host, providerURL.Path, resp.StatusCode)
 				return nil, oauthChallenge(session.Account.BaseURL, "waf", resp, jar, providerURL, providerName, cookie, state, current)
 			}
 			return nil, fmt.Errorf("OAuth authorize returned HTTP %d", resp.StatusCode)
@@ -1161,7 +1166,8 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 }
 
 func oauthChallenge(base, kind string, response *http.Response, jar http.CookieJar, providerURL *url.URL, providerName, existingCookie, state, current string) error {
-	challenge := challengeError(base, kind, response)
+	// OAuth 授权跳转会随后把 URL 覆盖为 current；此处传入空路径保持原行为。
+	challenge := challengeError(base, kind, response, "")
 	var typed *ChallengeError
 	if !errors.As(challenge, &typed) {
 		return challenge
