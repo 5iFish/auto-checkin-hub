@@ -38,7 +38,9 @@ func TestAdminAPICRUDAndAuthentication(t *testing.T) {
 	handler, store := adminHandler(t)
 	ctx := context.Background()
 	modelServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/models" || r.Header.Get("Authorization") != "Bearer llm-private-secret" { t.Errorf("unexpected model request: %s %s", r.URL.Path, r.Header.Get("Authorization")) }
+		if r.URL.Path != "/v1/models" || r.Header.Get("Authorization") != "Bearer llm-private-secret" {
+			t.Errorf("unexpected model request: %s %s", r.URL.Path, r.Header.Get("Authorization"))
+		}
 		fmt.Fprint(w, `{"data":[{"id":"vision"},{"id":"vision2"}]}`)
 	}))
 	defer modelServer.Close()
@@ -112,8 +114,12 @@ func TestAdminAPICRUDAndAuthentication(t *testing.T) {
 		t.Fatalf("trace: %s", trace.Body.String())
 	}
 	screenshot := doRequest(handler, "GET", fmt.Sprintf("/api/v1/challenge-traces/%d/screenshot", 1), "test-administrator", nil)
-	if screenshot.Code != 200 || !strings.Contains(screenshot.Body.String(), "screenshot_data_url") { t.Fatalf("screenshot: %d %s", screenshot.Code, screenshot.Body.String()) }
-	if got := doRequest(handler, "GET", "/api/v1/challenge-traces/1/screenshot", "", nil); got.Code != 401 { t.Fatalf("screenshot endpoint is not protected: %d", got.Code) }
+	if screenshot.Code != 200 || !strings.Contains(screenshot.Body.String(), "screenshot_data_url") {
+		t.Fatalf("screenshot: %d %s", screenshot.Code, screenshot.Body.String())
+	}
+	if got := doRequest(handler, "GET", "/api/v1/challenge-traces/1/screenshot", "", nil); got.Code != 401 {
+		t.Fatalf("screenshot endpoint is not protected: %d", got.Code)
+	}
 	if got := doRequest(handler, "GET", "/api/v1/challenge-traces?account_id=bad", "test-administrator", nil); got.Code != 400 {
 		t.Fatal("invalid filter")
 	}

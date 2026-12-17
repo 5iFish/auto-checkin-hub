@@ -253,7 +253,9 @@ func TestChallengeTraceEncryptedEvidenceQueryAndRetention(t *testing.T) {
 		t.Fatalf("trace readback failed: %#v, %v", traces, err)
 	}
 	evidence, err := store.GetChallengeTraceEvidence(ctx, traceID)
-	if err != nil || string(evidence) != "mock screenshot evidence" { t.Fatalf("lazy evidence read failed: %q, %v", evidence, err) }
+	if err != nil || string(evidence) != "mock screenshot evidence" {
+		t.Fatalf("lazy evidence read failed: %q, %v", evidence, err)
+	}
 	if _, err := store.SaveChallengeTrace(ctx, ChallengeTrace{AccountID: accountID, ChallengeType: "old", Status: "done", CreatedAt: now.Add(-8 * 24 * time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
