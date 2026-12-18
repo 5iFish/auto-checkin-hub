@@ -251,8 +251,7 @@
   document.querySelectorAll('[data-tab]').forEach((node) => node.addEventListener('click', () => {
     document.querySelectorAll('.tab-panel').forEach((panel) => { panel.hidden = panel.id !== node.dataset.tab; });
     document.querySelectorAll('[data-tab]').forEach((tab) => { tab.classList.toggle('active', tab === node); if (tab === node) tab.setAttribute('aria-current', 'page'); else tab.removeAttribute('aria-current'); });
-    if (node.dataset.tab === 'automation-panel') { load('llm'); load('proxies'); }
-    if (node.dataset.tab === 'notify-panel') load('notify');
+    if (node.dataset.tab === 'system-panel') { load('llm'); load('proxies'); load('notify'); }
     if (node.dataset.tab === 'traces-panel') traces();
   }));
   window.addEventListener('ach:expired', () => { if (dialog.open) dialog.close(); form.reset(); });

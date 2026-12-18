@@ -146,9 +146,9 @@ function createAdminEnv(fetchHandler) {
   const addProxyBtn = makeNode("button");
   addProxyBtn.dataset.add = "proxies";
   const proxiesTabBtn = makeNode("button");
-  proxiesTabBtn.dataset.tab = "automation-panel";
-  const proxiesPanel = getNode("#automation-panel");
-  proxiesPanel.id = "automation-panel";
+  proxiesTabBtn.dataset.tab = "system-panel";
+  const proxiesPanel = getNode("#system-panel");
+  proxiesPanel.id = "system-panel";
 
   const dispatchedEvents = [];
   const ctx = {
@@ -200,13 +200,78 @@ test("proxy UI copy removes global proxy wording and explains explicit per-accou
   assert.match(indexHTML, /留空直连，不会全局生效/);
 });
 
-test("automation settings consolidate schedule, model, and proxy configuration", () => {
-  assert.match(indexHTML, /data-tab="automation-panel">自动化设置/);
-  assert.match(indexHTML, /id="automation-panel"/);
+test("top navigation consolidates system configuration into three tabs", () => {
+  const tabs = [...indexHTML.matchAll(/class="tab(?: active)?" data-tab="([^"]+)"[^>]*>([^<]+)</g)];
+  assert.deepEqual(tabs.map(([, id, label]) => [id, label]), [
+    ["accounts-panel", "账号与签到"],
+    ["system-panel", "系统设置"],
+    ["traces-panel", "过检审计"],
+  ]);
+  assert.match(indexHTML, /id="system-panel"[^>]*aria-label="系统设置"/);
+  assert.match(indexHTML, /id="system-status-title">系统状态/);
   assert.match(indexHTML, /id="settings-form"/);
   assert.match(indexHTML, /id="llm-list"/);
   assert.match(indexHTML, /id="proxies-list"/);
+  assert.match(indexHTML, /id="notify-list"/);
   assert.doesNotMatch(indexHTML, /data-tab="llm-panel"|data-tab="proxies-panel"/);
+  assert.doesNotMatch(adminJS, /automation-panel|notify-panel/);
+});
+
+test("account card grid is isolated from shared single-column resource lists", () => {
+  const css = fs.readFileSync(path.join(staticDir, "app.css"), "utf8");
+  assert.match(css, /\.accounts-list\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*minmax\(0, 1fr\)/);
+  assert.match(css, /#accounts-list\s*\{\s*grid-template-columns:\s*repeat\(3, minmax\(0, 1fr\)\)/);
+  assert.match(css, /@media \(max-width: 1023px\)\s*\{\s*#accounts-list\s*\{\s*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\)/);
+  assert.match(css, /#accounts-list \.account-actions--grid/);
+  assert.match(indexHTML, /id="llm-list" class="accounts-list"/);
+  assert.match(indexHTML, /id="proxies-list" class="accounts-list"/);
+  assert.match(indexHTML, /id="notify-list" class="accounts-list"/);
+});
+
+test("opening system settings loads models, proxies, and notification channels", async () => {
+  const tabs = ["accounts-panel", "system-panel", "traces-panel"].map((id) => {
+    const tab = makeNode("button");
+    tab.dataset.tab = id;
+    return tab;
+  });
+  const panels = tabs.map((tab) => Object.assign(makeNode("section"), { id: tab.dataset.tab }));
+  const nodes = new Map();
+  const getNode = (selector) => {
+    if (!nodes.has(selector)) nodes.set(selector, makeNode("div"));
+    return nodes.get(selector);
+  };
+  const requests = [];
+  const document = {
+    querySelector: getNode,
+    querySelectorAll(selector) {
+      if (selector === "[data-tab]") return tabs;
+      if (selector === ".tab-panel") return panels;
+      if (selector === "[data-add]") return [];
+      return [];
+    },
+    createElement: (tag) => makeNode(tag),
+  };
+  getNode("#traces-filter").addEventListener = () => {};
+  getNode("[data-close-image]").addEventListener = () => {};
+  vm.runInNewContext(adminJS, {
+    console, Date, Number, Boolean, Headers,
+    Event: class { constructor(type) { this.type = type; } },
+    sessionStorage: { getItem: () => "session-token" },
+    consoleDialogs: { rememberListFocus: () => () => {}, open() {}, busy: () => () => true, saveError() {}, confirmDelete: async () => true },
+    document,
+    window: { addEventListener() {}, dispatchEvent() {} },
+    fetch: async (url) => {
+      requests.push(url);
+      return { status: 200, ok: true, json: async () => ({ llm_providers: [], proxies: [], notify_channels: [] }) };
+    },
+  });
+  tabs[1].listeners.get("click")[0]();
+  for (let i = 0; i < 30; i += 1) await Promise.resolve();
+  assert.deepEqual(requests.sort(), ["/api/v1/llm-providers", "/api/v1/notify-channels", "/api/v1/proxies"].sort());
+  assert.deepEqual(panels.map((panel) => panel.hidden), [true, false, true]);
+  assert.deepEqual(tabs.map((tab) => tab.className.includes("active")), [false, true, false]);
+  assert.equal(tabs[1].getAttribute("aria-current"), "page");
+  assert.equal(tabs[0].getAttribute("aria-current"), null);
 });
 
 test("trace images load from the authenticated endpoint only after expansion", () => {

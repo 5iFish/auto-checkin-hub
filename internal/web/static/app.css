@@ -70,6 +70,9 @@ h1 { margin: 0; font-size: 17px; }
 .back-link { color: var(--green); font-size: 13px; text-underline-offset: 4px; }
 .lead { margin: 19px 0 0; color: var(--muted); font-size: 15px; line-height: 1.8; }
 .dashboard { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+.system-settings-panel > section, .system-settings-panel > article { margin-top: 22px; }
+.system-settings-panel > .section-heading { margin-bottom: 0; }
+.system-settings-panel .settings-section { margin-top: 30px; }
 .card { padding: 27px 29px 29px; border: 1px solid rgba(227, 234, 230, .88); border-radius: 17px; background: rgba(255, 255, 255, .86); box-shadow: var(--shadow); }
 .card-heading { display: flex; min-height: 47px; align-items: flex-start; justify-content: space-between; }
 .card-heading .eyebrow { margin-bottom: 6px; }
@@ -115,6 +118,18 @@ footer { display: flex; justify-content: space-between; gap: 12px; margin: 31px 
 .account-filters [data-filter=attention]:not(:disabled) { color: var(--danger); }
 .account-filters [data-filter=attention][aria-pressed=true] { border-color: #e6c9c3; }
 .accounts-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+#accounts-list { grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: start; }
+#accounts-list > * { min-width: 0; }
+#accounts-list .account-card--split { flex-direction: column; align-items: stretch; gap: 12px; min-width: 0; padding: 18px; }
+#accounts-list .account-main { width: 100%; }
+#accounts-list .account-card-heading { align-items: flex-start; }
+#accounts-list .account-title-group { flex: 1 1 100%; }
+#accounts-list .account-card-heading > .account-site-link { max-width: 100%; overflow-wrap: anywhere; }
+#accounts-list dl.account-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
+#accounts-list .account-facts dd { overflow-wrap: anywhere; }
+#accounts-list .account-actions--grid { flex: 0 0 auto; width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-top: 0; padding: 12px 0 0; border: 0; border-top: 1px solid #edf2ef; }
+#accounts-list .account-actions--grid .account-action-primary { grid-column: 1 / -1; }
+#accounts-list .account-actions--grid .button { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .account-card { padding: 20px 22px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); box-shadow: var(--shadow); }
 .account-card--split { display: flex; align-items: stretch; gap: 22px; }
 .account-main { flex: 1 1 auto; min-width: 0; }
@@ -400,6 +415,9 @@ summary { cursor: pointer; font-size: 13px; line-height: 1.8; }
   .stats-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .stats-grid { grid-template-columns: 1fr; }
 }
+@media (max-width: 1023px) {
+  #accounts-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 @media (max-width: 780px) {
   .account-card--split { flex-direction: column; align-items: stretch; gap: 12px; }
   .account-actions--grid, .account-actions--inline {
@@ -444,6 +462,7 @@ summary { cursor: pointer; font-size: 13px; line-height: 1.8; }
   .field :is(input, select, textarea) { font-size: 16px; }
   .settings-form { grid-template-columns: minmax(0, 1fr); }
   .account-card { padding: 16px; }
+  #accounts-list .account-card--split { padding: 12px; }
   .account-card h3 { font-size: 16px; }
   .account-title-group { flex: 1 1 100%; justify-content: space-between; }
   .resource-card .account-title-group { flex: 1 1 auto; }
@@ -457,10 +476,9 @@ summary { cursor: pointer; font-size: 13px; line-height: 1.8; }
   .model-preview { display: none; }
   .health-foot { flex-wrap: wrap; gap: 4px; }
   .health-source { order: 3; width: 100%; text-align: left; }
-  .account-actions--grid { grid-template-columns: 1.25fr 1fr 1fr 1fr 1fr; gap: 4px; }
-  .account-actions--grid .button { padding-inline: 1px; font-size: 12px; border-color: transparent; }
-  .account-actions--grid .button-quiet { background: transparent; }
-  .account-actions--grid .button:hover { border-color: transparent; }
+  #accounts-list .account-actions--grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
+  #accounts-list .account-actions--grid .button { min-height: 36px; padding-inline: 2px; font-size: 11px; border-color: transparent; }
+  #accounts-list .account-actions--grid .account-action-primary { grid-column: 1 / -1; }
   .stats-kpis { gap: 8px; }
   .kpi-tile { padding: 12px; }
   .kpi-tile:last-child { grid-column: 1 / -1; }
