@@ -104,6 +104,7 @@ func run(configPath string) error {
 			DataDir:         cfg.DataDir,
 			Binary:          os.Getenv("ACH_BROWSER_BIN"),
 			CDPURL:          os.Getenv("ACH_BROWSER_CDP_URL"),
+			Headful:         envBoolDefault("ACH_BROWSER_HEADFUL", false),
 			Stealth:         envBoolDefault("ACH_BROWSER_STEALTH", true),
 			AgentBrowserBin: os.Getenv("ACH_AGENT_BROWSER_BIN"),
 		}),

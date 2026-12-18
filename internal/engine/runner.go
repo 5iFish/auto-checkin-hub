@@ -105,6 +105,8 @@ type Runner struct {
 
 const manualVerificationMessage = "网站交互验证待人工处理，签到结果尚未确认"
 
+var browserJobSlot = make(chan struct{}, 1)
+
 func NewRunner(store *storage.Store, registry *provider.Registry, options RunnerOptions) *Runner {
 	sleep := options.Sleeper
 	if sleep == nil {
@@ -252,6 +254,38 @@ func (r *Runner) Close() {
 }
 
 func (r *Runner) execute(jobID string, account storage.Account, manual bool, createdAt time.Time) {
+	var attemptedPlan *time.Time
+	if !manual && account.PlannedAt != nil {
+		plan := *account.PlannedAt
+		attemptedPlan = &plan
+	}
+	ownsBrowserSlot := false
+	acquireBrowser := func(ctx context.Context) error {
+		if ownsBrowserSlot {
+			return nil
+		}
+		select {
+		case browserJobSlot <- struct{}{}:
+			ownsBrowserSlot = true
+			return ctx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	defer func() {
+		if ownsBrowserSlot {
+			<-browserJobSlot
+		}
+		if recover() != nil {
+			r.fail(jobID, account.ID, errors.New("check-in job panicked"), attemptedPlan)
+		}
+	}()
+	if account.CheckInMode == "browser_action" {
+		if err := acquireBrowser(r.life); err != nil {
+			r.fail(jobID, account.ID, err, attemptedPlan)
+			return
+		}
+	}
 	startedAt := createdAt.UTC()
 	if startedAt.IsZero() {
 		startedAt = r.now().UTC()
@@ -261,11 +295,6 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 	defer cancel()
 	if manual {
 		ctx = provider.ContextWithManualCheckIn(ctx)
-	}
-	var attemptedPlan *time.Time
-	if !manual && account.PlannedAt != nil {
-		plan := *account.PlannedAt
-		attemptedPlan = &plan
 	}
 	r.updateJob(jobID, func(j *Job) { j.Status = JobRunning; now := r.now().UTC(); j.StartedAt = &now })
 	if err := r.store.SetAccountStatus(ctx, account.ID, "running", ""); err != nil {
@@ -471,6 +500,10 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 			}
 			if r.solver == nil {
 				r.finishManualVerification(jobID, account, attemptedPlan, retry+1, challenge, lastCategory, false, wallStart)
+				return
+			}
+			if err := acquireBrowser(ctx); err != nil {
+				r.fail(jobID, account.ID, err, attemptedPlan)
 				return
 			}
 			solveStart := time.Now()
@@ -782,7 +815,7 @@ func (r *Runner) finish(id string, status JobStatus, message, errText string) {
 	}
 	r.mu.Unlock()
 	if completed != nil && callback != nil {
-		callback(r.life, *completed)
+		r.workers.Go(func() { callback(r.life, *completed) })
 	}
 }
 func cloneJob(j *Job) Job {

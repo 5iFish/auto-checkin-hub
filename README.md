@@ -44,7 +44,7 @@ go build -o auto-checkin-hub.exe ./cmd/server
 
 `Dockerfile` 提供双目标：
 
-- **full（默认）**：Alpine + 静态 Go 二进制 + Chromium + 中文字体；UID/GID `10001` 非 root。
+- **full（默认）**：Alpine + 静态 Go 二进制 + Chromium + 中文字体 + agent-browser + Xvfb；UID/GID `10001` 非 root。
 - **lite**：同一静态二进制，不带浏览器；适合 HTTP 签到或 `ACH_BROWSER_CDP_URL`。不要依赖自动下载浏览器。
 
 ```sh
@@ -58,6 +58,10 @@ docker compose logs --tail=100 hub
 ```
 
 默认仅发布到宿主机回环 `127.0.0.1:8080`，挂载 `./data:/app/data`，启用 init、512 MiB shared memory、健康检查和自动重启。公网访问必须放在 HTTPS 反向代理及访问控制之后。
+
+本地 Chromium 默认无头运行。要在 Linux 上启用有头模式，在 Compose 的 `.env` 设置 `ACH_IMAGE_TARGET=full`、`ACH_BROWSER_HEADFUL=true`，留空 `ACH_BROWSER_CDP_URL`，然后执行 `docker compose up -d --build hub`。Rod 通过 `xvfb-run -a` 启动 Chromium，不需要宿主机显示器。远程 CDP 的显示模式由远端控制。
+
+同一进程的定时与手动签到共用一个浏览器名额。`browser_action` 任务排队后开始计时，API 和登录签到可以并行，遇到需要浏览器的验证时才排队。获得名额后会保留到该任务结束，包含重试。
 
 ```sh
 # 单独构建两个目标
@@ -150,6 +154,7 @@ OAuth 只支持同一标签页授权流程；硬件密钥、新窗口、多步�
 | `schedule.jitter_minutes` | `ACH_SCHEDULE_JITTER_MINUTES` | `10` |
 | `schedule.timezone` | `ACH_SCHEDULE_TIMEZONE` | `Asia/Shanghai` |
 | 浏览器（仅环境变量） | `ACH_BROWSER_BIN` / `ACH_BROWSER_CDP_URL` | 自动探测本机浏览器 |
+| 本地有头模式（仅环境变量） | `ACH_BROWSER_HEADFUL` | `false` |
 | 截图保存（仅环境变量） | `ACH_BROWSER_SAVE_SCREENSHOTS` | `false` |
 
 控制台排程保存到 SQLite 并更新账号排程；既有持久账号排程优先于启动环境默认值。主密钥支持 32 字节原始值、64 位 hex 或 Base64；不要在已有数据库上更换，否则密文不可解密。

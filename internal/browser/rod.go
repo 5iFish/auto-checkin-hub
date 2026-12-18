@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -1175,6 +1176,9 @@ var chromeVersionPattern = regexp.MustCompile(`Chrome/(\d+)(\.\d+\.\d+\.\d+)?`)
 
 func buildLauncher(ctx context.Context, bin, userDataDir string, headful, stealthMode bool, proxyURL string) *launcher.Launcher {
 	l := launcher.New().Context(ctx).Bin(bin).UserDataDir(userDataDir).Headless(!headful).Leakless(false)
+	if headful && runtime.GOOS == "linux" {
+		l.XVFB("-a")
+	}
 	// 禁止低内存主机上 Chromium 后台下载 100MB+ 组件与无关网络请求，避免磁盘与 Swap 抖动，同时不影响 Stealth 指纹。
 	l.Set("disable-component-update")
 	l.Set("disable-background-networking")

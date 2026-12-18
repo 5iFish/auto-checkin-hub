@@ -5,13 +5,62 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-rod/rod/lib/launcher"
+	"github.com/go-rod/rod/lib/launcher/flags"
 	"github.com/go-rod/rod/lib/proto"
 )
+
+func TestBuildLauncherHeadful(t *testing.T) {
+	for _, headful := range []bool{false, true} {
+		launch := buildLauncher(t.Context(), "/usr/bin/chromium", t.TempDir(), headful, true, "")
+		if launch.Has(flags.Headless) == headful {
+			t.Fatalf("headful=%v, unexpected Chromium flags %v", headful, launch.FormatArgs())
+		}
+		wantXVFB := headful && runtime.GOOS == "linux"
+		if launch.Has(flags.XVFB) != wantXVFB || wantXVFB && launch.Get(flags.XVFB) != "-a" {
+			t.Fatalf("headful=%v, unexpected xvfb-run setting %q", headful, launch.Get(flags.XVFB))
+		}
+	}
+}
+
+func TestHeadfulChromiumUnderXVFB(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux")
+	}
+	for _, executable := range []string{"Xvfb", "xvfb-run"} {
+		if _, err := exec.LookPath(executable); err != nil {
+			t.Skip(err)
+		}
+	}
+	bin, found := launcher.LookPath()
+	if !found {
+		t.Skip("requires Chromium")
+	}
+	t.Setenv("DISPLAY", "")
+	t.Setenv("ACH_BROWSER_CDP_URL", "")
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	manager := NewManager(Config{DataDir: t.TempDir(), Binary: bin, Headful: true})
+	session, err := manager.Open(ctx, OpenOptions{ProfileKey: "headful", AllowedOrigins: []string{"https://example.org"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	version, err := (proto.BrowserGetVersion{}).Call(session.(*rodSession).browser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(version.UserAgent, "Headless") {
+		t.Fatalf("unexpected headless browser %s", version.UserAgent)
+	}
+	t.Logf("headful browser via xvfb-run: %s", version.UserAgent)
+}
 
 func TestBuildLauncherDisablesComponentDownloadsAndPreservesStealth(t *testing.T) {
 	l := buildLauncher(context.Background(), "/usr/bin/chromium", t.TempDir(), false, true, "")
