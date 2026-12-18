@@ -190,8 +190,8 @@ const inspectScript = `(goal) => {
  const bodyText=((document.body&&document.body.innerText)||'').trim().slice(0,1500);
  const lowerBody=bodyText.toLowerCase();
  const verifying=/正在验证|verifying|checking your browser/.test(lowerBody)||all('[aria-busy="true"],.ctp-spinner,.challenge-spinner').some(visible);
- const failed=/验证失败|故障排除|verification failed|challenge failed/.test(lowerBody);
- const challengePhase=failed?'failed':verifying?'verifying':(challenge?'ready':'');
+ const failed=/验证失败|verification failed|challenge failed/.test(lowerBody);
+ const challengePhase=verifying?'verifying':failed?'failed':(challenge?'ready':'');
  return {URL:location.href,Ready:document.readyState!=='loading',Challenge:!!challenge,ChallengePhase:challengePhase,LoginRequired:!!login,TOTPRequired:!!otp,SubmitLocked:!!submitLocked,Completed:!!has(goal.SuccessSelector),Token:token,Title:document.title||'',BodySnippet:bodyText};
 }`
 

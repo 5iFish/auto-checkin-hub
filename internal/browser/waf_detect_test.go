@@ -193,6 +193,46 @@ func TestHiddenTurnstileResponseIsDetectedAsChallenge(t *testing.T) {
 	}
 }
 
+func TestTurnstileChallengePhaseUsesVisibleDOMText(t *testing.T) {
+	bin, found := launcher.LookPath()
+	if !found {
+		t.Skip("没有系统 Chrome/Chromium/Edge")
+	}
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		message := "正在验证… 卡住? 故障排除"
+		if r.URL.Path == "/failed" {
+			message = "验证失败 故障排除"
+		}
+		fmt.Fprintf(w, `<!doctype html><html><body><div class="cf-turnstile"><div class="challenge-spinner"></div></div><p>%s</p></body></html>`, message)
+	}))
+	defer site.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	manager := NewManager(Config{DataDir: t.TempDir(), Binary: bin})
+	session, err := manager.Open(ctx, OpenOptions{ProfileKey: "turnstile-phase", AllowedOrigins: []string{site.URL}, Goal: Goal{Kind: "turnstile"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	for _, test := range []struct {
+		path string
+		want string
+	}{{path: "/verifying", want: "verifying"}, {path: "/failed", want: "failed"}} {
+		if err := session.Navigate(ctx, site.URL+test.path); err != nil {
+			t.Fatal(err)
+		}
+		state, err := session.Observe(ctx, Goal{Kind: "turnstile"})
+		if err != nil {
+			t.Fatalf("observe %s: %v", test.path, err)
+		}
+		if !state.Challenge || state.ChallengePhase != test.want {
+			t.Errorf("body text for %s: Challenge=%v phase=%q, want Challenge=true phase=%q", test.path, state.Challenge, state.ChallengePhase, test.want)
+		}
+	}
+}
+
 // Turnstile 已写入一次性 Token 后不得继续判定为挑战，否则会一直等人工。
 func TestFilledTurnstileResponseIsNotChallenge(t *testing.T) {
 	bin, found := launcher.LookPath()
