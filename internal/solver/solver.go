@@ -734,7 +734,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			}
 			return s.collectChallengeCleared(ctx, session, request, a, state)
 		}
-		if challengeAware && state.Challenge && isSecurityChallengeGoal(a.Goal.Kind) {
+		if challengeAware && state.Challenge {
 			if state.ChallengePhase == "failed" {
 				challengeActionPending = false
 				challengeWait = 0
@@ -1038,7 +1038,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				execErrCategory = "exec_error"
 			}
 		}
-		if challengeAware && isSecurityChallengeGoal(a.Goal.Kind) && state.Challenge &&
+		if challengeAware && state.Challenge &&
 			(decision.Action == llm.ActionClick || decision.Action == llm.ActionClickRef || decision.Action == llm.ActionDrag || decision.Action == llm.ActionPress) && err == nil {
 			challengeActionPending = true
 			challengeWait = 0
