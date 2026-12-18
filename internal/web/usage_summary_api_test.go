@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -26,13 +27,21 @@ func TestUsageSummaryAPIEndpointsAuthCacheAndRefresh(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/status":
 			fmt.Fprint(w, wireEnvelope(map[string]any{"quota_per_unit": 500000}))
+		case "/api/user/self":
+			fmt.Fprint(w, wireEnvelope(map[string]any{"id": 42, "username": "scheduled-user", "quota": 1200000, "used_quota": 200000}))
+		case "/api/user/models":
+			fmt.Fprint(w, wireEnvelope([]string{"scheduled-model"}))
 		case "/api/log/self":
 			siteCalls++
+			logType := 2
+			if r.URL.Query().Get("type") != "" {
+				_, _ = fmt.Sscanf(r.URL.Query().Get("type"), "%d", &logType)
+			}
 			fmt.Fprint(w, wireEnvelope(map[string]any{
 				"items": []any{
 					map[string]any{
 						"model_name": "gpt-4o", "prompt_tokens": 800, "completion_tokens": 200,
-						"quota": 250000, "created_at": now.Add(-15 * time.Minute).Unix(),
+						"quota": 250000, "created_at": now.Add(-15 * time.Minute).Unix(), "type": logType,
 						"other": `{"cache_tokens":200}`,
 					},
 				},
@@ -146,5 +155,27 @@ func TestUsageSummaryAPIEndpointsAuthCacheAndRefresh(t *testing.T) {
 	_ = json.Unmarshal(res3.Body.Bytes(), &s3)
 	if s3.FromCache || siteCalls <= callsAfterFirst {
 		t.Fatalf("expected live refresh: from_cache=%v siteCalls=%d/%d", s3.FromCache, siteCalls, callsAfterFirst)
+	}
+
+	if err := store.ClearUsageSummaryCache(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.SyncScheduledData(context.Background(), 15*time.Second); err != nil {
+		t.Fatalf("scheduled backend sync failed: %v", err)
+	}
+	scheduledSiteCalls := siteCalls
+	accountsResponse := doRequest(handler, http.MethodGet, "/api/v1/accounts", login.Token, nil)
+	if accountsResponse.Code != http.StatusOK || !strings.Contains(accountsResponse.Body.String(), `"username":"scheduled-user"`) || !strings.Contains(accountsResponse.Body.String(), `"scheduled-model"`) || !strings.Contains(accountsResponse.Body.String(), `"usage_stats"`) {
+		t.Fatalf("GET accounts did not serve scheduled account cache: %d %s", accountsResponse.Code, accountsResponse.Body.String())
+	}
+	for _, window := range []string{"24h", "7d", "30d"} {
+		response := doRequest(handler, http.MethodGet, "/api/v1/usage/summary?window="+window, login.Token, nil)
+		var summary provider.UsageSummary
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &summary) != nil || !summary.FromCache {
+			t.Fatalf("GET %s summary did not serve scheduled cache: %d %s", window, response.Code, response.Body.String())
+		}
+	}
+	if siteCalls != scheduledSiteCalls {
+		t.Fatalf("GET served summary cache but still hit upstream: siteCalls=%d after scheduled sync=%d", siteCalls, scheduledSiteCalls)
 	}
 }

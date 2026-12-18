@@ -111,13 +111,14 @@ function makeNode(tag) {
   return node;
 }
 
-async function runScenario(name, fetchHandler) {
+async function runScenario(name, fetchHandler, options = {}) {
   const nodes = new Map();
   const getNode = (sel) => {
     if (!nodes.has(sel)) nodes.set(sel, makeNode("div"));
     return nodes.get(sel);
   };
   const timers = [];
+  let beforeUnloadHandler = null;
   let nextTimerId = 1;
   const intervals = new Map();
 
@@ -145,14 +146,14 @@ async function runScenario(name, fetchHandler) {
     },
     window: null,
     fetch: (path, opts) => path === "/api/v1/preferences"
-      ? { ok: true, status: 200, json: async () => ({ retain_redacted_screenshots: false, auto_refresh_seconds: 0 }) }
+      ? { ok: true, status: 200, json: async () => ({ retain_redacted_screenshots: false, auto_refresh_seconds: options.autoRefreshSeconds || 0 }) }
       : fetchHandler(path, opts, { timers, ctx }),
   };
   ctx.window = {
     innerWidth: 1280,
     innerHeight: 800,
     confirm: () => true,
-    addEventListener() {},
+    addEventListener(type, fn) { if (type === "beforeunload") beforeUnloadHandler = fn; },
     dispatchEvent() {},
     setTimeout(fn, delay) {
       const id = nextTimerId++;
@@ -192,7 +193,7 @@ async function runScenario(name, fetchHandler) {
     return timer;
   };
   await flushMicrotasks();
-  return { getNode, timers, intervals, storage, flushMicrotasks, runNextTimer };
+  return { getNode, timers, intervals, storage, flushMicrotasks, runNextTimer, runBeforeUnload: () => beforeUnloadHandler?.() };
 }
 
 (async () => {
@@ -498,7 +499,8 @@ async function runScenario(name, fetchHandler) {
   // must never clear a newly issued session token or overwrite new session messages.
   let resolveOldCheckin401;
   let resolveOldRefresh401;
-  const s8 = await runScenario("stale-401-dashboard-checkin-refresh", (path) => {
+  let accountRefreshMethod = "";
+  const s8 = await runScenario("stale-401-dashboard-checkin-refresh", (path, opts) => {
     if (path === "/api/v1/health") return ok({ status: "ok" });
     if (path === "/api/v1/settings") return ok({ checkin_at: "09:00", jitter_minutes: 0, timezone: "UTC" });
     if (path === "/api/v1/system/info") return ok({ version: "test", providers: [], browser: {} });
@@ -509,7 +511,7 @@ async function runScenario(name, fetchHandler) {
     }
     if (path === "/api/v1/jobs") return ok({ jobs: [] });
     if (path === "/api/v1/accounts/5/checkin") return new Promise((resolve) => { resolveOldCheckin401 = resolve; });
-    if (path === "/api/v1/accounts/5/refresh") return new Promise((resolve) => { resolveOldRefresh401 = resolve; });
+    if (path === "/api/v1/accounts/5/refresh") { accountRefreshMethod = opts.method; return new Promise((resolve) => { resolveOldRefresh401 = resolve; }); }
     return ok({});
   });
   const collectButtons = (root) => {
@@ -529,6 +531,7 @@ async function runScenario(name, fetchHandler) {
   checkinBtn.click();
   refreshBtn.click();
   await s8.flushMicrotasks();
+  assert.strictEqual(accountRefreshMethod, "POST", "manual account refresh button must force upstream refresh");
   // Simulate token rotation / re-login.
   s8.getNode("#logout").click();
   s8.storage.set("ach-session", "relogin-token-2");
@@ -568,6 +571,48 @@ async function runScenario(name, fetchHandler) {
   rejectOldStats(new Error("old stats 500"));
   await s10.flushMicrotasks();
   assert.strictEqual(s10.getNode("#stats-meta").textContent, "fresh-stats-meta", "stale non-401 usage summary error overwrote fresh stats meta");
+
+  // Scenario 11: the browser timer reads backend caches; only the manual button forces upstream refresh.
+  let summaryGets = 0, summaryRefreshes = 0, summaryRefreshMethod = "", accountGets = 0;
+  const s11 = await runScenario("backend-cache-auto-refresh", (path, opts) => {
+    if (path === "/api/v1/health") return ok({ status: "ok" });
+    if (path === "/api/v1/settings") return ok({ checkin_at: "09:00", jitter_minutes: 0, timezone: "UTC" });
+    if (path === "/api/v1/system/info") return ok({ version: "test", providers: [], browser: {} });
+    if (path === "/api/v1/proxies") return ok({ proxies: [] });
+    if (path === "/api/v1/usage/summary/refresh?window=7d") { summaryRefreshes++; summaryRefreshMethod = opts.method; return ok({ totals: {}, accounts: [], models: [], series: [] }); }
+    if (path.startsWith("/api/v1/usage/summary?")) { summaryGets++; return ok({ totals: {}, accounts: [], models: [], series: [] }); }
+    if (path === "/api/v1/accounts") { accountGets++; return ok({ accounts: [] }); }
+    if (path === "/api/v1/jobs") return ok({ jobs: [] });
+    return ok({});
+  }, { autoRefreshSeconds: 15 });
+  const dashboardTimer = [...s11.intervals.values()].find((timer) => timer.delay === 15000);
+  assert.ok(dashboardTimer, "saved interval should start the dashboard cache timer");
+  const initialSummaryGets = summaryGets, initialAccountGets = accountGets;
+  dashboardTimer.fn();
+  await s11.flushMicrotasks();
+  assert.ok(summaryGets > initialSummaryGets, "automatic timer must GET cached usage summary");
+  assert.ok(accountGets > initialAccountGets, "automatic timer must GET updated account caches");
+  assert.strictEqual(summaryRefreshes, 0, "automatic timer must not force summary refresh");
+  s11.getNode("#stats-refresh").click();
+  await s11.flushMicrotasks();
+  assert.strictEqual(summaryRefreshes, 1, "manual refresh button must force upstream summary refresh");
+  assert.strictEqual(summaryRefreshMethod, "POST", "manual summary refresh button must POST");
+  s11.getNode("#logout").click();
+  assert.strictEqual(s11.intervals.size, 0, "logout must clear backend cache timer");
+
+  const s12 = await runScenario("cache-timer-unload-cleanup", (path) => {
+    if (path === "/api/v1/health") return ok({ status: "ok" });
+    if (path === "/api/v1/settings") return ok({ checkin_at: "09:00", jitter_minutes: 0, timezone: "UTC" });
+    if (path === "/api/v1/system/info") return ok({ version: "test", providers: [], browser: {} });
+    if (path === "/api/v1/proxies") return ok({ proxies: [] });
+    if (path.startsWith("/api/v1/usage/summary")) return ok({ totals: {}, accounts: [], models: [], series: [] });
+    if (path === "/api/v1/accounts") return ok({ accounts: [] });
+    if (path === "/api/v1/jobs") return ok({ jobs: [] });
+    return ok({});
+  }, { autoRefreshSeconds: 30 });
+  assert.strictEqual(s12.intervals.size, 1, "dashboard cache timer should be active before unload");
+  s12.runBeforeUnload();
+  assert.strictEqual(s12.intervals.size, 0, "page unload must clear dashboard cache timer");
   console.log("FRONTEND_POLLING_TESTS_OK");
 })().catch((err) => {
   console.error(err);

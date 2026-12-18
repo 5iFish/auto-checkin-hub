@@ -1075,6 +1075,7 @@
     if (reqToken !== undefined && reqToken !== sessionToken()) return true;
     authEpoch += 1;
     stopPolling(true);
+    clearDashboardRefreshTimer();
     sessionStorage.removeItem(tokenKey);
     document.querySelectorAll("dialog[open]:not(#login-dialog)").forEach(node => node.close());
     displayLogin("登录已失效，请重新验证。");
@@ -1356,27 +1357,18 @@
     else { select.value = "custom"; custom.hidden = false; custom.value = String(seconds); }
   }
   function resetDashboardRefreshTimer() {
-    if (dashboardRefreshTimer) window.clearInterval(dashboardRefreshTimer);
-    dashboardRefreshTimer = null;
+    clearDashboardRefreshTimer();
     if (refreshIntervalSeconds > 0 && sessionToken()) {
       dashboardRefreshTimer = window.setInterval(async () => {
         if (dashboardRefreshInFlight || !sessionToken() || document.hidden) return;
         dashboardRefreshInFlight = true;
-        try { await Promise.all([loadUsageSummary(true), refreshCheckinOverview()]); } finally { dashboardRefreshInFlight = false; }
+        try { await Promise.all([loadUsageSummary(false), loadAccounts()]); } finally { dashboardRefreshInFlight = false; }
       }, refreshIntervalSeconds * 1000);
     }
   }
-  async function refreshCheckinOverview() {
-    const epoch = authEpoch;
-    const token = sessionToken();
-    try {
-      const result = await api("/api/v1/accounts");
-      if (epoch !== authEpoch || token !== sessionToken()) return;
-      renderCheckinOverview(result.accounts || []);
-    } catch (error) {
-      if (setAuthError(error, epoch, token)) return;
-      if (epoch === authEpoch && token === sessionToken()) document.querySelector("#checkin-overview-meta").textContent = `签到统计更新失败：${error.message}`;
-    }
+  function clearDashboardRefreshTimer() {
+    if (dashboardRefreshTimer !== null) window.clearInterval(dashboardRefreshTimer);
+    dashboardRefreshTimer = null;
   }
   async function saveDashboardPreferences(patch) {
     return api("/api/v1/preferences", { method: "PUT", body: JSON.stringify({ retain_redacted_screenshots: document.querySelector("#retain-audit-screenshots").checked, auto_refresh_seconds: refreshIntervalSeconds, ...patch }) });
@@ -1816,7 +1808,7 @@
     finally { toggle.disabled = false; }
   });
 
-  logoutButton.addEventListener("click", () => { authEpoch += 1; stopPolling(true); sessionStorage.removeItem(tokenKey); window.dispatchEvent(new Event('ach:expired')); displayLogin(); });
+  logoutButton.addEventListener("click", () => { authEpoch += 1; stopPolling(true); clearDashboardRefreshTimer(); sessionStorage.removeItem(tokenKey); window.dispatchEvent(new Event('ach:expired')); displayLogin(); });
   window.addEventListener('ach:expired', () => { setAuthError({ status: 401 }); });
   window.addEventListener('ach:proxies-updated', () => {
     const epoch = authEpoch;
@@ -1827,7 +1819,7 @@
       proxies = res.proxies || [];
     }).catch(() => {});
   });
-  window.addEventListener('beforeunload', () => { stopPolling(false); if (dashboardRefreshTimer) window.clearInterval(dashboardRefreshTimer); });
+  window.addEventListener('beforeunload', () => { stopPolling(false); clearDashboardRefreshTimer(); });
 
   refreshHealth();
   if (sessionToken()) loadDashboard();

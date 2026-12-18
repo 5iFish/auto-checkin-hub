@@ -156,6 +156,15 @@ func run(configPath string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	usageSyncDone := make(chan struct{})
+	go func() {
+		defer close(usageSyncDone)
+		accounts.RunScheduledSync(ctx)
+	}()
+	defer func() {
+		stop()
+		<-usageSyncDone
+	}()
 	go func() {
 		cleanup := func() {
 			if count, err := store.CleanupChallengeTraces(ctx, time.Now().UTC()); err != nil {

@@ -135,7 +135,7 @@ func (s *Service) UsageSummary(ctx context.Context, window string, forceRefresh 
 		err     error
 	}
 	results := make([]accountResult, len(accounts))
-	sem := make(chan struct{}, 4)
+	sem := make(chan struct{}, 2)
 	var wg sync.WaitGroup
 	for i, acc := range accounts {
 		wg.Add(1)

@@ -65,6 +65,8 @@ type Service struct {
 	challengeSolver provider.ChallengeSolver
 	mu              sync.RWMutex
 	defaultSchedule config.ScheduleConfig
+	syncLogMu       sync.Mutex
+	syncFailureLogs map[string]time.Time
 }
 
 func NewService(store *storage.Store, registry *provider.Registry, runner *engine.Runner, scheduler *engine.Scheduler, defaults ...config.ScheduleConfig) *Service {
@@ -271,6 +273,10 @@ func (s *Service) Jobs() []engine.Job {
 }
 
 func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultErr error) {
+	return s.refresh(ctx, id, s.challengeSolver, true)
+}
+
+func (s *Service) refresh(ctx context.Context, id int64, challengeSolver provider.ChallengeSolver, logWarnings bool) (result Cache, resultErr error) {
 	account, err := s.store.GetAccount(ctx, id)
 	if err != nil {
 		return Cache{}, err
@@ -300,14 +306,20 @@ func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultEr
 	credentials["checkin_mode"] = []byte(account.CheckInMode)
 	// 即使后续用量接口失败，已轮换的双 Token 也必须通过 CAS 落库。
 	defer func() {
-		if err := snapshot.Flush(ctx); err != nil {
+		flushCtx := ctx
+		cancel := func() {}
+		if ctx.Err() != nil {
+			flushCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		}
+		defer cancel()
+		if err := snapshot.Flush(flushCtx); err != nil {
 			result = Cache{}
 			resultErr = fmt.Errorf("persist refreshed credentials: %w", err)
 		}
 	}()
 	session := provider.Session{Account: provider.SiteAccount{ID: id, Name: account.Name, SiteType: provider.SiteType(account.SiteType), BaseURL: account.BaseURL, Timezone: account.Timezone}, Credentials: credentials}
 	if refresher, ok := p.(provider.Refresher); ok && len(credentials["refresh_cookie"]) > 0 {
-		updated, refreshErr := runWithChallenge(ctx, session, snapshot, s.challengeSolver, func(callCtx context.Context) (provider.Credentials, error) {
+		updated, refreshErr := runWithChallenge(ctx, session, snapshot, challengeSolver, func(callCtx context.Context) (provider.Credentials, error) {
 			return refresher.Refresh(callCtx, session)
 		})
 		if refreshErr != nil {
@@ -317,7 +329,7 @@ func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultEr
 			credentials[name] = append([]byte(nil), value...)
 		}
 	}
-	profile, err := runWithChallenge(ctx, session, snapshot, s.challengeSolver, func(callCtx context.Context) (provider.AccountProfile, error) {
+	profile, err := runWithChallenge(ctx, session, snapshot, challengeSolver, func(callCtx context.Context) (provider.AccountProfile, error) {
 		return p.GetProfile(callCtx, session)
 	})
 	if err != nil {
@@ -334,7 +346,7 @@ func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultEr
 			profile.Balance = strconv.FormatFloat(float64(profile.Quota)/float64(perUnit), 'f', 2, 64)
 		}
 	}
-	usage, err := runWithChallenge(ctx, session, snapshot, s.challengeSolver, func(callCtx context.Context) (provider.UsageSnapshot, error) {
+	usage, err := runWithChallenge(ctx, session, snapshot, challengeSolver, func(callCtx context.Context) (provider.UsageSnapshot, error) {
 		return p.GetUsage(callCtx, session)
 	})
 	if err != nil {
@@ -344,7 +356,7 @@ func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultEr
 	_, hasExisting, _ := s.store.GetUsageCache(ctx, id, &existing)
 	cache := Cache{Profile: &profile, Usage: &usage, RefreshedAt: time.Now().UTC()}
 	if statsProvider, ok := p.(provider.UsageStatsProvider); ok {
-		stats, err := runWithChallenge(ctx, session, snapshot, s.challengeSolver, func(callCtx context.Context) (provider.UsageStats, error) {
+		stats, err := runWithChallenge(ctx, session, snapshot, challengeSolver, func(callCtx context.Context) (provider.UsageStats, error) {
 			return statsProvider.GetUsageStats(callCtx, session)
 		})
 		if err == nil {
@@ -357,11 +369,13 @@ func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultEr
 			}
 			warn := "usage_stats refresh failed: " + safeUsageError(err)
 			cache.Warnings = append(cache.Warnings, warn)
-			log.Printf("account %d partial refresh warning: %s", id, warn)
+			if logWarnings {
+				log.Printf("account %d partial refresh warning: %s", id, warn)
+			}
 		}
 	}
 	if modelsProvider, ok := p.(provider.ModelProvider); ok {
-		models, err := runWithChallenge(ctx, session, snapshot, s.challengeSolver, func(callCtx context.Context) ([]string, error) {
+		models, err := runWithChallenge(ctx, session, snapshot, challengeSolver, func(callCtx context.Context) ([]string, error) {
 			return modelsProvider.GetModels(callCtx, session)
 		})
 		if err == nil {
@@ -374,7 +388,9 @@ func (s *Service) Refresh(ctx context.Context, id int64) (result Cache, resultEr
 			}
 			warn := "models refresh failed: " + safeUsageError(err)
 			cache.Warnings = append(cache.Warnings, warn)
-			log.Printf("account %d partial refresh warning: %s", id, warn)
+			if logWarnings {
+				log.Printf("account %d partial refresh warning: %s", id, warn)
+			}
 		}
 	}
 	persisted := cache
