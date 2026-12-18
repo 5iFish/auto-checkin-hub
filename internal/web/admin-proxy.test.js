@@ -222,7 +222,10 @@ test("account card grid is isolated from shared single-column resource lists", (
   assert.match(css, /\.accounts-list\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*minmax\(0, 1fr\)/);
   assert.match(css, /#accounts-list\s*\{\s*grid-template-columns:\s*repeat\(3, minmax\(0, 1fr\)\)/);
   assert.match(css, /@media \(max-width: 1023px\)\s*\{\s*#accounts-list\s*\{\s*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\)/);
+  assert.match(css, /#accounts-list > :not\(\.account-card\)\s*\{\s*grid-column:\s*1 \/ -1;/);
   assert.match(css, /#accounts-list \.account-actions--grid/);
+  assert.match(css, /@media \(max-width: 580px\)[\s\S]*?\.resource-card \.account-actions--grid, \.resource-card \.account-actions--inline\s*\{[\s\S]*?grid-template-columns:\s*repeat\(5, minmax\(0, 1fr\)\)/);
+  assert.match(css, /@media \(max-width: 580px\)[\s\S]*?#accounts-list \.account-actions--grid\s*\{\s*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\)/);
   assert.match(indexHTML, /id="llm-list" class="accounts-list"/);
   assert.match(indexHTML, /id="proxies-list" class="accounts-list"/);
   assert.match(indexHTML, /id="notify-list" class="accounts-list"/);
