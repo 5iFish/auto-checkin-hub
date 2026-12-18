@@ -81,6 +81,8 @@ type Options struct {
 const (
 	defaultTimeout               = 5 * time.Minute
 	defaultTurnstileWaitSteps    = 12
+	defaultChallengeWaitTimeout  = 75 * time.Second
+	challengeWaitIncrement       = 2 * time.Second
 	browserActionSettleChecks    = 3
 	postLoginWaitChecks          = 5
 	maxConsecutiveVLMFailures    = 3
@@ -685,6 +687,8 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	consecutiveUnverifiedDone := 0
 	serverErrRetries := 0
 	var lastVLMError *ClassifiedError
+	var challengeActionPending bool
+	var challengeWait time.Duration
 	var beforeDOM *browser.DOMSnapshot
 	actionExecuted := false
 	domAction := false
@@ -729,6 +733,29 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				return Result{}, err
 			}
 			return s.collectChallengeCleared(ctx, session, request, a, state)
+		}
+		if challengeAware && state.Challenge && isSecurityChallengeGoal(a.Goal.Kind) {
+			if state.ChallengePhase == "failed" {
+				challengeActionPending = false
+				challengeWait = 0
+				if err := s.options.Sleep(ctx, s.options.PollInterval*time.Duration(step)); err != nil {
+					return Result{}, err
+				}
+			} else if state.ChallengePhase == "verifying" || challengeActionPending {
+				if challengeWait >= defaultChallengeWaitTimeout {
+					return Result{}, manualVerification(step, "challenge_wait_timeout")
+				}
+				wait := challengeWaitIncrement
+				if remaining := defaultChallengeWaitTimeout - challengeWait; wait > remaining {
+					wait = remaining
+				}
+				if err := s.options.Sleep(ctx, wait); err != nil {
+					return Result{}, err
+				}
+				challengeWait += wait
+				step--
+				continue
+			}
 		}
 		if state.DocumentStatus >= 500 {
 			serverErrRetries++
@@ -1010,6 +1037,11 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			} else {
 				execErrCategory = "exec_error"
 			}
+		}
+		if challengeAware && isSecurityChallengeGoal(a.Goal.Kind) && state.Challenge &&
+			(decision.Action == llm.ActionClick || decision.Action == llm.ActionClickRef || decision.Action == llm.ActionDrag || decision.Action == llm.ActionPress) && err == nil {
+			challengeActionPending = true
+			challengeWait = 0
 		}
 		log.Printf("solver step account=%d round=%d step=%d model=%s action=%s status=%s snap_ms=%d vlm_ms=%d exec_ms=%d category=%s", a.AccountID, round, step, model, decision.Action, status, snapDuration.Milliseconds(), vlmDuration.Milliseconds(), execDuration.Milliseconds(), execErrCategory)
 		stepExtra := map[string]any{"engine": engineName}

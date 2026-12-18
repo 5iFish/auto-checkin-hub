@@ -80,6 +80,103 @@ func (v fixedVision) Decide(context.Context, llm.DecisionRequest) (llm.Decision,
 	return v.decision, "fixed", v.err
 }
 
+func TestTurnstileWaitsForVerificationWithoutRepeatingClick(t *testing.T) {
+	access := baseAccess(0, "turnstile")
+	access.CredentialValues = map[string][]byte{"challenge_auto_verify": []byte("true")}
+	var observations int
+	session := &fakeSession{observe: func(*fakeSession) browser.State {
+		observations++
+		if observations < 5 {
+			return browser.State{URL: "https://site.test/", Ready: true, DocumentStatus: 200, Challenge: true, ChallengePhase: "verifying"}
+		}
+		return browser.State{URL: "https://site.test/", Ready: true, PageObserved: true, DocumentStatus: 200}
+	}}
+	var slept time.Duration
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, fixedVision{decision: llm.Decision{Action: llm.ActionClick, X: 100, Y: 100}}, nil, access, func(o *Options) {
+		o.MaxSteps = 1
+		o.TurnstilePassiveChecks = 1
+		o.Sleep = func(_ context.Context, d time.Duration) error { slept += d; return nil }
+	})
+	if _, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test/", Type: provider.ChallengeTurnstile}); err != nil {
+		t.Fatal(err)
+	}
+	if len(session.actions) != 0 || slept < challengeWaitIncrement*3 {
+		t.Fatalf("verifying challenge should settle without extra actions, actions=%v slept=%s", session.actions, slept)
+	}
+}
+
+func TestTurnstileClickWaitsAndRetriesAfterExplicitFailure(t *testing.T) {
+	access := baseAccess(0, "turnstile")
+	access.CredentialValues = map[string][]byte{"challenge_auto_verify": []byte("true")}
+	states := []browser.State{
+		{URL: "https://site.test/", Ready: true, DocumentStatus: 200, Challenge: true, ChallengePhase: "ready"},
+		{URL: "https://site.test/", Ready: true, DocumentStatus: 200, Challenge: true, ChallengePhase: "ready"},
+		{URL: "https://site.test/", Ready: true, DocumentStatus: 200, Challenge: true, ChallengePhase: "verifying"},
+		{URL: "https://site.test/", Ready: true, DocumentStatus: 200, Challenge: true, ChallengePhase: "failed"},
+		{URL: "https://site.test/", Ready: true, DocumentStatus: 200, Challenge: true, ChallengePhase: "ready"},
+		{URL: "https://site.test/", Ready: true, PageObserved: true, DocumentStatus: 200},
+	}
+	var observations int
+	session := &fakeSession{observe: func(*fakeSession) browser.State {
+		index := observations
+		observations++
+		if index >= len(states) {
+			return states[len(states)-1]
+		}
+		return states[index]
+	}}
+	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+		return llm.Decision{Action: llm.ActionClick, X: 100, Y: 100}, "fixed", nil
+	}}
+	var slept time.Duration
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, vision, nil, access, func(o *Options) {
+		o.MaxSteps = 3
+		o.TurnstilePassiveChecks = 1
+		o.Sleep = func(_ context.Context, d time.Duration) error { slept += d; return nil }
+	})
+	if _, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test/", Type: provider.ChallengeTurnstile}); err != nil {
+		t.Fatal(err)
+	}
+	if len(session.actions) != 2 || vision.calls != 2 || slept < challengeWaitIncrement {
+		t.Fatalf("expected one click per ready attempt and failure backoff, actions=%d model_calls=%d slept=%s", len(session.actions), vision.calls, slept)
+	}
+}
+
+func TestTurnstileInProgressWaitHasBoundedTotal(t *testing.T) {
+	access := baseAccess(0, "turnstile")
+	access.CredentialValues = map[string][]byte{"challenge_auto_verify": []byte("true")}
+	session := &fakeSession{state: browser.State{URL: "https://site.test/", Ready: true, DocumentStatus: 200, Challenge: true, ChallengePhase: "verifying"}}
+	var slept time.Duration
+	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+		return llm.Decision{Action: llm.ActionWait, WaitMS: 1000}, "fixed", nil
+	}}
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, vision, nil, access, func(o *Options) {
+		o.MaxSteps = 1
+		o.TurnstilePassiveChecks = 1
+		o.Sleep = func(_ context.Context, d time.Duration) error { slept += d; return nil }
+	})
+	_, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test/", Type: provider.ChallengeTurnstile})
+	if !errors.Is(err, provider.ErrManualVerificationRequired) || slept < defaultChallengeWaitTimeout || slept > defaultChallengeWaitTimeout+time.Second || vision.calls != 0 {
+		t.Fatalf("challenge wait should time out at its cap, err=%v slept=%s model_calls=%d", err, slept, vision.calls)
+	}
+}
+
+func TestBrowserActionDoesNotUseTurnstileWaitPath(t *testing.T) {
+	access := baseAccess(0, "browser_action")
+	session := &fakeSession{state: browser.State{URL: "https://site.test/", Ready: true, PageObserved: true, DocumentStatus: 200}}
+	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
+		return llm.Decision{Action: llm.ActionFailed}, "fixed", nil
+	}}
+	var slept time.Duration
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, vision, nil, access, func(o *Options) {
+		o.Sleep = func(_ context.Context, d time.Duration) error { slept += d; return nil }
+	})
+	_, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test/"})
+	if err == nil || vision.calls != 1 || slept >= challengeWaitIncrement {
+		t.Fatalf("ordinary browser_action should retain its regular VLM flow, err=%v model_calls=%d slept=%s", err, vision.calls, slept)
+	}
+}
+
 func TestRetryTransientStepAndTerminalPaths(t *testing.T) {
 	for _, mode := range []string{"observe", "snapshot", "cookies", "navigate", "invalid", "failed", "model", "missing", "execute"} {
 		t.Run(mode, func(t *testing.T) {
