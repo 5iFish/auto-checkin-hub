@@ -109,6 +109,8 @@ Chromium 沙箱默认开启。宿主机须支持非特权 user namespace；若�
 
 `ACH_BROWSER_BIN` 指定浏览器路径；`ACH_BROWSER_CDP_URL` 支持 HTTP discovery 或 WebSocket。Profile 位于 `data_dir/profiles/<账号身份哈希>`，每账号隔离；远端 CDP 使用独立 BrowserContext，带域 Cookie 由 Vault 恢复，不接管远端默认 Profile。
 
+本地 Chromium Profile 在此目录持续保存浏览器管理的 Cookie、localStorage、IndexedDB 与站点状态；请持久化并限制 `data_dir`，不要在账号间复制 Profile。关闭本地浏览器时会等待 Chromium 退出并释放 Profile 锁，再释放该账号的会话名额；正常容器重启后同一账号会复用原 Profile。浏览器保留 Chromium 原生 UA、Client Hints、平台、语言、时区及图形/音频实现，不按每次签到生成随机指纹；自动化标记仅通过移除 `enable-automation` 默认开关并禁用 `AutomationControlled` Blink feature 处理。站点仍可因 Cookie 到期、出口 IP 或其自身策略要求重新验证。
+
 登录控件有常用自动选择器，可通过账号 `credentials` 配置 `login_username_selector`、`login_password_selector`、`login_otp_selector`、`login_submit_selector`、`challenge_success_selector`、`challenge_selector`、`challenge_token_selector`。若 SPA 将访问 Token 放在 localStorage，可设置 **`browser_token_storage_key`**，只在本站确认成功后读取这个键并 CAS 保存到 `access_token`；没有配置不会猜测或枚举存储。标准 Turnstile 使用 `input[name="cf-turnstile-response"]`；一次性 Token 仅用于当前重试。
 
 OAuth 只支持同一标签页授权流程；硬件密钥、新窗口、多步非标准 IdP 登录可能失败。第三方来源来自本地可信配置而非网页提示，模型无法扩大访问白名单。

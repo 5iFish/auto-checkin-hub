@@ -26,8 +26,12 @@ func TestProfileIsolationAndOriginPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	aAgain, err := ProfilePath(dir, "../../alice")
+	if err != nil {
+		t.Fatal(err)
+	}
 	b, _ := ProfilePath(dir, "bob")
-	if a == b || filepath.Dir(a) != filepath.Join(dir, "profiles") || strings.Contains(a, "alice") {
+	if a != aAgain || a == b || filepath.Dir(a) != filepath.Join(dir, "profiles") || strings.Contains(a, "alice") {
 		t.Fatalf("不安全的目录 %s", a)
 	}
 	if _, err := ProfilePath(dir, ""); err == nil {
@@ -220,8 +224,8 @@ func TestRodAgentBrowserLocalSmokeAndStealthCompatibility(t *testing.T) {
 	if !completed {
 		t.Fatal("未观测到 Tier 1 自动签到成功网络响应")
 	}
-	// Cloudflare Stealth 兼容性核验：agent-browser 通过 --cdp 附着执行 snapshot/screenshot/click 后，
-	// 严禁破坏 navigator.webdriver、非 HeadlessChrome UA 与视口尺寸。
+	// Chromium compatibility verification: agent-browser through --cdp must not
+	// alter navigator.webdriver, the native UA, or the viewport dimensions.
 	rs := session.(*rodSession)
 	res, err := rs.page.Context(ctx).Eval(`() => ({webdriver: navigator.webdriver, ua: navigator.userAgent, width: innerWidth, height: innerHeight})`)
 	if err != nil {
@@ -230,8 +234,8 @@ func TestRodAgentBrowserLocalSmokeAndStealthCompatibility(t *testing.T) {
 	if res.Value.Get("webdriver").Bool() {
 		t.Fatal("agent-browser CDP attach broke navigator.webdriver stealth (got true)")
 	}
-	if strings.Contains(res.Value.Get("ua").Str(), "HeadlessChrome") {
-		t.Fatalf("agent-browser CDP attach leaked HeadlessChrome UA: %q", res.Value.Get("ua").Str())
+	if !strings.Contains(res.Value.Get("ua").Str(), "Chrome/") {
+		t.Fatalf("agent-browser CDP attach returned an unexpected native UA: %q", res.Value.Get("ua").Str())
 	}
 	if res.Value.Get("width").Int() != 1280 || res.Value.Get("height").Int() != 900 {
 		t.Fatalf("agent-browser CDP attach altered viewport: %dx%d", res.Value.Get("width").Int(), res.Value.Get("height").Int())

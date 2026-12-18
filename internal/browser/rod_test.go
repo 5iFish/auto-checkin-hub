@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -82,6 +83,31 @@ func TestBuildLauncherDisablesComponentDownloadsAndPreservesStealth(t *testing.T
 	}
 	if strings.Contains(joined, "enable-automation") {
 		t.Fatalf("stealth mode must remove enable-automation flag: %s", joined)
+	}
+	for _, flag := range []string{"--user-agent", "--lang", "--accept-lang", "--timezone"} {
+		if strings.Contains(joined, flag) {
+			t.Fatalf("launcher must preserve Chromium's native fingerprint instead of setting %q: %s", flag, joined)
+		}
+	}
+}
+
+func TestPrepareProfileDirectoryEnforcesPrivatePermissions(t *testing.T) {
+	path := t.TempDir() + "/profiles/account"
+	if err := os.MkdirAll(path, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareProfileDirectory(path); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0700 {
+		t.Fatalf("profile permissions = %04o, want 0700", got)
 	}
 }
 

@@ -77,29 +77,6 @@ func TestCookieClassificationAndHygieneHelpers(t *testing.T) {
 	}
 }
 
-func TestSanitizeUserAgentAndMetadata(t *testing.T) {
-	raw := "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/149.0.7827.53 Safari/537.36"
-	got := SanitizeUserAgent(raw)
-	if strings.Contains(got, "HeadlessChrome") || !strings.Contains(got, "Chrome/149.0.7827.53") {
-		t.Fatalf("unexpected sanitized UA: %q", got)
-	}
-	override := stealthUserAgentOverride(raw)
-	if override.UserAgentMetadata == nil || override.UserAgentMetadata.Platform != "Linux" {
-		t.Fatalf("unexpected UA metadata: %+v", override.UserAgentMetadata)
-	}
-	for _, brand := range override.UserAgentMetadata.Brands {
-		if strings.Contains(brand.Brand, "Headless") {
-			t.Fatalf("Headless brand leaked in metadata: %+v", brand)
-		}
-	}
-	if override.UserAgentMetadata.Brands[0].Version != "149" {
-		t.Fatalf("expected major version 149, got %+v", override.UserAgentMetadata.Brands[0])
-	}
-	if fallback := SanitizeUserAgent(""); strings.Contains(fallback, "Headless") || !strings.Contains(fallback, "Chrome/") {
-		t.Fatalf("unexpected fallback UA: %q", fallback)
-	}
-}
-
 func TestRodSelfHealingCleansStaleCookiesAndPreservesDomainHTTPOnly(t *testing.T) {
 	bin, found := launcher.LookPath()
 	if !found {
@@ -216,7 +193,7 @@ func TestRodStealthFingerprintShortCookieRedactionAnd5xxStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify navigator.webdriver === false and UA has no HeadlessChrome.
+	// Verify navigator.webdriver === false and Chromium returns a native UA.
 	rs := session.(*rodSession)
 	wd, err := rs.page.Context(ctx).Eval(`() => navigator.webdriver`)
 	if err != nil {
@@ -229,14 +206,14 @@ func TestRodStealthFingerprintShortCookieRedactionAnd5xxStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(navUA.Value.Str(), "HeadlessChrome") {
-		t.Fatalf("navigator.userAgent leaked HeadlessChrome: %q", navUA.Value.Str())
+	if !strings.Contains(navUA.Value.Str(), "Chrome/") {
+		t.Fatalf("navigator.userAgent is not a native Chromium UA: %q", navUA.Value.Str())
 	}
 	mu.Lock()
 	uaHeader, chHeader := gotUA, gotSecCHUA
 	mu.Unlock()
-	if strings.Contains(uaHeader, "HeadlessChrome") || strings.Contains(chHeader, "HeadlessChrome") {
-		t.Fatalf("HTTP headers leaked HeadlessChrome: UA=%q Sec-CH-UA=%q", uaHeader, chHeader)
+	if !strings.Contains(uaHeader, "Chrome/") || chHeader == "" {
+		t.Fatalf("HTTP headers returned an incomplete native Chromium identity: UA=%q Sec-CH-UA=%q", uaHeader, chHeader)
 	}
 
 	// Verify Observe exposes DocumentStatus == 520.

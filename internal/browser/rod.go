@@ -14,8 +14,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,7 +26,6 @@ import (
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/launcher"
 	"github.com/go-rod/rod/lib/proto"
-	"github.com/go-rod/stealth"
 )
 
 const defaultNavigateTimeout = 30 * time.Second
@@ -36,8 +35,8 @@ type Config struct {
 	Binary  string
 	CDPURL  string
 	Headful bool
-	// Stealth 控制是否注入反自动化伪装（关闭 enable-automation/AutomationControlled、
-	// 移除 HeadlessChrome UA 并加载 stealth 脚本）。服务端默认开启，测试可按需开关。
+	// Stealth 控制是否移除 Chromium 的 enable-automation 默认标记，并关闭
+	// AutomationControlled Blink feature；不改写浏览器原生 UA 或页面指纹。
 	Stealth bool
 	// AgentBrowserBin 指定 agent-browser CLI 路径；为空时读取 ACH_AGENT_BROWSER_BIN，默认 "agent-browser"。
 	AgentBrowserBin string
@@ -79,6 +78,13 @@ func ProfilePath(dataDir, key string) (string, error) {
 	return filepath.Join(dataDir, "profiles", hex.EncodeToString(digest[:16])), nil
 }
 
+func prepareProfileDirectory(path string) error {
+	if err := os.MkdirAll(path, 0700); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0700)
+}
+
 func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error) {
 	if len(options.AllowedOrigins) == 0 {
 		return nil, errors.New("浏览器需要明确的授权来源白名单")
@@ -100,7 +106,7 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 	m.active[path] = true
 	m.mu.Unlock()
 	release := func() { m.mu.Lock(); delete(m.active, path); m.mu.Unlock() }
-	if err := os.MkdirAll(path, 0700); err != nil {
+	if err := prepareProfileDirectory(path); err != nil {
 		release()
 		return nil, err
 	}
@@ -224,22 +230,6 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 		// 专用 Chromium 模式下关闭启动时默认生成的空闲 about:blank 标签页，
 		// 确保该浏览器进程内仅存在当前任务唯一页面 target，避免 agent-browser 绑定歧义。
 		closeOtherBlankTargets(b, page.TargetID)
-	}
-	if m.config.Stealth {
-		rawUA := ""
-		if ver, verErr := (proto.BrowserGetVersion{}).Call(b); verErr == nil && ver != nil {
-			rawUA = ver.UserAgent
-		}
-		if err = page.SetUserAgent(stealthUserAgentOverride(rawUA)); err != nil {
-			_ = b.Close()
-			fail()
-			return nil, err
-		}
-		if _, err = page.EvalOnNewDocument(stealth.JS); err != nil {
-			_ = b.Close()
-			fail()
-			return nil, err
-		}
 	}
 	if err = page.SetViewport(&proto.EmulationSetDeviceMetricsOverride{Width: 1280, Height: 900, DeviceScaleFactor: 1}); err != nil {
 		_ = b.Close()
@@ -1159,20 +1149,49 @@ func (s *rodSession) Close() error {
 		defer cancel()
 		err = s.browser.Context(ctx).Close()
 		s.cancel()
+		stopped := true
 		if s.launcher != nil {
-			s.launcher.Kill()
+			stopped = waitForBrowserExit(s.launcher.PID(), 5*time.Second)
+			if !stopped {
+				s.launcher.Kill()
+				stopped = waitForBrowserExit(s.launcher.PID(), 2*time.Second)
+				if !stopped {
+					err = errors.Join(err, errors.New("browser process did not exit after forced shutdown"))
+				}
+			}
 		}
 		if s.bridge != nil {
 			_ = s.bridge.Close()
 		}
-		s.release()
+		if stopped {
+			s.release()
+		}
 	})
 	return err
 }
 
-const defaultChromeUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+func waitForBrowserExit(pid int, timeout time.Duration) bool {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		processRunning := runtime.GOOS == "linux" && pid > 0 && launcherProcessExists(pid)
+		if !processRunning {
+			return true
+		}
+		select {
+		case <-deadline.C:
+			return false
+		case <-ticker.C:
+		}
+	}
+}
 
-var chromeVersionPattern = regexp.MustCompile(`Chrome/(\d+)(\.\d+\.\d+\.\d+)?`)
+func launcherProcessExists(pid int) bool {
+	_, err := os.Stat(filepath.Join("/proc", strconv.Itoa(pid)))
+	return err == nil || !errors.Is(err, os.ErrNotExist)
+}
 
 func buildLauncher(ctx context.Context, bin, userDataDir string, headful, stealthMode bool, proxyURL string) *launcher.Launcher {
 	l := launcher.New().Context(ctx).Bin(bin).UserDataDir(userDataDir).Headless(!headful).Leakless(false)
@@ -1199,66 +1218,4 @@ func buildLauncher(ctx context.Context, bin, userDataDir string, headful, stealt
 func isSOCKSProxyURL(raw string) bool {
 	lower := strings.ToLower(strings.TrimSpace(raw))
 	return strings.HasPrefix(lower, "socks5:") || strings.HasPrefix(lower, "socks5h:")
-}
-
-// SanitizeUserAgent removes HeadlessChrome/HeadlessEdg markers while preserving the
-// real browser engine version and OS platform so TLS and UA fingerprints stay consistent.
-func SanitizeUserAgent(raw string) string {
-	ua := strings.TrimSpace(raw)
-	if ua == "" {
-		return defaultChromeUserAgent
-	}
-	ua = strings.ReplaceAll(ua, "HeadlessChrome/", "Chrome/")
-	ua = strings.ReplaceAll(ua, "HeadlessEdg/", "Edg/")
-	return ua
-}
-
-func stealthUserAgentOverride(raw string) *proto.NetworkSetUserAgentOverride {
-	ua := SanitizeUserAgent(raw)
-	major := "134"
-	full := "134.0.0.0"
-	if m := chromeVersionPattern.FindStringSubmatch(ua); len(m) >= 2 && m[1] != "" {
-		major = m[1]
-		if len(m) >= 3 && m[2] != "" {
-			full = m[1] + m[2]
-		} else {
-			full = major + ".0.0.0"
-		}
-	}
-	platform := "Linux"
-	platformVersion := "6.6.0"
-	navPlatform := "Linux x86_64"
-	switch {
-	case strings.Contains(ua, "Windows"):
-		platform = "Windows"
-		platformVersion = "10.0.0"
-		navPlatform = "Win32"
-	case strings.Contains(ua, "Macintosh"):
-		platform = "macOS"
-		platformVersion = "14.0.0"
-		navPlatform = "MacIntel"
-	}
-	return &proto.NetworkSetUserAgentOverride{
-		UserAgent:      ua,
-		AcceptLanguage: "zh-CN,zh;q=0.9,en;q=0.8",
-		Platform:       navPlatform,
-		UserAgentMetadata: &proto.EmulationUserAgentMetadata{
-			Brands: []*proto.EmulationUserAgentBrandVersion{
-				{Brand: "Chromium", Version: major},
-				{Brand: "Google Chrome", Version: major},
-				{Brand: "Not_A Brand", Version: "24"},
-			},
-			FullVersionList: []*proto.EmulationUserAgentBrandVersion{
-				{Brand: "Chromium", Version: full},
-				{Brand: "Google Chrome", Version: full},
-				{Brand: "Not_A Brand", Version: "24.0.0.0"},
-			},
-			Platform:        platform,
-			PlatformVersion: platformVersion,
-			Architecture:    "x86",
-			Model:           "",
-			Mobile:          false,
-			Bitness:         "64",
-		},
-	}
 }
