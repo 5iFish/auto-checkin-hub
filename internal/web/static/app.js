@@ -19,6 +19,7 @@
   let statsData = null;
   let statsSeq = 0;
   let refreshIntervalSeconds = 0;
+  const dashboardRefreshIntervals = [0, 900, 1800, 3600, 7200];
   let dashboardRefreshTimer = null;
   let dashboardRefreshInFlight = false;
   let latestAccounts = [];
@@ -1384,8 +1385,7 @@
       const [settings, system, preferences] = await Promise.all([api("/api/v1/settings"), api("/api/v1/system/info"), api("/api/v1/preferences")]);
       if (epoch !== authEpoch || token !== sessionToken()) return;
       schedule = settings;
-      refreshIntervalSeconds = Number(preferences.auto_refresh_seconds || 0);
-      applyRefreshIntervalControl(refreshIntervalSeconds);
+      refreshIntervalSeconds = applyRefreshIntervalControl(Number(preferences.auto_refresh_seconds || 0));
       resetDashboardRefreshTimer();
       const auditToggle = document.querySelector("#retain-audit-screenshots");
       auditToggle.checked = Boolean(preferences.retain_redacted_screenshots);
@@ -1418,10 +1418,9 @@
 
   function applyRefreshIntervalControl(seconds) {
     const select = document.querySelector("#dashboard-refresh-interval");
-    const custom = document.querySelector("#dashboard-refresh-custom");
-    const common = [0, 30, 60, 300, 900];
-    if (common.includes(seconds)) { select.value = String(seconds); custom.hidden = true; }
-    else { select.value = "custom"; custom.hidden = false; custom.value = String(seconds); }
+    const value = dashboardRefreshIntervals.includes(seconds) ? seconds : 0;
+    select.value = String(value);
+    return value;
   }
   function resetDashboardRefreshTimer() {
     clearDashboardRefreshTimer();
@@ -1849,23 +1848,15 @@
     void loadUsageSummary(true);
   });
   const intervalSelect = document.querySelector("#dashboard-refresh-interval");
-  const intervalCustom = document.querySelector("#dashboard-refresh-custom");
   intervalSelect?.addEventListener("change", async () => {
     const prior = refreshIntervalSeconds;
-    if (intervalSelect.value === "custom") { intervalCustom.hidden = false; intervalCustom.focus(); return; }
-    intervalCustom.hidden = true;
-    refreshIntervalSeconds = Number(intervalSelect.value);
+    const next = Number(intervalSelect.value);
+    if (!dashboardRefreshIntervals.includes(next)) { applyRefreshIntervalControl(prior); return; }
+    refreshIntervalSeconds = next;
     intervalSelect.disabled = true;
     try { await saveDashboardPreferences({ auto_refresh_seconds: refreshIntervalSeconds }); resetDashboardRefreshTimer(); }
     catch (error) { refreshIntervalSeconds = prior; applyRefreshIntervalControl(prior); document.querySelector("#stats-meta").textContent = `自动刷新设置未保存：${error.message}`; }
     finally { intervalSelect.disabled = false; }
-  });
-  intervalCustom?.addEventListener("change", async () => {
-    const value = Number(intervalCustom.value), prior = refreshIntervalSeconds;
-    if (!Number.isInteger(value) || value < 15 || value > 3600) { intervalCustom.setCustomValidity("间隔须为 15 至 3600 秒"); intervalCustom.reportValidity(); return; }
-    intervalCustom.setCustomValidity(""); refreshIntervalSeconds = value;
-    try { await saveDashboardPreferences({ auto_refresh_seconds: value }); resetDashboardRefreshTimer(); }
-    catch (error) { refreshIntervalSeconds = prior; applyRefreshIntervalControl(prior); document.querySelector("#stats-meta").textContent = `自动刷新设置未保存：${error.message}`; }
   });
   document.querySelector("#retain-audit-screenshots")?.addEventListener("change", async (event) => {
     const toggle = event.currentTarget, desired = toggle.checked, status = document.querySelector("#audit-setting-status");

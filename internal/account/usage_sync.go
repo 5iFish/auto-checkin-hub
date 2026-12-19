@@ -37,10 +37,12 @@ func (s *Service) scheduledSyncInterval(ctx context.Context) (time.Duration, err
 	if seconds == 0 {
 		return 0, nil
 	}
-	if seconds < 15 || seconds > 3600 {
+	switch seconds {
+	case 900, 1800, 3600, 7200:
+		return time.Duration(seconds) * time.Second, nil
+	default:
 		return 0, fmt.Errorf("invalid saved auto refresh interval %d seconds", seconds)
 	}
-	return time.Duration(seconds) * time.Second, nil
 }
 
 func runScheduledSyncLoop(ctx context.Context, controlInterval time.Duration, readInterval func(context.Context) (time.Duration, error), cycle func(context.Context, time.Duration) error) {

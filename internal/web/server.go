@@ -269,10 +269,10 @@ func (s *Server) screenshotsEnabled(ctx context.Context) bool {
 }
 func (p dashboardPreferences) validate() bool {
 	switch p.AutoRefreshSeconds {
-	case 0, 30, 60, 300, 900:
+	case 0, 900, 1800, 3600, 7200:
 		return true
 	default:
-		return p.AutoRefreshSeconds >= 15 && p.AutoRefreshSeconds <= 3600
+		return false
 	}
 }
 func (s *Server) getPreferences(w http.ResponseWriter, r *http.Request) {

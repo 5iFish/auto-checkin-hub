@@ -93,18 +93,22 @@ func TestUsageSummaryAPIEndpointsAuthCacheAndRefresh(t *testing.T) {
 	if res := doRequest(handler, http.MethodGet, "/api/v1/preferences", login.Token, nil); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"retain_redacted_screenshots":false`) {
 		t.Fatalf("preferences should default to screenshots disabled: %d %s", res.Code, res.Body.String())
 	}
-	preferences := []byte(`{"retain_redacted_screenshots":true,"auto_refresh_seconds":60}`)
-	if res := doRequest(handler, http.MethodPut, "/api/v1/preferences", login.Token, preferences); res.Code != http.StatusOK {
-		t.Fatalf("save preferences failed: %d %s", res.Code, res.Body.String())
+	for _, seconds := range []int{0, 900, 1800, 3600, 7200} {
+		preferences := []byte(fmt.Sprintf(`{"retain_redacted_screenshots":true,"auto_refresh_seconds":%d}`, seconds))
+		if res := doRequest(handler, http.MethodPut, "/api/v1/preferences", login.Token, preferences); res.Code != http.StatusOK {
+			t.Fatalf("save preferences at %d seconds failed: %d %s", seconds, res.Code, res.Body.String())
+		}
 	}
-	if res := doRequest(handler, http.MethodGet, "/api/v1/preferences", login.Token, nil); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"auto_refresh_seconds":60`) || !strings.Contains(res.Body.String(), `"retain_redacted_screenshots":true`) {
+	if res := doRequest(handler, http.MethodGet, "/api/v1/preferences", login.Token, nil); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"auto_refresh_seconds":7200`) || !strings.Contains(res.Body.String(), `"retain_redacted_screenshots":true`) {
 		t.Fatalf("preferences did not persist: %d %s", res.Code, res.Body.String())
 	}
 	if after := doRequest(handler, http.MethodGet, "/api/v1/settings", login.Token, nil); after.Code != http.StatusOK || scheduleBefore.Code != http.StatusOK || after.Body.String() != scheduleBefore.Body.String() {
 		t.Fatalf("dashboard preferences overwrote schedule settings: before=%s after=%s", scheduleBefore.Body.String(), after.Body.String())
 	}
-	if res := doRequest(handler, http.MethodPut, "/api/v1/preferences", login.Token, []byte(`{"auto_refresh_seconds":2}`)); res.Code != http.StatusBadRequest {
-		t.Fatalf("invalid refresh interval should fail: %d %s", res.Code, res.Body.String())
+	for _, seconds := range []int{2, 15, 30, 60, 300, 3601, 7201} {
+		if res := doRequest(handler, http.MethodPut, "/api/v1/preferences", login.Token, []byte(fmt.Sprintf(`{"auto_refresh_seconds":%d}`, seconds))); res.Code != http.StatusBadRequest {
+			t.Fatalf("invalid refresh interval %d should fail: %d %s", seconds, res.Code, res.Body.String())
+		}
 	}
 
 	createBody := []byte(fmt.Sprintf(`{"name":"demo-newapi","site_type":"newapi","base_url":%q,"enabled":true,"auth_mode":"token","checkin_mode":"api","checkin_at":"09:00","jitter_minutes":0,"timezone":"Asia/Shanghai","credentials":{"pat":"secret-pat","user_id":"42"}}`, newAPISite.URL))

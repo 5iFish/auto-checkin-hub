@@ -1,11 +1,43 @@
 package web
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestDashboardRefreshIntervalOptions(t *testing.T) {
+	indexHTML, err := os.ReadFile(filepath.Join("static", "index.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(indexHTML)
+	for _, option := range []string{
+		`<option value="0">关闭</option>`,
+		`<option value="900">15 分钟</option>`,
+		`<option value="1800">30 分钟</option>`,
+		`<option value="3600">1 小时</option>`,
+		`<option value="7200">2 小时</option>`,
+	} {
+		if !strings.Contains(html, option) {
+			t.Fatalf("dashboard refresh select is missing %s", option)
+		}
+	}
+	for _, removed := range []string{`<option value="30">`, `<option value="60">`, `<option value="300">`, `<option value="custom">`, `dashboard-refresh-custom`, "自定义后台同步间隔秒数"} {
+		if strings.Contains(html, removed) {
+			t.Fatalf("dashboard refresh select still contains removed option or input %s", removed)
+		}
+	}
+	appJS, err := os.ReadFile(filepath.Join("static", "app.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(appJS), "dashboard-refresh-custom") {
+		t.Fatal("app.js still contains custom dashboard refresh input logic")
+	}
+}
 
 func TestAppJSRunningPollingAndFetchTimeoutBehavior(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
@@ -174,7 +206,7 @@ async function runScenario(name, fetchHandler, options = {}) {
     },
     window: null,
     fetch: (path, opts) => path === "/api/v1/preferences"
-      ? { ok: true, status: 200, json: async () => ({ retain_redacted_screenshots: false, auto_refresh_seconds: options.autoRefreshSeconds || 0 }) }
+      ? (() => { if (opts?.method === "PUT") options.preferencePuts = (options.preferencePuts || 0) + 1; return { ok: true, status: 200, json: async () => ({ retain_redacted_screenshots: false, auto_refresh_seconds: options.autoRefreshSeconds || 0 }) }; })()
       : fetchHandler(path, opts, { timers, ctx }),
   };
   ctx.window = {
@@ -221,7 +253,7 @@ async function runScenario(name, fetchHandler, options = {}) {
     return timer;
   };
   await flushMicrotasks();
-  return { getNode, timers, intervals, storage, flushMicrotasks, runNextTimer, runBeforeUnload: () => beforeUnloadHandler?.() };
+  return { getNode, timers, intervals, storage, options, flushMicrotasks, runNextTimer, runBeforeUnload: () => beforeUnloadHandler?.() };
 }
 
 (async () => {
@@ -612,9 +644,25 @@ async function runScenario(name, fetchHandler, options = {}) {
     if (path === "/api/v1/accounts") { accountGets++; return ok({ accounts: [] }); }
     if (path === "/api/v1/jobs") return ok({ jobs: [] });
     return ok({});
-  }, { autoRefreshSeconds: 15 });
-  const dashboardTimer = [...s11.intervals.values()].find((timer) => timer.delay === 15000);
+  }, { autoRefreshSeconds: 7200 });
+  const dashboardTimer = [...s11.intervals.values()].find((timer) => timer.delay === 7200000);
   assert.ok(dashboardTimer, "saved interval should start the dashboard cache timer");
+  const intervalControl11 = s11.getNode("#dashboard-refresh-interval");
+  intervalControl11.value = "7200";
+  intervalControl11.dispatchEvent({ type: "change" });
+  await s11.flushMicrotasks();
+  assert.strictEqual(s11.options.preferencePuts, 1, "changing the interval must save the 7200-second preference");
+  assert.ok([...s11.intervals.values()].some((timer) => timer.delay === 7200000), "saved 7200-second interval should restart the dashboard cache timer");
+  intervalControl11.value = "0";
+  intervalControl11.dispatchEvent({ type: "change" });
+  await s11.flushMicrotasks();
+  assert.strictEqual(s11.options.preferencePuts, 2, "turning off the interval must save the disabled preference");
+  assert.strictEqual(s11.intervals.size, 0, "disabled interval must clear the dashboard cache timer");
+  intervalControl11.value = "7200";
+  intervalControl11.dispatchEvent({ type: "change" });
+  await s11.flushMicrotasks();
+  assert.strictEqual(s11.options.preferencePuts, 3, "re-enabling the interval must save the 7200-second preference");
+  assert.ok([...s11.intervals.values()].some((timer) => timer.delay === 7200000), "re-enabled 7200-second interval should start the dashboard cache timer");
   const initialSummaryGets = summaryGets, initialAccountGets = accountGets;
   dashboardTimer.fn();
   await s11.flushMicrotasks();
@@ -699,8 +747,8 @@ async function runScenario(name, fetchHandler, options = {}) {
     if (path === "/api/v1/accounts") return ok({ accounts: [] });
     if (path === "/api/v1/jobs") return ok({ jobs: [] });
     return ok({});
-  }, { autoRefreshSeconds: 30 });
-  assert.strictEqual(s13.intervals.size, 1, "dashboard cache timer should be active before unload");
+  }, { autoRefreshSeconds: 900 });
+  assert.ok([...s13.intervals.values()].some((timer) => timer.delay === 900000), "dashboard cache timer should be active before unload");
   s13.runBeforeUnload();
   assert.strictEqual(s13.intervals.size, 0, "page unload must clear dashboard cache timer");
   console.log("FRONTEND_POLLING_TESTS_OK");

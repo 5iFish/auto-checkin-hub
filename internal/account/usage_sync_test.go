@@ -18,7 +18,7 @@ func TestScheduledSyncIntervalReadsSavedPreference(t *testing.T) {
 	ctx := context.Background()
 	store := testSub2Store(t)
 	service := NewService(store, provider.NewRegistry(), nil, nil, config.ScheduleConfig{})
-	for _, seconds := range []int{0, 15, 900, 3600} {
+	for _, seconds := range []int{0, 900, 1800, 3600, 7200} {
 		if err := store.SetSetting(ctx, dashboardPreferencesSetting, scheduledSyncPreferences{AutoRefreshSeconds: seconds}); err != nil {
 			t.Fatal(err)
 		}
@@ -27,7 +27,7 @@ func TestScheduledSyncIntervalReadsSavedPreference(t *testing.T) {
 			t.Fatalf("interval for saved %d seconds = %s, %v", seconds, interval, err)
 		}
 	}
-	for _, seconds := range []int{-1, 2, 3601} {
+	for _, seconds := range []int{-1, 2, 15, 30, 60, 300, 3601, 7201} {
 		if err := store.SetSetting(ctx, dashboardPreferencesSetting, scheduledSyncPreferences{AutoRefreshSeconds: seconds}); err != nil {
 			t.Fatal(err)
 		}
