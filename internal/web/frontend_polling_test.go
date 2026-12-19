@@ -50,9 +50,23 @@ function makeNode(tag) {
     listeners: new Map(),
     attrs: new Map(),
     classList: {
-      add() {},
-      remove() {},
-      toggle() {},
+      add(...names) {
+        const values = new Set(String(node.className || "").split(/\s+/).filter(Boolean));
+        for (const name of names) values.add(name);
+        node.className = [...values].join(" ");
+      },
+      remove(...names) {
+        const values = new Set(String(node.className || "").split(/\s+/).filter(Boolean));
+        for (const name of names) values.delete(name);
+        node.className = [...values].join(" ");
+      },
+      toggle(name, force) {
+        const values = new Set(String(node.className || "").split(/\s+/).filter(Boolean));
+        const on = force === undefined ? !values.has(name) : Boolean(force);
+        if (on) values.add(name); else values.delete(name);
+        node.className = [...values].join(" ");
+        return on;
+      },
     },
     elements: new Proxy({}, {
       get(target, prop) {
@@ -60,7 +74,10 @@ function makeNode(tag) {
         return target[prop];
       },
     }),
-    setAttribute(k, v) { this.attrs.set(k, String(v)); },
+    setAttribute(k, v) {
+      this.attrs.set(k, String(v));
+      if (k === "class") this.className = String(v);
+    },
     getAttribute(k) { return this.attrs.get(k) || null; },
     contains(other) { return other === this || this.children.some(child => child.contains(other)); },
     prepend(...items) { this.children.unshift(...items); },
@@ -106,7 +123,18 @@ function makeNode(tag) {
       }
       return makeNode("div");
     },
-    querySelectorAll() { return []; },
+    querySelectorAll(sel) {
+      if (sel !== "[data-hl-key]") return [];
+      const found = [];
+      const walk = (current) => {
+        for (const child of current.children || []) {
+          if (child.getAttribute?.("data-hl-key") !== null) found.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return found;
+    },
   };
   return node;
 }
@@ -600,7 +628,69 @@ async function runScenario(name, fetchHandler, options = {}) {
   s11.getNode("#logout").click();
   assert.strictEqual(s11.intervals.size, 0, "logout must clear backend cache timer");
 
-  const s12 = await runScenario("cache-timer-unload-cleanup", (path) => {
+  // Scenario 12: trend legend and bars use the same categories, colors, and hover keys.
+  const trendSummary = {
+    totals: { total_tokens: 735, prompt_tokens: 600, completion_tokens: 135, calls: 8, cache_tokens: 0, cost_usd: 0 },
+    accounts: [],
+    models: [{ model: "legend-only", total_tokens: 1000, calls: 1, prompt_tokens: 1000, cost_usd: 0 }],
+    series: [
+      { start: Math.floor(Date.now() / 1000) - 3600, tokens: [
+        { model: "m1", tokens: 70 }, { model: "m2", tokens: 60 }, { model: "m3", tokens: 50 },
+        { model: "m4", tokens: 45 }, { model: "m5", tokens: 40 }, { model: "m6", tokens: 35 },
+        { model: "m7", tokens: 30 }, { model: "Sub2API 汇总", tokens: 2, aggregate: true },
+      ] },
+      { start: Math.floor(Date.now() / 1000), tokens: [
+        { model: "m1", tokens: 50 }, { model: "m2", tokens: 50 }, { model: "m3", tokens: 50 },
+        { model: "m4", tokens: 45 }, { model: "m5", tokens: 40 }, { model: "m6", tokens: 35 },
+        { model: "m7", tokens: 30 }, { model: "Sub2API 汇总", tokens: 3, aggregate: true },
+      ] },
+    ],
+    synced_at: new Date().toISOString(), from_cache: true, failed_count: 0, account_count: 0, succeeded_count: 0,
+  };
+  const s12 = await runScenario("trend-legend-bars-consistency", (path) => {
+    if (path === "/api/v1/health") return ok({ status: "ok" });
+    if (path === "/api/v1/settings") return ok({ checkin_at: "09:00", jitter_minutes: 0, timezone: "UTC" });
+    if (path === "/api/v1/system/info") return ok({ version: "test", providers: [], browser: {} });
+    if (path === "/api/v1/proxies") return ok({ proxies: [] });
+    if (path.startsWith("/api/v1/usage/summary?")) return ok(trendSummary);
+    if (path === "/api/v1/accounts") return ok({ accounts: [] });
+    if (path === "/api/v1/jobs") return ok({ jobs: [] });
+    return ok({});
+  });
+  const legend12 = s12.getNode("#stats-legend");
+  const chart12 = s12.getNode("#stats-bars").children[0];
+  const legendItems12 = legend12.children;
+  const barSegments12 = chart12.children.filter((node) => node.getAttribute("class") === "bar-seg");
+  const legendKeys12 = new Set(legendItems12.map((item) => item.getAttribute("data-hl-key")));
+  const barKeys12 = new Set(barSegments12.map((segment) => segment.getAttribute("data-hl-key")));
+  assert.deepStrictEqual([...legendKeys12].sort(), [...barKeys12].sort(), "legend categories must exactly match rendered trend categories");
+  assert.ok(!legendItems12.some((item) => item.children[1].textContent === "legend-only"), "models absent from trend bars must not appear in legend");
+  assert.ok(legendItems12.some((item) => item.children[1].textContent === "Sub2API 汇总"), "aggregate trend series must have a legend entry");
+  assert.ok(legendItems12.some((item) => item.children[1].textContent === "其他 2 项"), "hidden categories must share one explicit other entry");
+  assert.strictEqual(barSegments12.filter((segment) => segment.getAttribute("data-hl-key") === "m6" || segment.getAttribute("data-hl-key") === "m7").length, 0, "hidden models must be grouped into one other bar segment");
+  const colorsByKey12 = new Map(legendItems12.map((item) => [item.getAttribute("data-hl-key"), item.children[0].style.background]));
+  for (const segment of barSegments12) {
+    assert.strictEqual(segment.getAttribute("fill"), colorsByKey12.get(segment.getAttribute("data-hl-key")), "legend swatch and bar fill must match");
+  }
+  const aggregateKey12 = "aggregate:Sub2API 汇总";
+  const aggregateLegend12 = legendItems12.find((item) => item.getAttribute("data-hl-key") === aggregateKey12);
+  const aggregateSegments12 = barSegments12.filter((segment) => segment.getAttribute("data-hl-key") === aggregateKey12);
+  assert.ok(aggregateLegend12 && aggregateSegments12.length, "aggregate category must share its highlight key between legend and bars");
+  aggregateLegend12.dispatchEvent({ type: "mouseenter" });
+  assert.ok(aggregateSegments12.every((segment) => segment.className.includes("is-hl")), "aggregate hover must highlight its bar segments");
+  aggregateLegend12.dispatchEvent({ type: "mouseleave" });
+  const otherLegend12 = legendItems12.find((item) => item.getAttribute("data-hl-key") === "trend:other");
+  const otherSegments12 = barSegments12.filter((segment) => segment.getAttribute("data-hl-key") === "trend:other");
+  otherLegend12.dispatchEvent({ type: "mouseenter" });
+  assert.ok(otherSegments12.every((segment) => segment.className.includes("is-hl")), "other hover must highlight the grouped bar segments");
+  otherLegend12.dispatchEvent({ type: "mouseleave" });
+  const firstZone12 = chart12.children.find((node) => node.getAttribute("class") === "bar-zone");
+  firstZone12.dispatchEvent({ type: "mousemove", clientX: 100, clientY: 100 });
+  const tooltip12 = s12.getNode("#stats-tooltip");
+  const tooltipRows12 = tooltip12.children.filter((node) => node.className === "tip-row");
+  assert.ok(tooltipRows12.some((row) => row.children[1].textContent.includes("其他 2 项 · 65")), "tooltip must report summed hidden-model tokens");
+
+  const s13 = await runScenario("cache-timer-unload-cleanup", (path) => {
     if (path === "/api/v1/health") return ok({ status: "ok" });
     if (path === "/api/v1/settings") return ok({ checkin_at: "09:00", jitter_minutes: 0, timezone: "UTC" });
     if (path === "/api/v1/system/info") return ok({ version: "test", providers: [], browser: {} });
@@ -610,9 +700,9 @@ async function runScenario(name, fetchHandler, options = {}) {
     if (path === "/api/v1/jobs") return ok({ jobs: [] });
     return ok({});
   }, { autoRefreshSeconds: 30 });
-  assert.strictEqual(s12.intervals.size, 1, "dashboard cache timer should be active before unload");
-  s12.runBeforeUnload();
-  assert.strictEqual(s12.intervals.size, 0, "page unload must clear dashboard cache timer");
+  assert.strictEqual(s13.intervals.size, 1, "dashboard cache timer should be active before unload");
+  s13.runBeforeUnload();
+  assert.strictEqual(s13.intervals.size, 0, "page unload must clear dashboard cache timer");
   console.log("FRONTEND_POLLING_TESTS_OK");
 })().catch((err) => {
   console.error(err);

@@ -116,6 +116,7 @@ func (p *Provider) GetUsageSummary(ctx context.Context, session provider.Session
 		costKnown      bool
 		modelsMap      = map[string]*provider.ModelUsage{}
 		bucketMap      = map[int64]map[string]int64{}
+		aggregateTrend string
 		rawTrendRows   []any
 		hasModelTrend  bool
 		truncated      bool
@@ -388,6 +389,8 @@ func (p *Provider) GetUsageSummary(ctx context.Context, session provider.Session
 			for only := range modelsMap {
 				label = only
 			}
+		} else {
+			aggregateTrend = label
 		}
 		for _, row := range rawTrendRows {
 			obj, _ := row.(map[string]any)
@@ -459,7 +462,7 @@ func (p *Provider) GetUsageSummary(ctx context.Context, session provider.Session
 		tokens := make([]provider.UsageModelTokens, 0, len(bm))
 		for model, n := range bm {
 			if n > 0 {
-				tokens = append(tokens, provider.UsageModelTokens{Model: model, Tokens: n})
+				tokens = append(tokens, provider.UsageModelTokens{Model: model, Tokens: n, Aggregate: aggregateTrend != "" && model == aggregateTrend})
 			}
 		}
 		sort.Slice(tokens, func(i, j int) bool {

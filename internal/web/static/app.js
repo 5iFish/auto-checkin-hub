@@ -43,6 +43,7 @@
 
   const STATS_COLORS = ["#158058", "#2563eb", "#d97706", "#be185d", "#0891b2", "#7c3aed"];
   const STATS_OTHER_COLOR = "#94a3b8";
+  const STATS_AGGREGATE_COLOR = "#0f766e";
   const SVG_NS = "http://www.w3.org/2000/svg";
 
   function el(tag, text, className) {
@@ -546,26 +547,93 @@
     host.append(svg);
   }
 
-  function renderLegend(summary) {
+  function trendCategoryKey(token) {
+    return token.aggregate ? `aggregate:${token.model}` : token.model;
+  }
+
+  function trendCategoryOrder(a, b) {
+    if (a.total !== b.total) return b.total - a.total;
+    if (a.model !== b.model) return a.model < b.model ? -1 : 1;
+    return Number(a.aggregate) - Number(b.aggregate);
+  }
+
+  function buildTrendLayout(summary) {
+    const buckets = Array.isArray(summary?.series) ? summary.series : [];
+    const totals = new Map();
+    const bucketValues = buckets.map((bucket) => {
+      const values = new Map();
+      for (const token of bucket.tokens || []) {
+        const model = String(token.model || "");
+        const value = Number(token.tokens || 0);
+        if (!model || value <= 0) continue;
+        const normalized = { model, aggregate: Boolean(token.aggregate) };
+        const key = trendCategoryKey(normalized);
+        values.set(key, (values.get(key) || 0) + value);
+        let category = totals.get(key);
+        if (!category) {
+          category = { ...normalized, key, total: 0 };
+          totals.set(key, category);
+        }
+        category.total += value;
+      }
+      return values;
+    });
+
+    const ranked = [...totals.values()].sort(trendCategoryOrder);
+    const visible = ranked.slice(0, STATS_COLORS.length);
+    if (ranked.length > STATS_COLORS.length) {
+      for (const aggregate of ranked.filter((category) => category.aggregate)) {
+        if (visible.includes(aggregate)) continue;
+        let replaceAt = -1;
+        for (let idx = visible.length - 1; idx >= 0; idx--) {
+          if (!visible[idx].aggregate) {
+            replaceAt = idx;
+            break;
+          }
+        }
+        if (replaceAt >= 0) visible[replaceAt] = aggregate;
+      }
+      visible.sort(trendCategoryOrder);
+    }
+
+    let modelColorIndex = 0;
+    for (const category of visible) {
+      category.color = category.aggregate
+        ? STATS_AGGREGATE_COLOR
+        : STATS_COLORS[modelColorIndex++ % STATS_COLORS.length];
+    }
+
+    const visibleKeys = new Set(visible.map((category) => category.key));
+    const hidden = ranked.filter((category) => !visibleKeys.has(category.key));
+    const categories = [...visible];
+    if (hidden.length) {
+      categories.push({
+        key: "trend:other",
+        label: `其他 ${hidden.length}${ranked.some((category) => category.aggregate) ? " 项" : " 个模型"}`,
+        color: STATS_OTHER_COLOR,
+        hiddenKeys: new Set(hidden.map((category) => category.key)),
+      });
+    }
+    return { categories, bucketValues };
+  }
+
+  function renderLegend(layout) {
     const legend = document.querySelector("#stats-legend");
     const barsHost = document.querySelector("#stats-bars");
     if (!legend) return;
     legend.replaceChildren();
-    const models = (summary?.models || []).filter((m) => (m.total_tokens || 0) > 0);
-    if (!models.length) return;
-    const pal = modelColorMap(summary);
-    const top = models.slice(0, STATS_COLORS.length);
-    for (const m of top) {
+    for (const category of layout.categories) {
       const item = el("span", undefined, "legend-item");
-      item.setAttribute("data-hl-key", m.model);
+      item.setAttribute("data-hl-key", category.key);
       const swatch = el("span", undefined, "legend-swatch");
-      swatch.style.background = pal.get(m.model) || STATS_OTHER_COLOR;
-      const label = el("span", middleEllipsis(m.model, 24));
-      label.title = m.model;
+      swatch.style.background = category.color;
+      const name = category.label || category.model;
+      const label = el("span", middleEllipsis(name, 24));
+      label.title = category.model || name;
       item.append(swatch, label);
       item.addEventListener("mouseenter", () => {
-        setStatsHl(barsHost, m.model);
-        setStatsHl(legend, m.model);
+        setStatsHl(barsHost, category.key);
+        setStatsHl(legend, category.key);
       });
       item.addEventListener("mouseleave", () => {
         setStatsHl(barsHost, null);
@@ -573,16 +641,9 @@
       });
       legend.append(item);
     }
-    if (models.length > STATS_COLORS.length) {
-      const other = el("span", undefined, "legend-item");
-      const swatch = el("span", undefined, "legend-swatch");
-      swatch.style.background = STATS_OTHER_COLOR;
-      other.append(swatch, el("span", `其他 ${models.length - STATS_COLORS.length} 个模型`));
-      legend.append(other);
-    }
   }
 
-  function renderBars(summary) {
+  function renderBars(summary, layout) {
     const host = document.querySelector("#stats-bars");
     if (!host) return;
     host.replaceChildren();
@@ -599,9 +660,15 @@
     const padB = 28;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
-    const totals = series.map((b) => (b.tokens || []).reduce((q, v) => q + (v.tokens || 0), 0));
+    const barValues = series.map((bucket, idx) => layout.categories.map((category) => {
+      const values = layout.bucketValues[idx] || new Map();
+      if (!category.hiddenKeys) return { category, tokens: values.get(category.key) || 0 };
+      let tokens = 0;
+      for (const key of category.hiddenKeys) tokens += values.get(key) || 0;
+      return { category, tokens };
+    }));
+    const totals = barValues.map((values) => values.reduce((sum, item) => sum + item.tokens, 0));
     const max = Math.max(...totals, 1);
-    const pal = modelColorMap(summary);
     const svg = svgNode("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "模型按时间分桶堆叠用量图" });
 
     for (const frac of [0, 0.5, 1]) {
@@ -619,9 +686,8 @@
     series.forEach((b, idx) => {
       const x = padL + step * idx + (step - bw) / 2;
       let acc = 0;
-      const sorted = [...(b.tokens || [])].sort((a, c) => (c.tokens || 0) - (a.tokens || 0));
-      for (const v of sorted) {
-        const hgt = ((v.tokens || 0) / max) * plotH;
+      for (const item of barValues[idx]) {
+        const hgt = (item.tokens / max) * plotH;
         if (hgt <= 0) continue;
         const segGap = acc > 0 && hgt > 3 ? 1.5 : 0;
         svg.append(svgNode("rect", {
@@ -630,8 +696,8 @@
           width: bw,
           height: Math.max(1, hgt - segGap),
           rx: acc + hgt >= (totals[idx] / max) * plotH - 0.5 ? 2.5 : 0,
-          fill: pal.get(v.model) || STATS_OTHER_COLOR,
-          "data-hl-key": v.model,
+          fill: item.category.color,
+          "data-hl-key": item.category.key,
           class: "bar-seg",
         }));
         acc += hgt;
@@ -647,14 +713,14 @@
         width: step,
         height: plotH,
         fill: "transparent",
+        class: "bar-zone",
       });
       zone.addEventListener("mousemove", (ev) => {
-        const tipRows = sorted.length
-          ? sorted.slice(0, 8).map((v) => ({
-            color: pal.get(v.model) || STATS_OTHER_COLOR,
-            text: `${v.model} · ${fmtCompact(v.tokens)} (${totals[idx] > 0 ? ((v.tokens / totals[idx]) * 100).toFixed(1) : "0.0"}%)`,
-          }))
-          : [{ color: "#cbd5e1", text: "该时段暂无消费记录" }];
+        const tipRows = barValues[idx].filter((item) => item.tokens > 0).map((item) => ({
+          color: item.category.color,
+          text: `${item.category.label || item.category.model} · ${fmtCompact(item.tokens)} (${totals[idx] > 0 ? ((item.tokens / totals[idx]) * 100).toFixed(1) : "0.0"}%)`,
+        }));
+        if (!tipRows.length) tipRows.push({ color: "#cbd5e1", text: "该时段暂无消费记录" });
         showStatsTip(ev, `${bucketLabel(b.start)} · 合计 ${fmtCompact(totals[idx])} tokens`, tipRows, null);
       });
       zone.addEventListener("mouseleave", hideStatsTip);
@@ -767,8 +833,9 @@
     renderDonut(distRows, totalTokens);
     renderStatsRows(document.querySelector("#stats-dist-list"), distRows, document.querySelector("#stats-donut"), statsDim === "account");
 
-    renderLegend(s);
-    renderBars(s);
+    const trend = buildTrendLayout(s);
+    renderLegend(trend);
+    renderBars(s, trend);
     renderStatsRows(document.querySelector("#stats-model-list"), buildStatsRows(s, "model"), document.querySelector("#stats-bars"), false);
   }
 

@@ -16,6 +16,11 @@ import (
 
 var ErrInvalidWindow = errors.New("window must be 24h, 7d, or 30d")
 
+type usageTrendKey struct {
+	model     string
+	aggregate bool
+}
+
 type windowSpec struct {
 	duration      time.Duration
 	bucketSeconds int64
@@ -127,7 +132,7 @@ func (s *Service) UsageSummary(ctx context.Context, window string, forceRefresh 
 	}
 
 	modelAgg := map[string]*provider.UsageSummaryModel{}
-	bucketAgg := map[int64]map[string]int64{}
+	bucketAgg := map[int64]map[usageTrendKey]int64{}
 
 	type accountResult struct {
 		acc     storage.Account
@@ -219,12 +224,12 @@ func (s *Service) UsageSummary(ctx context.Context, window string, forceRefresh 
 		for _, b := range siteSummary.Series {
 			bm := bucketAgg[b.Start]
 			if bm == nil {
-				bm = map[string]int64{}
+				bm = map[usageTrendKey]int64{}
 				bucketAgg[b.Start] = bm
 			}
 			for _, tok := range b.Tokens {
 				if tok.Tokens > 0 {
-					bm[tok.Model] += tok.Tokens
+					bm[usageTrendKey{model: tok.Model, aggregate: tok.Aggregate}] += tok.Tokens
 				}
 			}
 		}
@@ -287,16 +292,19 @@ func (s *Service) UsageSummary(ctx context.Context, window string, forceRefresh 
 		for bucketStart := firstBucket; bucketStart <= lastBucket; bucketStart += spec.bucketSeconds {
 			bm := bucketAgg[bucketStart]
 			tokens := make([]provider.UsageModelTokens, 0, len(bm))
-			for model, n := range bm {
+			for key, n := range bm {
 				if n > 0 {
-					tokens = append(tokens, provider.UsageModelTokens{Model: model, Tokens: n})
+					tokens = append(tokens, provider.UsageModelTokens{Model: key.model, Tokens: n, Aggregate: key.aggregate})
 				}
 			}
 			sort.Slice(tokens, func(i, j int) bool {
 				if tokens[i].Tokens != tokens[j].Tokens {
 					return tokens[i].Tokens > tokens[j].Tokens
 				}
-				return tokens[i].Model < tokens[j].Model
+				if tokens[i].Model != tokens[j].Model {
+					return tokens[i].Model < tokens[j].Model
+				}
+				return !tokens[i].Aggregate && tokens[j].Aggregate
 			})
 			out.Series = append(out.Series, provider.UsageSeriesBucket{Start: bucketStart, Tokens: tokens})
 		}

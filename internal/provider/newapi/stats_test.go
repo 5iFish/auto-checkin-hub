@@ -86,6 +86,13 @@ func TestNewAPIUsageSummaryAggregationPaginationAndCost(t *testing.T) {
 	if len(summary.Series) != 2 {
 		t.Fatalf("expected 2 hourly buckets, got %+v", summary.Series)
 	}
+	for _, bucket := range summary.Series {
+		for _, token := range bucket.Tokens {
+			if token.Aggregate {
+				t.Fatalf("NewAPI model series must not be marked as aggregate: %+v", token)
+			}
+		}
+	}
 }
 
 func TestNewAPIUsageSummaryTruncationAndMissingRatio(t *testing.T) {

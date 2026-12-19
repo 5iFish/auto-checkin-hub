@@ -77,6 +77,11 @@ func TestSub2APIUsageSummarySnapshotV2WithModelBreakdown(t *testing.T) {
 	if len(summary.Series) != 1 || len(summary.Series[0].Tokens) != 2 {
 		t.Fatalf("unexpected series: %+v", summary.Series)
 	}
+	for _, token := range summary.Series[0].Tokens {
+		if token.Aggregate {
+			t.Fatalf("real model breakdown must not mark a series as aggregate: %+v", token)
+		}
+	}
 }
 
 func TestSub2APIUsageSummaryLegacyFallback(t *testing.T) {
@@ -203,5 +208,48 @@ func TestSub2APIUsageSummaryDedicatedEndpointsAndForbiddenErrors(t *testing.T) {
 	}
 	if stats.Health == nil || len(stats.Health.Buckets) != 48 {
 		t.Fatalf("expected 48-bucket health struct: %+v", stats.Health)
+	}
+}
+
+func TestSub2APIUsageSummaryMarksTrendWithoutModelBreakdownAsAggregate(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/usage/dashboard/snapshot-v2" {
+			http.NotFound(w, r)
+			return
+		}
+		reply(w, map[string]any{
+			"stats": map[string]any{"total_tokens": 900},
+			"models": []any{
+				map[string]any{"model": "model-a", "total_tokens": 500},
+				map[string]any{"model": "model-b", "total_tokens": 400},
+			},
+			"trend": []any{
+				map[string]any{
+					"timestamp":    now.Add(-time.Hour).Format(time.RFC3339),
+					"total_tokens": 900,
+				},
+			},
+		})
+	}))
+	defer server.Close()
+
+	summary, err := New(server.Client()).GetUsageSummary(context.Background(), testSession(server.URL, provider.Credentials{"access_token": []byte("tok")}), provider.UsageWindowQuery{
+		Window:        "24h",
+		Start:         now.Add(-24 * time.Hour).Unix(),
+		End:           now.Unix(),
+		BucketSeconds: 3600,
+		Timezone:      "UTC",
+		MaxPages:      5,
+	})
+	if err != nil {
+		t.Fatalf("GetUsageSummary failed: %v", err)
+	}
+	if len(summary.Series) != 1 || len(summary.Series[0].Tokens) != 1 {
+		t.Fatalf("expected one aggregate trend series, got %+v", summary.Series)
+	}
+	token := summary.Series[0].Tokens[0]
+	if token.Model != "Sub2API 汇总" || token.Tokens != 900 || !token.Aggregate {
+		t.Fatalf("expected explicit site aggregate marker, got %+v", token)
 	}
 }

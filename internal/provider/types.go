@@ -218,8 +218,9 @@ type ModelUsage struct {
 }
 
 type UsageModelTokens struct {
-	Model  string `json:"model"`
-	Tokens int64  `json:"tokens"`
+	Model     string `json:"model"`
+	Tokens    int64  `json:"tokens"`
+	Aggregate bool   `json:"aggregate,omitempty"`
 }
 
 type UsageSeriesBucket struct {

@@ -147,6 +147,63 @@ func TestUsageSummaryCrossProviderCacheAndFailureIsolation(t *testing.T) {
 	}
 }
 
+func TestUsageSummaryPreservesAggregateTrendMarkerInCache(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Hour)
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/usage/dashboard/snapshot-v2" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 0,
+			"data": map[string]any{
+				"stats": map[string]any{"total_tokens": 900},
+				"models": []any{
+					map[string]any{"model": "model-a", "total_tokens": 500},
+					map[string]any{"model": "model-b", "total_tokens": 400},
+				},
+				"trend": []any{
+					map[string]any{"timestamp": now.Add(-time.Hour).Format(time.RFC3339), "total_tokens": 900},
+				},
+			},
+		})
+	}))
+	defer site.Close()
+
+	store := testSub2Store(t)
+	service := NewService(store, provider.NewRegistry(sub2api.New(site.Client())), nil, nil)
+	if _, err := service.Create(ctx, Input{
+		Name: "aggregate-trend", SiteType: provider.SiteSub2API, BaseURL: site.URL,
+		Credentials: map[string]string{"access_token": "tok"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	refreshed, err := service.UsageSummary(ctx, "24h", true)
+	if err != nil {
+		t.Fatalf("forced summary refresh failed: %v", err)
+	}
+	assertAggregate := func(summary provider.UsageSummary) {
+		t.Helper()
+		for _, bucket := range summary.Series {
+			for _, token := range bucket.Tokens {
+				if token.Model == "Sub2API 汇总" && token.Aggregate {
+					return
+				}
+			}
+		}
+		t.Fatalf("aggregate marker was lost from summary series: %+v", summary.Series)
+	}
+	assertAggregate(refreshed)
+
+	cached, err := service.UsageSummary(ctx, "24h", false)
+	if err != nil || !cached.FromCache {
+		t.Fatalf("expected cached summary, from_cache=%v err=%v", cached.FromCache, err)
+	}
+	assertAggregate(cached)
+}
+
 func TestUsageSummaryUsesAccountBoundProxy(t *testing.T) {
 	ctx := context.Background()
 	store := testSub2Store(t)
