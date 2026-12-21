@@ -239,6 +239,11 @@
       </div>
     </section>
   </dialog>
+  <dialog id="browser-takeover-dialog" class="image-viewer browser-takeover-dialog" aria-labelledby="browser-takeover-title">
+    <div class="dialog-header"><div><h2 id="browser-takeover-title">浏览器登录接管</h2><p id="browser-takeover-status" role="status">正在连接…</p></div><button class="button button-quiet dialog-close" type="button" data-close aria-label="关闭">关闭</button></div>
+    <img id="browser-takeover-frame" alt="账号浏览器实时画面，可点击并输入键盘操作" tabindex="0">
+    <div class="dialog-footer"><button id="browser-takeover-clear" class="button button-secondary" type="button">清除画面</button><button id="browser-takeover-stop" class="button button-secondary" type="button">停止接管</button></div>
+  </dialog>
   <dialog id="resource-dialog" class="editor-dialog" aria-labelledby="resource-title">
     <form id="resource-form" class="editor-card" autocomplete="off">
       <div class="dialog-header">

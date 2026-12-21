@@ -8,6 +8,7 @@ const vm = require("node:vm");
 const staticDir = path.join(__dirname, "static");
 const indexHTML = fs.readFileSync(path.join(staticDir, "index.html"), "utf8");
 const adminJS = fs.readFileSync(path.join(staticDir, "admin.js"), "utf8");
+const appJS = fs.readFileSync(path.join(staticDir, "app.js"), "utf8");
 
 function makeNode(tag) {
   const node = {
@@ -360,4 +361,15 @@ test("proxy list displays explicit bindings clearly and allows unbinding legacy 
   const put = requests.find((r) => r.method === "PUT");
   assert.ok(put, "expected PUT /api/v1/proxies/3 request");
   assert.equal(put.body.account_id, 0, "unchecking keep_legacy_account must send account_id=0");
+});
+
+test("persistent browser login takeover has authenticated ticket, live controls, and stop/clear actions", () => {
+  assert.match(indexHTML, /id="browser-takeover-dialog"/);
+  assert.match(indexHTML, /id="browser-takeover-frame"/);
+  assert.match(appJS, /\/api\/v1\/browser\/sessions\/\$\{account\.id\}\/ticket/);
+  assert.match(appJS, /new WebSocket\(streamURL\)/);
+  assert.match(appJS, /persistentSession\.login_required \|\| persistentSession\.challenge/);
+  assert.match(appJS, /browser-takeover-clear/);
+  assert.match(appJS, /browser-takeover-stop/);
+  assert.match(appJS, /runCheckin\(account\.id\)/);
 });

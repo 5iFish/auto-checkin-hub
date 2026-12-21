@@ -52,10 +52,11 @@ type Config struct {
 }
 
 type Manager struct {
-	config     Config
-	mu         sync.Mutex
-	active     map[string]bool
-	persistent map[string]*persistentSession
+	config         Config
+	mu             sync.Mutex
+	active         map[string]bool
+	persistent     map[string]*persistentSession
+	openPersistent func(context.Context, OpenOptions) (Session, error)
 }
 
 type persistentSession struct {
@@ -79,7 +80,9 @@ func NewManager(config Config) *Manager {
 	if config.AgentBrowserBin == "" {
 		config.AgentBrowserBin = os.Getenv(agentbrowser.EnvBinary)
 	}
-	return &Manager{config: config, active: map[string]bool{}, persistent: map[string]*persistentSession{}}
+	manager := &Manager{config: config, active: map[string]bool{}, persistent: map[string]*persistentSession{}}
+	manager.openPersistent = manager.openFresh
+	return manager
 }
 
 // ProfilePath 只使用哈希目录名，拒绝空身份，避免路径穿越及明文身份泄露。
@@ -114,30 +117,26 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 			m.mu.Unlock()
 			return nil, errors.New("该持久化浏览器会话正在使用")
 		}
-		if entry.loginRequired || entry.proxyFingerprint != fingerprint || !sameOrigins(entry.options.AllowedOrigins, options.AllowedOrigins) {
+		if entry.proxyFingerprint != fingerprint || !sameOrigins(entry.options.AllowedOrigins, options.AllowedOrigins) {
 			delete(m.persistent, path)
 			m.mu.Unlock()
 			_ = entry.session.Close()
 			entry = nil
 			m.mu.Lock()
 		}
-		if entry != nil {
-			if live, ok := entry.session.(*rodSession); ok {
-				if _, checkErr := (proto.BrowserGetVersion{}).Call(live.browser); checkErr != nil {
-					delete(m.persistent, path)
-					m.mu.Unlock()
-					_ = entry.session.Close()
-					entry = nil
-					m.mu.Lock()
-				}
-			}
+		if entry != nil && !isSessionAlive(entry.session) {
+			delete(m.persistent, path)
+			m.mu.Unlock()
+			_ = entry.session.Close()
+			entry = nil
+			m.mu.Lock()
 		}
 	}
 	if entry == nil {
 		m.mu.Unlock()
 		// A persistent browser must not inherit the job context: the solver ends
 		// that context after each run, while the browser intentionally remains live.
-		session, openErr := m.openFresh(context.Background(), options)
+		session, openErr := m.openPersistent(context.Background(), options)
 		if openErr != nil {
 			return nil, openErr
 		}
@@ -213,9 +212,16 @@ func proxyFingerprint(p *Proxy) string {
 func (m *Manager) PersistentStatuses() []PersistentStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	statuses := make([]PersistentStatus, 0, len(m.persistent))
+	statuses := make([]PersistentStatus, 0, len(m.config.PersistentAccountIDs))
+	seen := map[int64]bool{}
 	for path, entry := range m.persistent {
-		statuses = append(statuses, PersistentStatus{AccountID: entry.accountID, Profile: filepath.Base(path), Active: entry.leased, Alive: isSessionAlive(entry.session), Observed: entry.observed, LoginRequired: entry.loginRequired, Challenge: entry.challenge})
+		statuses = append(statuses, PersistentStatus{AccountID: entry.accountID, Profile: filepath.Base(path), Configured: true, Resident: true, Active: entry.leased, Alive: isSessionAlive(entry.session), Observed: entry.observed, LoginRequired: entry.loginRequired, Challenge: entry.challenge})
+		seen[entry.accountID] = true
+	}
+	for _, id := range m.config.PersistentAccountIDs {
+		if !seen[id] {
+			statuses = append(statuses, PersistentStatus{AccountID: id, Configured: true})
+		}
 	}
 	return statuses
 }
@@ -223,6 +229,8 @@ func (m *Manager) PersistentStatuses() []PersistentStatus {
 type PersistentStatus struct {
 	AccountID     int64  `json:"account_id"`
 	Profile       string `json:"profile"`
+	Configured    bool   `json:"configured"`
+	Resident      bool   `json:"resident"`
 	Active        bool   `json:"active"`
 	Alive         bool   `json:"alive"`
 	Observed      bool   `json:"observed"`
@@ -231,6 +239,9 @@ type PersistentStatus struct {
 }
 
 func isSessionAlive(session Session) bool {
+	if live, ok := session.(interface{ Alive() bool }); ok {
+		return live.Alive()
+	}
 	live, ok := session.(*rodSession)
 	if !ok {
 		return true

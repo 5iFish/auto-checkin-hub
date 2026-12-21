@@ -23,6 +23,8 @@
   let dashboardRefreshTimer = null;
   let dashboardRefreshInFlight = false;
   let latestAccounts = [];
+  let persistentBrowserSessions = new Map();
+  let activeBrowserTakeover = null;
   const activeRunStarts = new Map();
   const activeJobIDs = new Map();
   const finishedRuns = new Map();
@@ -1217,6 +1219,104 @@
     return `${num} quota`;
   }
 
+  async function openBrowserTakeover(account) {
+    const takeoverDialog = document.querySelector("#browser-takeover-dialog");
+    const frame = document.querySelector("#browser-takeover-frame");
+    const status = document.querySelector("#browser-takeover-status");
+    if (activeBrowserTakeover) activeBrowserTakeover.socket?.close();
+    let ticket;
+    try {
+      status.textContent = "正在申请一次性接管票据…";
+      const response = await api(`/api/v1/browser/sessions/${account.id}/ticket`, { method: "POST" });
+      ticket = response.ticket;
+    } catch (error) {
+      status.textContent = `无法接管：${error.message}`;
+      consoleDialogs.open(takeoverDialog);
+      return;
+    }
+    consoleDialogs.open(takeoverDialog);
+    frame.removeAttribute("src");
+    const streamURL = new URL(`/api/v1/browser/sessions/${account.id}/stream`, window.location.href);
+    streamURL.protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    streamURL.searchParams.set("ticket", ticket);
+    const socket = new WebSocket(streamURL);
+    socket.binaryType = "blob";
+    const state = { socket, abort: new AbortController(), lastMoveAt: 0, imageURL: "", authenticated: false };
+    activeBrowserTakeover = state;
+    status.textContent = "正在连接账号浏览器…";
+    const closeResources = () => {
+      state.abort.abort();
+      if (state.imageURL) URL.revokeObjectURL(state.imageURL);
+      state.imageURL = "";
+      if (activeBrowserTakeover === state) activeBrowserTakeover = null;
+    };
+    socket.addEventListener("open", () => { status.textContent = "已连接；请在页面中完成登录或验证。"; frame.focus(); }, { signal: state.abort.signal });
+    socket.addEventListener("message", async event => {
+      if (typeof event.data !== "string") {
+        if (state.imageURL) URL.revokeObjectURL(state.imageURL);
+        state.imageURL = URL.createObjectURL(event.data);
+        frame.src = state.imageURL;
+        return;
+      }
+      let message;
+      try { message = JSON.parse(event.data); } catch { return; }
+      if (message.type === "authenticated") {
+        state.authenticated = true;
+        status.textContent = "登录/验证已清除，正在恢复签到…";
+        socket.close();
+        takeoverDialog.close();
+        await loadAccounts();
+        void runCheckin(account.id);
+      } else if (message.type === "input_error" || message.type === "stream_error") {
+        status.textContent = message.message || "接管连接异常";
+      }
+    }, { signal: state.abort.signal });
+    socket.addEventListener("error", () => { status.textContent = "接管连接失败；请关闭后重试。"; }, { signal: state.abort.signal });
+    socket.addEventListener("close", () => {
+      closeResources();
+      if (!state.authenticated && takeoverDialog.open) status.textContent = "接管已断开；浏览器会话仍保留。";
+    }, { signal: state.abort.signal });
+    const send = message => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message)); };
+    const point = event => {
+      const rect = frame.getBoundingClientRect();
+      if (!rect.width || !rect.height) return null;
+      return { x: Math.max(0, Math.min(1280, (event.clientX - rect.left) * 1280 / rect.width)), y: Math.max(0, Math.min(900, (event.clientY - rect.top) * 900 / rect.height)) };
+    };
+    frame.addEventListener("click", event => { const at = point(event); if (at) send({ type: "click", ...at }); }, { signal: state.abort.signal });
+    frame.addEventListener("pointermove", event => {
+      const now = performance.now();
+      if (now - state.lastMoveAt < 80) return;
+      state.lastMoveAt = now;
+      const at = point(event);
+      if (at) send({ type: "move", ...at });
+    }, { signal: state.abort.signal });
+    frame.addEventListener("wheel", event => { event.preventDefault(); send({ type: "wheel", delta_x: Math.max(-1200, Math.min(1200, event.deltaX)), delta_y: Math.max(-1200, Math.min(1200, event.deltaY)) }); }, { passive: false, signal: state.abort.signal });
+    frame.addEventListener("keydown", event => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "v") {
+        event.preventDefault();
+        navigator.clipboard?.readText().then(text => { if (text) send({ type: "text", text: text.slice(0, 2048) }); }).catch(() => { status.textContent = "剪贴板读取被浏览器拒绝；可直接在页面中输入。"; });
+        return;
+      }
+      if (event.key === "Control" || event.key === "Meta" || event.key === "Alt" || event.key === "Shift") return;
+      if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) send({ type: "text", text: event.key });
+      else send({ type: "key", key: event.key, modifiers: (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0) });
+      event.preventDefault();
+    }, { signal: state.abort.signal });
+    frame.addEventListener("paste", event => {
+      const text = event.clipboardData?.getData("text/plain");
+      if (text) { event.preventDefault(); send({ type: "text", text: text.slice(0, 2048) }); }
+    }, { signal: state.abort.signal });
+    takeoverDialog.addEventListener("close", () => socket.close(), { once: true });
+  }
+  document.querySelector("#browser-takeover-clear").addEventListener("click", () => {
+    const frame = document.querySelector("#browser-takeover-frame");
+    frame.removeAttribute("src");
+  });
+  document.querySelector("#browser-takeover-stop").addEventListener("click", () => {
+    activeBrowserTakeover?.socket?.close();
+    document.querySelector("#browser-takeover-dialog").close();
+  });
+
   function renderAccount(account) {
     const card = document.createElement("article");
     card.className = "account-card account-card--split";
@@ -1289,6 +1389,10 @@
     actions.setAttribute("aria-label", `${account.name} 操作`);
     const checkinBtn = button(isRunning ? "签到中…" : "立即签到", "button button-primary account-action-primary", () => runCheckin(account.id));
     if (isRunning) checkinBtn.disabled = true;
+    const persistentSession = persistentBrowserSessions.get(Number(account.id));
+    if (persistentSession?.resident && persistentSession.alive && !persistentSession.active && (persistentSession.login_required || persistentSession.challenge)) {
+      actions.append(button("人工登录接管", "button button-quiet button-soft", () => openBrowserTakeover(account)));
+    }
     actions.append(
       checkinBtn,
       button("刷新数据", "button button-quiet", () => refreshAccount(account.id)),
@@ -1354,13 +1458,15 @@
     const token = sessionToken();
     const stateEpoch = accountStateEpoch;
     try {
-      const [result, proxyResult, jobsResult] = await Promise.all([
+      const [result, proxyResult, jobsResult, browserSessions] = await Promise.all([
         api("/api/v1/accounts"),
         api("/api/v1/proxies"),
         api("/api/v1/jobs").catch(() => ({ jobs: null })),
+        api("/api/v1/browser/sessions").catch(() => []),
       ]);
       if (requestID !== accountLoadSequence || epoch !== authEpoch || token !== sessionToken() || stateEpoch !== accountStateEpoch) return;
       proxies = proxyResult.proxies || [];
+      persistentBrowserSessions = new Map((Array.isArray(browserSessions) ? browserSessions : []).map(session => [Number(session.account_id), session]));
       const accounts = result.accounts || [];
       const { activeCount } = syncActiveRuns(accounts, jobsResult.jobs);
       renderAccountsList(accounts);

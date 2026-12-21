@@ -47,6 +47,8 @@ type Server struct {
 	accounts        *account.Service
 	notifications   *notify.Engine
 	browserSessions browserSessionManager
+	takeoverMu      sync.Mutex
+	takeoverTickets map[string]takeoverTicket
 	version         string
 	diagMu          sync.Mutex
 	diagProbeMu     sync.Mutex
@@ -58,6 +60,13 @@ type Server struct {
 type browserSessionManager interface {
 	PersistentStatuses() []browser.PersistentStatus
 	ResetPersistent(int64) error
+	PersistentConfigured(int64) bool
+	AcquirePersistentTakeover(int64) (browser.Takeover, error)
+}
+
+type takeoverTicket struct {
+	accountID int64
+	expiresAt time.Time
 }
 
 func New(cfg config.Config, store *storage.Store, authenticator *auth.Authenticator, providers []provider.SiteProvider) http.Handler {
@@ -82,7 +91,7 @@ func newWithBrowserSessions(cfg config.Config, store *storage.Store, authenticat
 	if len(notifications) > 0 {
 		notifier = notifications[0]
 	}
-	s := &Server{config: cfg, store: store, auth: authenticator, providers: registered, accounts: accounts, notifications: notifier, browserSessions: browserManager, version: Version}
+	s := &Server{config: cfg, store: store, auth: authenticator, providers: registered, accounts: accounts, notifications: notifier, browserSessions: browserManager, takeoverTickets: map[string]takeoverTicket{}, version: Version}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.health)
 	mux.HandleFunc("POST /api/v1/auth/login", s.login)
@@ -93,6 +102,8 @@ func newWithBrowserSessions(cfg config.Config, store *storage.Store, authenticat
 	mux.Handle("GET /api/v1/system/info", s.requireAuth(http.HandlerFunc(s.systemInfo)))
 	mux.Handle("GET /api/v1/browser/sessions", s.requireAuth(http.HandlerFunc(s.browserSessionStatus)))
 	mux.Handle("DELETE /api/v1/browser/sessions/{id}", s.requireAuth(http.HandlerFunc(s.resetBrowserSession)))
+	mux.Handle("POST /api/v1/browser/sessions/{id}/ticket", s.requireAuth(http.HandlerFunc(s.createBrowserTakeoverTicket)))
+	mux.HandleFunc("GET /api/v1/browser/sessions/{id}/stream", s.browserTakeoverStream)
 	mux.Handle("GET /api/v1/accounts", s.requireAuth(http.HandlerFunc(s.listAccounts)))
 	mux.Handle("POST /api/v1/accounts", s.requireAuth(http.HandlerFunc(s.createAccount)))
 	mux.Handle("PUT /api/v1/accounts/{id}", s.requireAuth(http.HandlerFunc(s.updateAccount)))
