@@ -196,6 +196,15 @@ func (t *persistentTakeover) LoginCleared(ctx context.Context) (bool, error) {
 	if !cleared {
 		return false, nil
 	}
+	if t.manager.config.SaveResidentState != nil {
+		state, captureErr := t.session.CaptureResidentState()
+		if captureErr != nil {
+			return false, captureErr
+		}
+		if saveErr := t.manager.config.SaveResidentState(t.entry.accountID, state); saveErr != nil {
+			return false, saveErr
+		}
+	}
 	t.manager.mu.Lock()
 	if t.manager.persistent[t.path] == t.entry {
 		t.entry.observed = true

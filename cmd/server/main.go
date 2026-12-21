@@ -128,6 +128,24 @@ func run(configPath string) error {
 			autoResidentIDs = ids
 			return nil
 		},
+		LoadResidentState: func(accountID int64) ([]byte, error) {
+			var encrypted []byte
+			found, err := store.GetSetting(context.Background(), fmt.Sprintf("browser.resident_state.%d", accountID), &encrypted)
+			if err != nil || !found || len(encrypted) == 0 {
+				return nil, err
+			}
+			return vault.Decrypt(encrypted, []byte(fmt.Sprintf("browser-resident-state:%d", accountID)))
+		},
+		SaveResidentState: func(accountID int64, state []byte) error {
+			encrypted, err := vault.Encrypt(state, []byte(fmt.Sprintf("browser-resident-state:%d", accountID)))
+			if err != nil {
+				return err
+			}
+			return store.SetSetting(context.Background(), fmt.Sprintf("browser.resident_state.%d", accountID), encrypted)
+		},
+		ClearResidentState: func(accountID int64) error {
+			return store.SetSetting(context.Background(), fmt.Sprintf("browser.resident_state.%d", accountID), []byte(nil))
+		},
 	})
 	defer func() {
 		if err := browserManager.Close(); err != nil {

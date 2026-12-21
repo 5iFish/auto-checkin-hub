@@ -51,6 +51,9 @@ type Config struct {
 	PersistentAccountIDs   []int64
 	AutoResidentAccountIDs []int64
 	PersistResident        func(int64, bool) error
+	LoadResidentState      func(int64) ([]byte, error)
+	SaveResidentState      func(int64, []byte) error
+	ClearResidentState     func(int64) error
 }
 
 type Manager struct {
@@ -179,6 +182,24 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 		if openErr != nil {
 			return nil, openErr
 		}
+		if m.config.LoadResidentState != nil {
+			state, loadErr := m.config.LoadResidentState(options.AccountID)
+			if loadErr != nil {
+				_ = session.Close()
+				return nil, loadErr
+			}
+			if len(state) != 0 {
+				restorer, ok := session.(interface{ RestoreResidentState([]byte) error })
+				if !ok {
+					_ = session.Close()
+					return nil, errors.New("persistent browser cannot restore saved session state")
+				}
+				if restoreErr := restorer.RestoreResidentState(state); restoreErr != nil {
+					_ = session.Close()
+					return nil, restoreErr
+				}
+			}
+		}
 		m.mu.Lock()
 		if existing := m.persistent[path]; existing != nil {
 			m.mu.Unlock()
@@ -191,6 +212,11 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 	entry.leased = true
 	m.mu.Unlock()
 	return &persistentLease{Session: entry.session, report: func(state State) {
+		if (state.LoginRequired || state.TOTPRequired) && m.config.ClearResidentState != nil {
+			if err := m.config.ClearResidentState(options.AccountID); err != nil {
+				log.Printf("browser resident_state_clear_failed account=%d reason=%v", options.AccountID, err)
+			}
+		}
 		m.mu.Lock()
 		if current := m.persistent[path]; current == entry {
 			current.observed = true
@@ -520,14 +546,24 @@ func (m *Manager) ResetPersistent(accountID int64) error {
 			return err
 		}
 	}
+	if m.config.ClearResidentState != nil {
+		if err := m.config.ClearResidentState(accountID); err != nil {
+			m.mu.Unlock()
+			return err
+		}
+	}
 	delete(m.autoResidents, accountID)
 	if entry == nil {
 		m.mu.Unlock()
-		return nil
+		return os.RemoveAll(path)
 	}
 	delete(m.persistent, path)
 	m.mu.Unlock()
-	return entry.session.Close()
+	closeErr := entry.session.Close()
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.RemoveAll(path)
 }
 
 func (m *Manager) Close() error {

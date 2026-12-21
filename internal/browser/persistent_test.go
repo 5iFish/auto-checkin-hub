@@ -7,12 +7,17 @@ import (
 
 type retainedTestSession struct {
 	Session
-	closed bool
-	alive  bool
+	closed   bool
+	alive    bool
+	restored []byte
 }
 
 func (s *retainedTestSession) Close() error { s.closed = true; return nil }
 func (s *retainedTestSession) Alive() bool  { return s.alive }
+func (s *retainedTestSession) RestoreResidentState(state []byte) error {
+	s.restored = append([]byte(nil), state...)
+	return nil
+}
 
 func TestPersistentLeaseReusesSessionWithoutClosingIt(t *testing.T) {
 	manager := NewManager(Config{DataDir: t.TempDir(), PersistentAccountIDs: []int64{8}})
@@ -199,6 +204,27 @@ func TestPersistedAutoResidentMarkerEnablesRestartProfileReuse(t *testing.T) {
 	if err := lease.Close(); err != nil || underlying.closed {
 		t.Fatalf("resident profile did not survive its job lease: err=%v closed=%t", err, underlying.closed)
 	}
+}
+
+func TestResidentStateIsRestoredAfterManagerRestart(t *testing.T) {
+	dataDir := t.TempDir()
+	stored := []byte(`{"cookies":[{"name":"session","value":"encrypted-upstream"}]}`)
+	manager := NewManager(Config{DataDir: dataDir, AutoResidentAccountIDs: []int64{77}, LoadResidentState: func(id int64) ([]byte, error) {
+		if id != 77 {
+			t.Fatalf("unexpected account id %d", id)
+		}
+		return stored, nil
+	}})
+	rebuilt := &retainedTestSession{alive: true}
+	manager.openPersistent = func(context.Context, OpenOptions) (Session, error) { return rebuilt, nil }
+	lease, err := manager.Open(context.Background(), OpenOptions{AccountID: 77, ProfileKey: "account:77", AllowedOrigins: []string{"https://site.test"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rebuilt.restored) != string(stored) {
+		t.Fatalf("persisted session state was not restored: %s", rebuilt.restored)
+	}
+	_ = lease.Close()
 }
 
 func TestResetClearsPersistedAutoResidentMarker(t *testing.T) {

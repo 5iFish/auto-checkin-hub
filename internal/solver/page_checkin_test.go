@@ -335,6 +335,9 @@ func TestPageCheckInChallengeAfterClickIsTracedAtActualStep(t *testing.T) {
 	if !errors.Is(err, provider.ErrManualVerificationRequired) {
 		t.Fatalf("expected manual verification after post-click challenge, got %v", err)
 	}
+	if !sess.promoted {
+		t.Fatal("post-action challenge did not promote the exact active session")
+	}
 	traces, err := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
 	if err != nil {
 		t.Fatal(err)

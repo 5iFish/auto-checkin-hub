@@ -1,0 +1,155 @@
+package browser
+
+import (
+	"encoding/json"
+	"errors"
+	"net/url"
+	"strings"
+
+	"github.com/go-rod/rod/lib/proto"
+)
+
+type residentStorageItem struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+type residentOriginStorage struct {
+	Origin         string                `json:"origin"`
+	LocalStorage   []residentStorageItem `json:"local_storage,omitempty"`
+	SessionStorage []residentStorageItem `json:"session_storage,omitempty"`
+}
+
+type residentBrowserState struct {
+	Cookies  []*proto.NetworkCookie  `json:"cookies,omitempty"`
+	Storages []residentOriginStorage `json:"storages,omitempty"`
+}
+
+func (s *rodSession) CaptureResidentState() ([]byte, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.page == nil || s.browser == nil {
+		return nil, errors.New("persistent browser page is unavailable")
+	}
+	state := residentBrowserState{}
+	cookies, err := (proto.NetworkGetAllCookies{}).Call(s.page)
+	if err != nil {
+		return nil, err
+	}
+	for _, cookie := range cookies.Cookies {
+		if cookie != nil && cookieAllowed(cookie.Domain, s.options.AllowedOrigins) {
+			state.Cookies = append(state.Cookies, cookie)
+		}
+	}
+	if err := (proto.DOMStorageEnable{}).Call(s.page); err != nil {
+		return nil, err
+	}
+	for _, rawOrigin := range s.options.AllowedOrigins {
+		origin, err := normalizedOrigin(rawOrigin)
+		if err != nil {
+			continue
+		}
+		storage := residentOriginStorage{Origin: origin}
+		for _, local := range []bool{true, false} {
+			id := &proto.DOMStorageStorageID{SecurityOrigin: origin, IsLocalStorage: local}
+			items, err := (proto.DOMStorageGetDOMStorageItems{StorageID: id}).Call(s.page)
+			if err != nil {
+				continue
+			}
+			for _, item := range items.Entries {
+				if len(item) != 2 || sensitiveStorageKey(item[0]) {
+					continue
+				}
+				saved := residentStorageItem{Key: item[0], Value: item[1]}
+				if local {
+					storage.LocalStorage = append(storage.LocalStorage, saved)
+				} else {
+					storage.SessionStorage = append(storage.SessionStorage, saved)
+				}
+			}
+		}
+		state.Storages = append(state.Storages, storage)
+	}
+	return json.Marshal(state)
+}
+
+func (s *rodSession) RestoreResidentState(encoded []byte) error {
+	var state residentBrowserState
+	if err := json.Unmarshal(encoded, &state); err != nil {
+		return errors.New("saved browser session state is invalid")
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if s.page == nil {
+		return errors.New("persistent browser page is unavailable")
+	}
+	params := make([]*proto.NetworkCookieParam, 0, len(state.Cookies))
+	for _, cookie := range state.Cookies {
+		if cookie == nil || !cookieAllowed(cookie.Domain, s.options.AllowedOrigins) {
+			continue
+		}
+		params = append(params, &proto.NetworkCookieParam{Name: cookie.Name, Value: cookie.Value, Domain: cookie.Domain, Path: cookie.Path, Secure: cookie.Secure, HTTPOnly: cookie.HTTPOnly, SameSite: cookie.SameSite, Expires: cookie.Expires})
+	}
+	if len(params) > 0 {
+		if err := (proto.NetworkSetCookies{Cookies: params}).Call(s.page); err != nil {
+			return err
+		}
+	}
+	if err := (proto.DOMStorageEnable{}).Call(s.page); err != nil {
+		return err
+	}
+	for _, storage := range state.Storages {
+		origin, err := normalizedOrigin(storage.Origin)
+		if err != nil || !AllowedURL(origin, s.options.AllowedOrigins) {
+			continue
+		}
+		for _, pair := range []struct {
+			local bool
+			items []residentStorageItem
+		}{{true, storage.LocalStorage}, {false, storage.SessionStorage}} {
+			id := &proto.DOMStorageStorageID{SecurityOrigin: origin, IsLocalStorage: pair.local}
+			for _, item := range pair.items {
+				if sensitiveStorageKey(item.Key) {
+					continue
+				}
+				if err := (proto.DOMStorageSetDOMStorageItem{StorageID: id, Key: item.Key, Value: item.Value}).Call(s.page); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func normalizedOrigin(raw string) (string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return "", errors.New("invalid origin")
+	}
+	return parsed.Scheme + "://" + parsed.Host, nil
+}
+
+func cookieAllowed(domain string, origins []string) bool {
+	domain = strings.TrimPrefix(strings.ToLower(domain), ".")
+	for _, raw := range origins {
+		origin, err := normalizedOrigin(raw)
+		if err != nil {
+			continue
+		}
+		host, err := url.Parse(origin)
+		if err == nil && (domain == strings.ToLower(host.Hostname()) || strings.HasSuffix(strings.ToLower(host.Hostname()), "."+domain)) {
+			return true
+		}
+	}
+	return false
+}
+
+func sensitiveStorageKey(key string) bool {
+	key = strings.ToLower(key)
+	for _, word := range []string{"pass", "passwd", "otp", "totp", "verification", "captcha", "auth_code", "verify_code"} {
+		if strings.Contains(key, word) {
+			return true
+		}
+	}
+	return false
+}

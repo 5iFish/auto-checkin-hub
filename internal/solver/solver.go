@@ -1376,7 +1376,13 @@ func (s *Solver) verifyPageCheckIn(ctx context.Context, session browser.Session,
 			return state, false, &ClassifiedError{Category: category, Message: fmt.Sprintf("目标站点返回 HTTP %d", state.DocumentStatus)}
 		}
 		if state.Challenge && !challengeAware {
-			return state, false, s.manualVerificationRequired(ctx, request, a, round, step, "post_action_observation")
+			failure := s.manualVerificationRequired(ctx, request, a, round, step, "post_action_observation")
+			if promoter, ok := session.(interface{ PromoteResident(browser.State) error }); ok {
+				if err := promoter.PromoteResident(state); err != nil {
+					failure = errors.Join(failure, err)
+				}
+			}
+			return state, false, failure
 		}
 		if state.Completed && hasVerifiedCheckInEvidence(state) {
 			return state, true, nil
