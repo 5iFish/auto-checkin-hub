@@ -19,6 +19,7 @@ import (
 
 	"github.com/5iFish/auto-checkin-hub/internal/account"
 	"github.com/5iFish/auto-checkin-hub/internal/auth"
+	"github.com/5iFish/auto-checkin-hub/internal/browser"
 	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/notify"
@@ -39,24 +40,38 @@ type scheduleSettings struct {
 	Timezone      string `json:"timezone"`
 }
 type Server struct {
-	config        config.Config
-	store         *storage.Store
-	auth          *auth.Authenticator
-	providers     map[provider.SiteType]provider.SiteProvider
-	accounts      *account.Service
-	notifications *notify.Engine
-	version       string
-	diagMu        sync.Mutex
-	diagProbeMu   sync.Mutex
-	diagCached    agentbrowser.Diagnostic
-	diagCachedBin string
-	diagCachedAt  time.Time
+	config          config.Config
+	store           *storage.Store
+	auth            *auth.Authenticator
+	providers       map[provider.SiteType]provider.SiteProvider
+	accounts        *account.Service
+	notifications   *notify.Engine
+	browserSessions browserSessionManager
+	version         string
+	diagMu          sync.Mutex
+	diagProbeMu     sync.Mutex
+	diagCached      agentbrowser.Diagnostic
+	diagCachedBin   string
+	diagCachedAt    time.Time
+}
+
+type browserSessionManager interface {
+	PersistentStatuses() []browser.PersistentStatus
+	ResetPersistent(int64) error
 }
 
 func New(cfg config.Config, store *storage.Store, authenticator *auth.Authenticator, providers []provider.SiteProvider) http.Handler {
 	return NewWithAccounts(cfg, store, authenticator, providers, nil)
 }
 func NewWithAccounts(cfg config.Config, store *storage.Store, authenticator *auth.Authenticator, providers []provider.SiteProvider, accounts *account.Service, notifications ...*notify.Engine) http.Handler {
+	return newWithBrowserSessions(cfg, store, authenticator, providers, accounts, nil, notifications...)
+}
+
+func NewWithBrowserSessions(cfg config.Config, store *storage.Store, authenticator *auth.Authenticator, providers []provider.SiteProvider, accounts *account.Service, browserManager browserSessionManager, notifications ...*notify.Engine) http.Handler {
+	return newWithBrowserSessions(cfg, store, authenticator, providers, accounts, browserManager, notifications...)
+}
+
+func newWithBrowserSessions(cfg config.Config, store *storage.Store, authenticator *auth.Authenticator, providers []provider.SiteProvider, accounts *account.Service, browserManager browserSessionManager, notifications ...*notify.Engine) http.Handler {
 	registered := make(map[provider.SiteType]provider.SiteProvider, len(providers))
 	for _, p := range providers {
 		if p != nil {
@@ -67,7 +82,7 @@ func NewWithAccounts(cfg config.Config, store *storage.Store, authenticator *aut
 	if len(notifications) > 0 {
 		notifier = notifications[0]
 	}
-	s := &Server{config: cfg, store: store, auth: authenticator, providers: registered, accounts: accounts, notifications: notifier, version: Version}
+	s := &Server{config: cfg, store: store, auth: authenticator, providers: registered, accounts: accounts, notifications: notifier, browserSessions: browserManager, version: Version}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.health)
 	mux.HandleFunc("POST /api/v1/auth/login", s.login)
@@ -76,6 +91,8 @@ func NewWithAccounts(cfg config.Config, store *storage.Store, authenticator *aut
 	mux.Handle("GET /api/v1/preferences", s.requireAuth(http.HandlerFunc(s.getPreferences)))
 	mux.Handle("PUT /api/v1/preferences", s.requireAuth(http.HandlerFunc(s.putPreferences)))
 	mux.Handle("GET /api/v1/system/info", s.requireAuth(http.HandlerFunc(s.systemInfo)))
+	mux.Handle("GET /api/v1/browser/sessions", s.requireAuth(http.HandlerFunc(s.browserSessionStatus)))
+	mux.Handle("DELETE /api/v1/browser/sessions/{id}", s.requireAuth(http.HandlerFunc(s.resetBrowserSession)))
 	mux.Handle("GET /api/v1/accounts", s.requireAuth(http.HandlerFunc(s.listAccounts)))
 	mux.Handle("POST /api/v1/accounts", s.requireAuth(http.HandlerFunc(s.createAccount)))
 	mux.Handle("PUT /api/v1/accounts/{id}", s.requireAuth(http.HandlerFunc(s.updateAccount)))
@@ -225,6 +242,32 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, settings)
 }
+
+func (s *Server) browserSessionStatus(w http.ResponseWriter, r *http.Request) {
+	if s.browserSessions == nil {
+		writeJSON(w, http.StatusOK, []browser.PersistentStatus{})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.browserSessions.PersistentStatuses())
+}
+
+func (s *Server) resetBrowserSession(w http.ResponseWriter, r *http.Request) {
+	if s.browserSessions == nil {
+		writeError(w, http.StatusServiceUnavailable, "persistent browser sessions are unavailable")
+		return
+	}
+	id, err := account.ParseID(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid account id")
+		return
+	}
+	if err := s.browserSessions.ResetPersistent(id); err != nil {
+		writeError(w, http.StatusConflict, "persistent browser reset failed")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	var settings scheduleSettings
 	if err := decodeJSON(w, r, &settings); err != nil {

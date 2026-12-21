@@ -65,3 +65,26 @@ func TestLoadRejectsInvalidIntegerEnvironmentOverride(t *testing.T) {
 		t.Fatalf("expected named environment validation error, got %v", err)
 	}
 }
+
+func TestPersistentBrowserAccountsAreExplicitAndValidated(t *testing.T) {
+	cfg, err := LoadWithEnvironment("", func(key string) (string, bool) {
+		if key == "ACH_BROWSER_PERSISTENT_ACCOUNT_IDS" {
+			return "8,10", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.PersistentBrowserAccountIDs) != 2 || cfg.PersistentBrowserAccountIDs[0] != 8 || cfg.PersistentBrowserAccountIDs[1] != 10 {
+		t.Fatalf("unexpected persistent account IDs: %v", cfg.PersistentBrowserAccountIDs)
+	}
+	if _, err := LoadWithEnvironment("", func(key string) (string, bool) {
+		if key == "ACH_BROWSER_PERSISTENT_ACCOUNT_IDS" {
+			return "8,8", true
+		}
+		return "", false
+	}); err == nil {
+		t.Fatal("duplicate persistent account ID was accepted")
+	}
+}

@@ -47,13 +47,26 @@ type Config struct {
 	// AgentActionTimeout 控制 click_ref/fill/press 等交互动作超时，元素失效时快速失败。
 	AgentActionTimeout time.Duration
 	// NavigateTimeout 控制页面导航与 WaitLoad 的单次子超时；默认 30s。
-	NavigateTimeout time.Duration
+	NavigateTimeout      time.Duration
+	PersistentAccountIDs []int64
 }
 
 type Manager struct {
-	config Config
-	mu     sync.Mutex
-	active map[string]bool
+	config     Config
+	mu         sync.Mutex
+	active     map[string]bool
+	persistent map[string]*persistentSession
+}
+
+type persistentSession struct {
+	session          Session
+	leased           bool
+	options          OpenOptions
+	proxyFingerprint string
+	accountID        int64
+	loginRequired    bool
+	challenge        bool
+	observed         bool
 }
 
 func NewManager(config Config) *Manager {
@@ -66,7 +79,7 @@ func NewManager(config Config) *Manager {
 	if config.AgentBrowserBin == "" {
 		config.AgentBrowserBin = os.Getenv(agentbrowser.EnvBinary)
 	}
-	return &Manager{config: config, active: map[string]bool{}}
+	return &Manager{config: config, active: map[string]bool{}, persistent: map[string]*persistentSession{}}
 }
 
 // ProfilePath 只使用哈希目录名，拒绝空身份，避免路径穿越及明文身份泄露。
@@ -86,6 +99,185 @@ func prepareProfileDirectory(path string) error {
 }
 
 func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error) {
+	if !m.persistentEnabled(options.AccountID) {
+		return m.openFresh(ctx, options)
+	}
+	path, err := ProfilePath(m.config.DataDir, options.ProfileKey)
+	if err != nil {
+		return nil, err
+	}
+	fingerprint := proxyFingerprint(options.Proxy)
+	m.mu.Lock()
+	entry := m.persistent[path]
+	if entry != nil {
+		if entry.leased {
+			m.mu.Unlock()
+			return nil, errors.New("该持久化浏览器会话正在使用")
+		}
+		if entry.loginRequired || entry.proxyFingerprint != fingerprint || !sameOrigins(entry.options.AllowedOrigins, options.AllowedOrigins) {
+			delete(m.persistent, path)
+			m.mu.Unlock()
+			_ = entry.session.Close()
+			entry = nil
+			m.mu.Lock()
+		}
+		if entry != nil {
+			if live, ok := entry.session.(*rodSession); ok {
+				if _, checkErr := (proto.BrowserGetVersion{}).Call(live.browser); checkErr != nil {
+					delete(m.persistent, path)
+					m.mu.Unlock()
+					_ = entry.session.Close()
+					entry = nil
+					m.mu.Lock()
+				}
+			}
+		}
+	}
+	if entry == nil {
+		m.mu.Unlock()
+		// A persistent browser must not inherit the job context: the solver ends
+		// that context after each run, while the browser intentionally remains live.
+		session, openErr := m.openFresh(context.Background(), options)
+		if openErr != nil {
+			return nil, openErr
+		}
+		m.mu.Lock()
+		if existing := m.persistent[path]; existing != nil {
+			m.mu.Unlock()
+			_ = session.Close()
+			return nil, errors.New("持久化浏览器会话并发初始化冲突")
+		}
+		entry = &persistentSession{session: session, options: options, proxyFingerprint: fingerprint, accountID: options.AccountID}
+		m.persistent[path] = entry
+	}
+	entry.leased = true
+	m.mu.Unlock()
+	return &persistentLease{Session: entry.session, report: func(state State) {
+		m.mu.Lock()
+		if current := m.persistent[path]; current == entry {
+			current.observed = true
+			current.loginRequired = state.LoginRequired || state.TOTPRequired
+			current.challenge = state.Challenge
+		}
+		m.mu.Unlock()
+	}, release: func() {
+		m.mu.Lock()
+		if current := m.persistent[path]; current == entry {
+			current.leased = false
+		}
+		m.mu.Unlock()
+	}}, nil
+}
+
+func (m *Manager) persistentEnabled(accountID int64) bool {
+	for _, id := range m.config.PersistentAccountIDs {
+		if id == accountID {
+			return true
+		}
+	}
+	return false
+}
+
+type persistentLease struct {
+	Session
+	once    sync.Once
+	release func()
+	report  func(State)
+}
+
+func (l *persistentLease) Close() error            { l.once.Do(l.release); return nil }
+func (l *persistentLease) ReportState(state State) { l.report(state) }
+
+type PersistentStateReporter interface{ ReportState(State) }
+
+func sameOrigins(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func proxyFingerprint(p *Proxy) string {
+	if p == nil {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(p.URL + "\x00" + p.Username + "\x00" + p.Password))
+	return hex.EncodeToString(sum[:])
+}
+
+func (m *Manager) PersistentStatuses() []PersistentStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	statuses := make([]PersistentStatus, 0, len(m.persistent))
+	for path, entry := range m.persistent {
+		statuses = append(statuses, PersistentStatus{AccountID: entry.accountID, Profile: filepath.Base(path), Active: entry.leased, Alive: isSessionAlive(entry.session), Observed: entry.observed, LoginRequired: entry.loginRequired, Challenge: entry.challenge})
+	}
+	return statuses
+}
+
+type PersistentStatus struct {
+	AccountID     int64  `json:"account_id"`
+	Profile       string `json:"profile"`
+	Active        bool   `json:"active"`
+	Alive         bool   `json:"alive"`
+	Observed      bool   `json:"observed"`
+	LoginRequired bool   `json:"login_required"`
+	Challenge     bool   `json:"challenge"`
+}
+
+func isSessionAlive(session Session) bool {
+	live, ok := session.(*rodSession)
+	if !ok {
+		return true
+	}
+	_, err := (proto.BrowserGetVersion{}).Call(live.browser)
+	return err == nil
+}
+
+func (m *Manager) ResetPersistent(accountID int64) error {
+	if !m.persistentEnabled(accountID) {
+		return errors.New("账号未启用持久化浏览器")
+	}
+	path, err := ProfilePath(m.config.DataDir, fmt.Sprintf("account:%d", accountID))
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	entry := m.persistent[path]
+	if entry == nil {
+		m.mu.Unlock()
+		return nil
+	}
+	if entry.leased {
+		m.mu.Unlock()
+		return errors.New("持久化浏览器会话正在使用")
+	}
+	delete(m.persistent, path)
+	m.mu.Unlock()
+	return entry.session.Close()
+}
+
+func (m *Manager) Close() error {
+	m.mu.Lock()
+	entries := make([]*persistentSession, 0, len(m.persistent))
+	for _, entry := range m.persistent {
+		entries = append(entries, entry)
+	}
+	m.persistent = map[string]*persistentSession{}
+	m.mu.Unlock()
+	var result error
+	for _, entry := range entries {
+		result = errors.Join(result, entry.session.Close())
+	}
+	return result
+}
+
+func (m *Manager) openFresh(ctx context.Context, options OpenOptions) (Session, error) {
 	if len(options.AllowedOrigins) == 0 {
 		return nil, errors.New("浏览器需要明确的授权来源白名单")
 	}

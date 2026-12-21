@@ -29,6 +29,7 @@ type Cookie struct {
 type Proxy struct{ URL, Username, Password string }
 
 type OpenOptions struct {
+	AccountID  int64
 	ProfileKey string
 	Proxy      *Proxy
 	Goal       Goal // OAuth 回调必须在导航前配置，避免浏览器提前消费 code。

@@ -24,6 +24,7 @@ services:
       # 共享远程 CDP（ACH_BROWSER_CDP_URL）无法安全绑定独立 BrowserContext，涉及 agent-browser / 页面签到时会 fail-closed。
       ACH_BROWSER_CDP_URL: ${ACH_BROWSER_CDP_URL:-}
       ACH_BROWSER_HEADFUL: ${ACH_BROWSER_HEADFUL:-false}
+      ACH_BROWSER_PERSISTENT_ACCOUNT_IDS: ${ACH_BROWSER_PERSISTENT_ACCOUNT_IDS:-8,10}
       ACH_AGENT_BROWSER_BIN: ${ACH_AGENT_BROWSER_BIN:-agent-browser}
       ACH_BROWSER_SAVE_SCREENSHOTS: ${ACH_BROWSER_SAVE_SCREENSHOTS:-false}
     healthcheck:

@@ -494,8 +494,18 @@ func (e *auditError) Error() string      { return "无法写入交互审计记�
 func (e *auditError) Unwrap() error      { return e.err }
 func (e *auditError) NonRetryable() bool { return true }
 
+func observeSession(ctx context.Context, session browser.Session, goal browser.Goal) (browser.State, error) {
+	state, err := session.Observe(ctx, goal)
+	if err == nil {
+		if reporter, ok := session.(browser.PersistentStateReporter); ok {
+			reporter.ReportState(state)
+		}
+	}
+	return state, err
+}
+
 func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a Access, p storage.Proxy, round int) (Result, error) {
-	opts := browser.OpenOptions{ProfileKey: a.ProfileKey, AllowedOrigins: a.AllowedOrigins, Goal: a.Goal}
+	opts := browser.OpenOptions{AccountID: a.AccountID, ProfileKey: a.ProfileKey, AllowedOrigins: a.AllowedOrigins, Goal: a.Goal}
 	if p.ID != 0 {
 		opts.Proxy = &browser.Proxy{URL: p.URL, Username: p.Username, Password: p.Password}
 	}
@@ -581,7 +591,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	var lastPassiveState browser.State
 	var lastPassiveErr error
 	for i := 0; i < passiveLimit; i++ {
-		state, err := session.Observe(ctx, a.Goal)
+		state, err := observeSession(ctx, session, a.Goal)
 		if err != nil {
 			if ctx.Err() != nil {
 				return Result{}, ctx.Err()
@@ -699,7 +709,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			return Result{}, ctx.Err()
 		}
 		start = s.options.Now()
-		state, err := session.Observe(ctx, a.Goal)
+		state, err := observeSession(ctx, session, a.Goal)
 		if err != nil {
 			if e := s.trace(ctx, request, a, round, step, "observe", "failed", "", start, nil, nil, nil); e != nil {
 				return Result{}, e
@@ -1157,7 +1167,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			return Result{}, manualVerification(s.options.MaxSteps, "final_observation")
 		}
 	} else {
-		state, err := session.Observe(ctx, a.Goal)
+		state, err := observeSession(ctx, session, a.Goal)
 		if err != nil {
 			if ctx.Err() != nil {
 				return Result{}, ctx.Err()
@@ -1223,7 +1233,7 @@ func (s *Solver) waitPostLoginTransition(ctx context.Context, session browser.Se
 		if err := s.options.Sleep(ctx, s.options.PollInterval); err != nil {
 			return browser.State{}, err
 		}
-		state, err := session.Observe(ctx, goal)
+		state, err := observeSession(ctx, session, goal)
 		if err != nil {
 			if ctx.Err() != nil {
 				return browser.State{}, ctx.Err()
@@ -1335,7 +1345,7 @@ func (s *Solver) verifyPageCheckIn(ctx context.Context, session browser.Session,
 	// 未授权账号保持原有的 fail-closed 行为。
 	challengeAware := autoVerifyChallenges(a) && s.options.Vision != nil
 	for i := 0; i < browserActionSettleChecks; i++ {
-		observed, err := session.Observe(ctx, a.Goal)
+		observed, err := observeSession(ctx, session, a.Goal)
 		if err != nil {
 			return browser.State{}, false, err
 		}

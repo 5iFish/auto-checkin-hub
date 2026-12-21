@@ -14,11 +14,12 @@ import (
 
 // Config contains the runtime configuration. Environment variables use the ACH_ prefix.
 type Config struct {
-	Server    ServerConfig   `yaml:"server"`
-	DataDir   string         `yaml:"data_dir"`
-	MasterKey string         `yaml:"master_key,omitempty"`
-	Auth      AuthConfig     `yaml:"auth"`
-	Schedule  ScheduleConfig `yaml:"schedule"`
+	Server                      ServerConfig   `yaml:"server"`
+	DataDir                     string         `yaml:"data_dir"`
+	MasterKey                   string         `yaml:"master_key,omitempty"`
+	Auth                        AuthConfig     `yaml:"auth"`
+	Schedule                    ScheduleConfig `yaml:"schedule"`
+	PersistentBrowserAccountIDs []int64        `yaml:"persistent_browser_account_ids,omitempty"`
 }
 
 type ServerConfig struct {
@@ -94,6 +95,19 @@ func (c *Config) applyEnvironment(lookup func(string) (string, bool)) error {
 		}
 		c.Schedule.JitterMinutes = minutes
 	}
+	if value, ok := lookup("ACH_BROWSER_PERSISTENT_ACCOUNT_IDS"); ok {
+		c.PersistentBrowserAccountIDs = nil
+		for _, raw := range strings.Split(value, ",") {
+			if strings.TrimSpace(raw) == "" {
+				continue
+			}
+			id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+			if err != nil {
+				return fmt.Errorf("ACH_BROWSER_PERSISTENT_ACCOUNT_IDS must be comma-separated positive integers: %w", err)
+			}
+			c.PersistentBrowserAccountIDs = append(c.PersistentBrowserAccountIDs, id)
+		}
+	}
 	return nil
 }
 
@@ -120,6 +134,13 @@ func (c Config) Validate() error {
 	}
 	if _, err := time.LoadLocation(c.Schedule.Timezone); err != nil {
 		return fmt.Errorf("invalid schedule.timezone: %w", err)
+	}
+	seen := map[int64]bool{}
+	for _, id := range c.PersistentBrowserAccountIDs {
+		if id <= 0 || seen[id] {
+			return errors.New("persistent_browser_account_ids must contain unique positive account IDs")
+		}
+		seen[id] = true
 	}
 	return nil
 }

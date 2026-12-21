@@ -99,16 +99,23 @@ func run(configPath string) error {
 	newAPIProvider := newapi.New(nil)
 	registry := provider.NewRegistry(newAPIProvider, sub2api.New(nil))
 	vision := storeVision{store: store}
+	browserManager := browser.NewManager(browser.Config{
+		DataDir:              cfg.DataDir,
+		Binary:               os.Getenv("ACH_BROWSER_BIN"),
+		CDPURL:               os.Getenv("ACH_BROWSER_CDP_URL"),
+		Headful:              envBoolDefault("ACH_BROWSER_HEADFUL", false),
+		Stealth:              envBoolDefault("ACH_BROWSER_STEALTH", true),
+		AgentBrowserBin:      os.Getenv("ACH_AGENT_BROWSER_BIN"),
+		PersistentAccountIDs: cfg.PersistentBrowserAccountIDs,
+	})
+	defer func() {
+		if err := browserManager.Close(); err != nil {
+			log.Printf("close persistent browsers: %v", err)
+		}
+	}()
 	challengeSolver, err := solver.New(solver.Options{
-		Browser: browser.NewManager(browser.Config{
-			DataDir:         cfg.DataDir,
-			Binary:          os.Getenv("ACH_BROWSER_BIN"),
-			CDPURL:          os.Getenv("ACH_BROWSER_CDP_URL"),
-			Headful:         envBoolDefault("ACH_BROWSER_HEADFUL", false),
-			Stealth:         envBoolDefault("ACH_BROWSER_STEALTH", true),
-			AgentBrowserBin: os.Getenv("ACH_AGENT_BROWSER_BIN"),
-		}),
-		Vision: vision, Store: store, Resolve: solver.StoreResolver(store), Persist: solver.StorePersister(store), SaveScreenshots: os.Getenv("ACH_BROWSER_SAVE_SCREENSHOTS") == "true",
+		Browser: browserManager,
+		Vision:  vision, Store: store, Resolve: solver.StoreResolver(store), Persist: solver.StorePersister(store), SaveScreenshots: os.Getenv("ACH_BROWSER_SAVE_SCREENSHOTS") == "true",
 	})
 	if err != nil {
 		return fmt.Errorf("initialize challenge solver: %w", err)
@@ -149,7 +156,7 @@ func run(configPath string) error {
 	accounts.SetChallengeSolver(challengeSolver)
 	server := &http.Server{
 		Addr:              cfg.Server.Addr,
-		Handler:           web.NewWithAccounts(cfg, store, authenticator, registry.All(), accounts, notifications),
+		Handler:           web.NewWithBrowserSessions(cfg, store, authenticator, registry.All(), accounts, browserManager, notifications),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,

@@ -157,9 +157,12 @@ OAuth 只支持同一标签页授权流程；硬件密钥、新窗口、多步�
 | `schedule.timezone` | `ACH_SCHEDULE_TIMEZONE` | `Asia/Shanghai` |
 | 浏览器（仅环境变量） | `ACH_BROWSER_BIN` / `ACH_BROWSER_CDP_URL` | 自动探测本机浏览器 |
 | 本地有头模式（仅环境变量） | `ACH_BROWSER_HEADFUL` | `false` |
+| 持久浏览器账号 ID | `ACH_BROWSER_PERSISTENT_ACCOUNT_IDS` | Compose: `8,10`; otherwise disabled |
 | 截图保存（仅环境变量） | `ACH_BROWSER_SAVE_SCREENSHOTS` | `false` |
 
 控制台排程保存到 SQLite 并更新账号排程；既有持久账号排程优先于启动环境默认值。主密钥支持 32 字节原始值、64 位 hex 或 Base64；不要在已有数据库上更换，否则密文不可解密。
+
+持久浏览器只对显式配置的账号启用，常驻进程不设 idle timeout，重启服务后从各自隔离的 Profile 恢复。管理员可通过 `GET /api/v1/browser/sessions` 查看进程及最近观测到的登录/挑战状态，并通过 `DELETE /api/v1/browser/sessions/{id}` 重置空闲会话。
 
 除 `/health`、`/auth/login` 外，下列路径均在 `/api/v1` 下且需要 `Authorization: Bearer <token>`：
 
@@ -168,6 +171,8 @@ OAuth 只支持同一标签页授权流程；硬件密钥、新窗口、多步�
 | GET | `/health` | 健康探针，无敏感信息 |
 | POST | `/auth/login` | 管理员凭据换取 12h Session |
 | GET / PUT | `/settings` | 排程 |
+| GET | `/browser/sessions` | 持久浏览器状态 |
+| DELETE | `/browser/sessions/{id}` | 重置空闲持久浏览器 |
 | GET | `/system/info` | 版本、Provider、浏览器配置状态（不探测远端连通） |
 | GET / POST | `/accounts` | 账号列表/创建 |
 | PUT / DELETE | `/accounts/{id}` | 编辑/删除 |
