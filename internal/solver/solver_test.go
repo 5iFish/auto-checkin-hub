@@ -55,14 +55,15 @@ func (f *fakeFactory) Open(ctx context.Context, o browser.OpenOptions) (browser.
 }
 
 type fakeSession struct {
-	state   browser.State
-	actions []llm.Decision
-	fills   []browser.LoginInput
-	cookies []browser.Cookie
-	closed  bool
-	observe func(*fakeSession) browser.State
-	execute func(*fakeSession, llm.Decision) error
-	fill    func(*fakeSession, browser.LoginInput)
+	state    browser.State
+	actions  []llm.Decision
+	fills    []browser.LoginInput
+	cookies  []browser.Cookie
+	closed   bool
+	promoted bool
+	observe  func(*fakeSession) browser.State
+	execute  func(*fakeSession, llm.Decision) error
+	fill     func(*fakeSession, browser.LoginInput)
 }
 
 func (f *fakeSession) Navigate(ctx context.Context, u string) error             { f.state.URL = u; return nil }
@@ -97,7 +98,8 @@ func (f *fakeSession) Cookies(ctx context.Context, urls []string) ([]browser.Coo
 	}
 	return f.cookies, nil
 }
-func (f *fakeSession) Close() error { f.closed = true; return nil }
+func (f *fakeSession) Close() error                        { f.closed = true; return nil }
+func (f *fakeSession) PromoteResident(browser.State) error { f.promoted = true; return nil }
 
 func testStore(t *testing.T) (*storage.Store, int64) {
 	t.Helper()
@@ -197,6 +199,9 @@ func TestDetectedInteractiveChallengeStopsBeforeVisionActions(t *testing.T) {
 	}
 	if len(session.actions) != 0 || vision.calls != 0 {
 		t.Fatalf("interactive verification must not cause browser or model actions, actions=%v vision_calls=%d", session.actions, vision.calls)
+	}
+	if !session.promoted {
+		t.Fatal("manual challenge failure did not request resident session promotion")
 	}
 	traces, traceErr := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
 	if traceErr != nil || len(traces) == 0 || traces[0].Status != "manual_verification_required" {

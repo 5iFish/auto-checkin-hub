@@ -88,6 +88,43 @@ func TestAttachMissingBinaryFailsClosed(t *testing.T) {
 }
 
 func TestAttachTargetBindingGuardsAmbiguousAndCrossOriginTabs(t *testing.T) {
+	t.Run("exact target ID resolves duplicate URL tabs", func(t *testing.T) {
+		runner := &fakeRunner{handler: func(args []string) ([]byte, error) {
+			sub := subcmdFromArgs(args)
+			if len(sub) == 1 && sub[0] == "tab" {
+				return []byte(`{"success":true,"data":{"tabs":[{"active":true,"tabId":"target-1","type":"page","url":"https://site.test/console"},{"active":false,"tabId":"target-2","type":"page","url":"https://site.test/console"}]},"error":null}`), nil
+			}
+			if len(sub) == 2 && sub[0] == "get" && sub[1] == "url" {
+				return []byte(`{"success":true,"data":{"url":"https://site.test/console"},"error":null}`), nil
+			}
+			return []byte(`{"success":true,"data":{"closed":true},"error":null}`), nil
+		}}
+		client, err := Attach(context.Background(), AttachConfig{
+			CDPEndpoint: "ws://127.0.0.1:9222/devtools/browser/id", ExpectedTargetID: "target-2",
+			ExpectedURL: "https://site.test/console", AllowedOrigins: []string{"https://site.test"}, Runner: runner,
+		})
+		if err != nil {
+			t.Fatalf("exact target binding failed: %v", err)
+		}
+		_ = client.Close()
+	})
+	t.Run("shared context requires an exact target ID", func(t *testing.T) {
+		runner := &fakeRunner{handler: func(args []string) ([]byte, error) {
+			sub := subcmdFromArgs(args)
+			if len(sub) == 1 && sub[0] == "tab" {
+				return []byte(`{"success":true,"data":{"tabs":[{"active":true,"tabId":"other-target","type":"page","url":"https://site.test/console"}]},"error":null}`), nil
+			}
+			return []byte(`{"success":true,"data":{"closed":true},"error":null}`), nil
+		}}
+		_, err := Attach(context.Background(), AttachConfig{
+			CDPEndpoint: "ws://127.0.0.1:9222/devtools/browser/id", ExpectedTargetID: "expected-target", RequireTargetID: true,
+			ExpectedURL: "https://site.test/console", AllowedOrigins: []string{"https://site.test"}, Runner: runner,
+		})
+		if !errors.Is(err, ErrTargetBindingFailed) {
+			t.Fatalf("shared context accepted URL-only binding: %v", err)
+		}
+	})
+
 	t.Run("ambiguous duplicate tabs fail closed", func(t *testing.T) {
 		runner := &fakeRunner{handler: func(args []string) ([]byte, error) {
 			sub := subcmdFromArgs(args)

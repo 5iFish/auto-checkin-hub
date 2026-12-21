@@ -157,12 +157,12 @@ OAuth 只支持同一标签页授权流程；硬件密钥、新窗口、多步�
 | `schedule.timezone` | `ACH_SCHEDULE_TIMEZONE` | `Asia/Shanghai` |
 | 浏览器（仅环境变量） | `ACH_BROWSER_BIN` / `ACH_BROWSER_CDP_URL` | 自动探测本机浏览器 |
 | 本地有头模式（仅环境变量） | `ACH_BROWSER_HEADFUL` | `false` |
-| 持久浏览器账号 ID | `ACH_BROWSER_PERSISTENT_ACCOUNT_IDS` | Compose: `8,10`; otherwise disabled |
+| 持久浏览器账号 ID（可选高级覆盖） | `ACH_BROWSER_PERSISTENT_ACCOUNT_IDS` | 默认空；遇到需人工处理的安全验证时自动常驻 |
 | 截图保存（仅环境变量） | `ACH_BROWSER_SAVE_SCREENSHOTS` | `false` |
 
 控制台排程保存到 SQLite 并更新账号排程；既有持久账号排程优先于启动环境默认值。主密钥支持 32 字节原始值、64 位 hex 或 Base64；不要在已有数据库上更换，否则密文不可解密。
 
-持久浏览器只对显式配置的账号启用，常驻进程不设 idle timeout；只有显式重置、浏览器进程失效、代理/来源配置变化或服务/容器重启会替换会话，服务重启后从各自隔离的 Profile 恢复。管理员可通过 `GET /api/v1/browser/sessions` 查看 resident/alive/active 与最近确认的登录/挑战状态，通过 `DELETE /api/v1/browser/sessions/{id}` 重置空闲会话，并在账号出现登录/验证阻塞时用 `POST /api/v1/browser/sessions/{id}/ticket` 获取 30 秒有效的一次性票据，再连接 `GET /api/v1/browser/sessions/{id}/stream?ticket=...` 进行同源 WebSocket 页面接管。断线重连会重新申请票据；服务端只在连续确认同源、已加载且无登录/挑战表单的应用页面后释放接管租约并恢复签到，接管票据/流的时限不会使 resident 浏览器过期。
+普通浏览器任务按需共用一个 Chromium 进程，每个账号任务创建独立 BrowserContext，并通过该 context 的代理绑定隔离直连/代理账号；最后一个普通任务关闭时进程退出。自动签到/登录在 WAF、Cloudflare/Turnstile、TOTP 或登录阻塞且自动处理失败时，会保留并自动常驻到达阻塞页的同一个 BrowserContext/page，并将其 Chromium 进程从普通池摘出、关闭同进程的其他任务 context；后续普通任务启动新池。自动常驻标记保存于 SQLite，服务重启后下次任务会按账号隔离 Profile 创建专属浏览器。常驻会话不设 idle timeout，只在显式重置、浏览器进程失效、代理/来源配置变化或服务/容器重启时替换。管理员可通过 `GET /api/v1/browser/sessions` 查看 resident/alive/active 与最近确认的登录/挑战状态，通过 `DELETE /api/v1/browser/sessions/{id}` 重置空闲会话，并在账号出现登录/验证阻塞时用 `POST /api/v1/browser/sessions/{id}/ticket` 获取 30 秒有效的一次性票据，再连接 `GET /api/v1/browser/sessions/{id}/stream?ticket=...` 进行同源 WebSocket 页面接管。断线重连会重新申请票据；服务端只在连续确认同源、已加载且无登录/挑战表单的应用页面后释放接管租约并恢复签到，接管票据/流的时限不会使 resident 浏览器过期。
 
 除 `/health`、`/auth/login` 外，下列路径均在 `/api/v1` 下且需要 `Authorization: Bearer <token>`：
 

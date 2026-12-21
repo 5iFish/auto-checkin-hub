@@ -568,8 +568,17 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		}
 		return failure
 	}
+	var lastObservedState browser.State
 	manualVerification := func(step int, phase string) error {
-		return s.manualVerificationRequired(ctx, request, a, round, step, phase)
+		failure := s.manualVerificationRequired(ctx, request, a, round, step, phase)
+		if lastObservedState.Challenge || lastObservedState.LoginRequired || lastObservedState.TOTPRequired {
+			if promoter, ok := session.(interface{ PromoteResident(browser.State) error }); ok {
+				if err := promoter.PromoteResident(lastObservedState); err != nil {
+					return errors.Join(failure, fmt.Errorf("retain blocked browser session: %w", err))
+				}
+			}
+		}
+		return failure
 	}
 	// challengeAware 让所有目标（含登录/签到页）在账号显式授权时，把检测到的交互挑战
 	// 交给视觉模型处理，而不是立刻转人工；未授权账号一律保持 fail-closed。
@@ -611,6 +620,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			return Result{}, err
 		}
 		lastPassiveState = state
+		lastObservedState = state
 		if state.Challenge && s.options.TurnstilePassiveChecks > passiveLimit {
 			passiveLimit = s.options.TurnstilePassiveChecks
 		}
@@ -731,6 +741,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				state.Token = ""
 			}
 		}
+		lastObservedState = state
 		if err := checkDocument(state, "observe", step); err != nil {
 			return Result{}, err
 		}

@@ -378,4 +378,6 @@ test("persistent browser login takeover has authenticated ticket, live controls,
   assert.match(appJS, /browser-takeover-stop/);
   assert.match(appJS, /browser-takeover-reconnect/);
   assert.match(appJS, /runCheckin\(account\.id\)/);
+  assert.match(appJS, /persistentBrowserSessions = new Map\(browserSessions\.map/);
+  assert.match(appJS, /await loadAccounts\(\);\s*await runCheckin\(account\.id\)/);
 });

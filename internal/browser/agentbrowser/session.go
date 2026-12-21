@@ -39,24 +39,26 @@ var allowedScrollDirs = map[string]bool{
 	"right": true,
 }
 
-// Client manages one isolated agent-browser session attached to a dedicated
-// per-task Chromium CDP endpoint. All operations are strictly serialized.
+// Client manages one isolated agent-browser session attached to a verified
+// Chromium CDP target. All operations are strictly serialized.
 type Client struct {
-	mu              sync.Mutex
-	runner          CommandRunner
-	cdpEndpoint     string
-	sessionName     string
-	sessionDir      string
-	socketDir       string
-	allowedOrigins  []string
-	sensitiveValues func() []string
-	stepTimeout     time.Duration
-	actionTimeout   time.Duration
-	generation      uint64
-	currentRefs     map[string]Ref
-	closed          bool
-	closeOnce       sync.Once
-	killPID         func(int)
+	mu               sync.Mutex
+	runner           CommandRunner
+	cdpEndpoint      string
+	expectedTargetID string
+	requireTargetID  bool
+	sessionName      string
+	sessionDir       string
+	socketDir        string
+	allowedOrigins   []string
+	sensitiveValues  func() []string
+	stepTimeout      time.Duration
+	actionTimeout    time.Duration
+	generation       uint64
+	currentRefs      map[string]Ref
+	closed           bool
+	closeOnce        sync.Once
+	killPID          func(int)
 }
 
 type cliResponse struct {
@@ -122,15 +124,17 @@ func Attach(ctx context.Context, cfg AttachConfig) (*Client, error) {
 	}
 
 	c := &Client{
-		runner:          runner,
-		cdpEndpoint:     strings.TrimSpace(cfg.CDPEndpoint),
-		sessionName:     "ach-" + NewNonce()[:16],
-		sessionDir:      sessionDir,
-		socketDir:       socketDir,
-		allowedOrigins:  append([]string(nil), cfg.AllowedOrigins...),
-		sensitiveValues: cfg.SensitiveValues,
-		stepTimeout:     stepTimeout,
-		actionTimeout:   actionTimeout,
+		runner:           runner,
+		cdpEndpoint:      strings.TrimSpace(cfg.CDPEndpoint),
+		expectedTargetID: strings.TrimSpace(cfg.ExpectedTargetID),
+		requireTargetID:  cfg.RequireTargetID,
+		sessionName:      "ach-" + NewNonce()[:16],
+		sessionDir:       sessionDir,
+		socketDir:        socketDir,
+		allowedOrigins:   append([]string(nil), cfg.AllowedOrigins...),
+		sensitiveValues:  cfg.SensitiveValues,
+		stepTimeout:      stepTimeout,
+		actionTimeout:    actionTimeout,
 	}
 
 	if err := c.bindAndVerifyTarget(ctx, cfg.ExpectedURL); err != nil {
@@ -154,12 +158,29 @@ func (c *Client) bindAndVerifyTarget(ctx context.Context, expectedURL string) er
 	}
 
 	var matched []tabInfo
-	for _, tab := range tabs {
-		if tab.Type != "" && tab.Type != "page" {
-			continue
+	if c.expectedTargetID != "" {
+		for _, tab := range tabs {
+			if tab.TabID == c.expectedTargetID {
+				if tab.Type != "" && tab.Type != "page" || !urlsMatchBinding(tab.URL, expectedURL) || !AllowedURL(tab.URL, c.allowedOrigins) {
+					return wrapError(CategoryTargetBindingFailed, "预期 CDP target 与 agent-browser tab 不匹配", nil)
+				}
+				matched = append(matched, tab)
+			}
 		}
-		if urlsMatchBinding(tab.URL, expectedURL) {
-			matched = append(matched, tab)
+		if c.requireTargetID && len(matched) != 1 {
+			return wrapError(CategoryTargetBindingFailed, "无法通过 CDP target ID 唯一绑定页面，拒绝按 URL 猜测", nil)
+		}
+	} else if c.requireTargetID {
+		return wrapError(CategoryTargetBindingFailed, "缺少用于隔离 BrowserContext 的 CDP target ID", nil)
+	}
+	if len(matched) == 0 && !c.requireTargetID {
+		for _, tab := range tabs {
+			if tab.Type != "" && tab.Type != "page" {
+				continue
+			}
+			if urlsMatchBinding(tab.URL, expectedURL) {
+				matched = append(matched, tab)
+			}
 		}
 	}
 	if len(matched) == 0 && len(tabs) == 1 {

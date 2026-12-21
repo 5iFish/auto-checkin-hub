@@ -18,8 +18,7 @@ schedule:
   jitter_minutes: 10
   timezone: Asia/Shanghai
 
-# Persistent browser profiles are opt-in by account ID. Deployment defaults to 8,10 via compose.
-persistent_browser_account_ids: [8, 10]
+# Optional advanced override; blocked sessions are promoted automatically.
 
 # 浏览器使用环境变量，不在此 YAML 添加未知字段：
 # ACH_BROWSER_BIN=/usr/bin/chromium

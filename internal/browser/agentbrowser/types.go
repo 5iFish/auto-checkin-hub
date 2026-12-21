@@ -184,6 +184,7 @@ type AttachConfig struct {
 	CDPEndpoint      string
 	SharedCDP        bool
 	ExpectedTargetID string
+	RequireTargetID  bool
 	ExpectedURL      string
 	AllowedOrigins   []string
 	SensitiveValues  func() []string

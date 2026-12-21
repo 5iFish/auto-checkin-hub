@@ -1077,12 +1077,16 @@
     const stateEpoch = accountStateEpoch;
     pollInFlight = requestID;
     try {
-      const [accountsRes, jobsRes] = await Promise.all([
+      const [accountsRes, jobsRes, browserSessions] = await Promise.all([
         api("/api/v1/accounts", { timeoutMs: API_DEFAULT_TIMEOUT_MS }),
         api("/api/v1/jobs", { timeoutMs: API_DEFAULT_TIMEOUT_MS }).catch(() => ({ jobs: null })),
+        api("/api/v1/browser/sessions").catch(() => []),
       ]);
       if (epoch !== pollEpoch || token !== sessionToken() || stateEpoch !== accountStateEpoch) return;
       pollErrorStreak = 0;
+      if (Array.isArray(browserSessions)) {
+        persistentBrowserSessions = new Map(browserSessions.map(session => [Number(session.account_id), session]));
+      }
       const accounts = accountsRes.accounts || [];
       const { activeCount, completedJobs } = syncActiveRuns(accounts, jobsRes.jobs);
       renderAccountsList(accounts);

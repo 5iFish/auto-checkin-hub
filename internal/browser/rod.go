@@ -47,8 +47,10 @@ type Config struct {
 	// AgentActionTimeout 控制 click_ref/fill/press 等交互动作超时，元素失效时快速失败。
 	AgentActionTimeout time.Duration
 	// NavigateTimeout 控制页面导航与 WaitLoad 的单次子超时；默认 30s。
-	NavigateTimeout      time.Duration
-	PersistentAccountIDs []int64
+	NavigateTimeout        time.Duration
+	PersistentAccountIDs   []int64
+	AutoResidentAccountIDs []int64
+	PersistResident        func(int64, bool) error
 }
 
 type Manager struct {
@@ -57,6 +59,19 @@ type Manager struct {
 	active         map[string]bool
 	persistent     map[string]*persistentSession
 	openPersistent func(context.Context, OpenOptions) (Session, error)
+	autoResidents  map[int64]bool
+	sharedPool     *sharedBrowserPool
+	poolFactory    func() (*sharedBrowserPool, error)
+	poolOpen       func(context.Context, OpenOptions, *sharedBrowserPool) (Session, error)
+}
+
+type sharedBrowserPool struct {
+	launcher *launcher.Launcher
+	endpoint string
+	sessions map[Session]bool
+	starting int
+	closing  bool
+	stop     func()
 }
 
 type persistentSession struct {
@@ -80,8 +95,25 @@ func NewManager(config Config) *Manager {
 	if config.AgentBrowserBin == "" {
 		config.AgentBrowserBin = os.Getenv(agentbrowser.EnvBinary)
 	}
-	manager := &Manager{config: config, active: map[string]bool{}, persistent: map[string]*persistentSession{}}
+	manager := &Manager{config: config, active: map[string]bool{}, persistent: map[string]*persistentSession{}, autoResidents: map[int64]bool{}}
+	for _, id := range config.AutoResidentAccountIDs {
+		manager.autoResidents[id] = true
+	}
 	manager.openPersistent = manager.openFresh
+	manager.poolFactory = manager.startSharedPool
+	manager.poolOpen = func(ctx context.Context, options OpenOptions, pool *sharedBrowserPool) (Session, error) {
+		opened, err := manager.openFreshEndpoint(ctx, options, pool.endpoint, true)
+		if err != nil {
+			return nil, err
+		}
+		session, ok := opened.(*rodSession)
+		if !ok {
+			_ = opened.Close()
+			return nil, errors.New("shared browser returned an unsupported session")
+		}
+		session.pool = pool
+		return session, nil
+	}
 	return manager
 }
 
@@ -103,7 +135,14 @@ func prepareProfileDirectory(path string) error {
 
 func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error) {
 	if !m.persistentEnabled(options.AccountID) {
-		return m.openFresh(ctx, options)
+		if m.config.CDPURL != "" {
+			session, err := m.openFresh(ctx, options)
+			if err != nil {
+				return nil, err
+			}
+			return &managedSession{Session: session, manager: m, options: options}, nil
+		}
+		return m.openPooled(ctx, options)
 	}
 	path, err := ProfilePath(m.config.DataDir, options.ProfileKey)
 	if err != nil {
@@ -168,13 +207,217 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 	}}, nil
 }
 
+func (m *Manager) openPooled(ctx context.Context, options OpenOptions) (Session, error) {
+	_, err := ProfilePath(m.config.DataDir, options.ProfileKey)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	pool := m.sharedPool
+	if pool != nil && pool.launcher != nil && !launcherProcessExists(pool.launcher.PID()) {
+		pool.closing = true
+		m.sharedPool = nil
+		stopSharedPool(pool)
+		pool = nil
+	}
+	if pool != nil && pool.closing {
+		pool = nil
+	}
+	if pool == nil {
+		created, createErr := m.poolFactory()
+		if createErr != nil {
+			m.mu.Unlock()
+			return nil, createErr
+		}
+		pool = created
+		m.sharedPool = pool
+	}
+	pool.starting++
+	m.mu.Unlock()
+
+	opened, err := m.poolOpen(context.Background(), options, pool)
+	if err != nil {
+		m.mu.Lock()
+		pool.starting--
+		if m.sharedPool == pool && len(pool.sessions) == 0 && pool.starting == 0 {
+			m.sharedPool = nil
+			pool.closing = true
+			stopSharedPool(pool)
+		}
+		m.mu.Unlock()
+		return nil, err
+	}
+	m.mu.Lock()
+	pool.starting--
+	if m.sharedPool != pool || pool.closing {
+		m.mu.Unlock()
+		_ = opened.Close()
+		return nil, errors.New("shared browser pool changed during session initialization")
+	}
+	pool.sessions[opened] = true
+	m.mu.Unlock()
+	return &managedSession{Session: opened, manager: m, options: options, pool: pool}, nil
+}
+
+func (m *Manager) startSharedPool() (*sharedBrowserPool, error) {
+	if m.config.CDPURL != "" {
+		return nil, errors.New("ordinary shared browser pooling requires an owned local Chromium process")
+	}
+	bin := m.config.Binary
+	if bin == "" {
+		var found bool
+		bin, found = launcher.LookPath()
+		if !found {
+			return nil, ErrUnavailable
+		}
+	} else if resolved, err := exec.LookPath(bin); err == nil {
+		bin = resolved
+	} else {
+		return nil, ErrUnavailable
+	}
+	profile, err := ProfilePath(m.config.DataDir, "shared-pool")
+	if err != nil {
+		return nil, err
+	}
+	if err := prepareProfileDirectory(profile); err != nil {
+		return nil, err
+	}
+	if report, cleaned, lockErr := CleanupStaleProfileLock(profile); lockErr != nil {
+		log.Printf("browser shared_pool_stale_lock_check_failed profile=%s reason=%v", filepath.Base(profile), lockErr)
+	} else if cleaned {
+		log.Printf("browser shared_pool_stale_lock_removed profile=%s lock_target=%s reason=%s", filepath.Base(profile), report.LockTarget, report.Reason)
+	}
+	process := buildLauncher(context.Background(), bin, profile, m.config.Headful, m.config.Stealth, "")
+	endpoint, err := process.Launch()
+	if err != nil {
+		return nil, fmt.Errorf("start shared Chromium pool: %w", err)
+	}
+	resolved, err := resolveCDP(context.Background(), endpoint)
+	if err != nil {
+		process.Kill()
+		return nil, err
+	}
+	return &sharedBrowserPool{launcher: process, endpoint: resolved, sessions: map[Session]bool{}, stop: process.Kill}, nil
+}
+
+type managedSession struct {
+	Session
+	manager  *Manager
+	options  OpenOptions
+	pool     *sharedBrowserPool
+	mu       sync.Mutex
+	resident bool
+}
+
+func (s *managedSession) PromoteResident(state State) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.resident {
+		return nil
+	}
+	path, err := ProfilePath(s.manager.config.DataDir, s.options.ProfileKey)
+	if err != nil {
+		return err
+	}
+	fingerprint := proxyFingerprint(s.options.Proxy)
+	s.manager.mu.Lock()
+	if current := s.manager.persistent[path]; current != nil {
+		if current.session == s.Session {
+			s.resident = true
+			s.manager.mu.Unlock()
+			return nil
+		}
+		s.manager.mu.Unlock()
+		return errors.New("a different resident browser already exists for this profile")
+	}
+	if s.manager.config.PersistResident != nil {
+		if err := s.manager.config.PersistResident(s.options.AccountID, true); err != nil {
+			s.manager.mu.Unlock()
+			return err
+		}
+	}
+	entry := &persistentSession{session: s.Session, options: s.options, proxyFingerprint: fingerprint, accountID: s.options.AccountID, leased: true, observed: true, loginRequired: state.LoginRequired || state.TOTPRequired, challenge: state.Challenge}
+	var drain []Session
+	if s.pool != nil && s.manager.sharedPool == s.pool {
+		s.pool.closing = true
+		blockedSession, isRodSession := s.Session.(*rodSession)
+		for other := range s.pool.sessions {
+			if other != s.Session {
+				drain = append(drain, other)
+			}
+		}
+		s.manager.sharedPool = nil
+		if isRodSession {
+			blockedSession.pool = nil
+			blockedSession.launcher = s.pool.launcher
+		}
+		s.pool = nil
+	}
+	s.manager.persistent[path] = entry
+	delete(s.manager.active, path)
+	s.manager.autoResidents[s.options.AccountID] = true
+	s.resident = true
+	s.manager.mu.Unlock()
+	for _, other := range drain {
+		_ = other.Close()
+	}
+	return nil
+}
+
+func (s *managedSession) Close() error {
+	s.mu.Lock()
+	resident := s.resident
+	s.mu.Unlock()
+	if resident {
+		path, err := ProfilePath(s.manager.config.DataDir, s.options.ProfileKey)
+		if err == nil {
+			s.manager.mu.Lock()
+			if entry := s.manager.persistent[path]; entry != nil && entry.session == s.Session {
+				entry.leased = false
+			}
+			s.manager.mu.Unlock()
+		}
+		return nil
+	}
+	if s.pool != nil {
+		return s.manager.closePooledSession(s.pool, s.Session)
+	}
+	return s.Session.Close()
+}
+
+func (m *Manager) closePooledSession(pool *sharedBrowserPool, session Session) error {
+	m.mu.Lock()
+	delete(pool.sessions, session)
+	last := len(pool.sessions) == 0 && pool.starting == 0 && m.sharedPool == pool
+	if last {
+		pool.closing = true
+		m.sharedPool = nil
+	}
+	m.mu.Unlock()
+	err := session.Close()
+	if last {
+		stopSharedPool(pool)
+	}
+	return err
+}
+
+func stopSharedPool(pool *sharedBrowserPool) {
+	if pool.stop != nil {
+		pool.stop()
+	} else if pool.launcher != nil {
+		pool.launcher.Kill()
+	}
+}
+
 func (m *Manager) persistentEnabled(accountID int64) bool {
 	for _, id := range m.config.PersistentAccountIDs {
 		if id == accountID {
 			return true
 		}
 	}
-	return false
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.autoResidents[accountID]
 }
 
 type persistentLease struct {
@@ -219,6 +462,12 @@ func (m *Manager) PersistentStatuses() []PersistentStatus {
 		statuses = append(statuses, PersistentStatus{AccountID: entry.accountID, Profile: filepath.Base(path), Configured: true, Resident: alive, Active: entry.leased, Alive: alive, Observed: entry.observed, LoginRequired: entry.loginRequired, Challenge: entry.challenge})
 		seen[entry.accountID] = true
 	}
+	for id := range m.autoResidents {
+		if !seen[id] {
+			statuses = append(statuses, PersistentStatus{AccountID: id, Configured: true})
+			seen[id] = true
+		}
+	}
 	for _, id := range m.config.PersistentAccountIDs {
 		if !seen[id] {
 			statuses = append(statuses, PersistentStatus{AccountID: id, Configured: true})
@@ -261,13 +510,20 @@ func (m *Manager) ResetPersistent(accountID int64) error {
 	}
 	m.mu.Lock()
 	entry := m.persistent[path]
+	if entry != nil && entry.leased {
+		m.mu.Unlock()
+		return errors.New("持久化浏览器会话正在使用")
+	}
+	if m.config.PersistResident != nil {
+		if err := m.config.PersistResident(accountID, false); err != nil {
+			m.mu.Unlock()
+			return err
+		}
+	}
+	delete(m.autoResidents, accountID)
 	if entry == nil {
 		m.mu.Unlock()
 		return nil
-	}
-	if entry.leased {
-		m.mu.Unlock()
-		return errors.New("持久化浏览器会话正在使用")
 	}
 	delete(m.persistent, path)
 	m.mu.Unlock()
@@ -281,15 +537,27 @@ func (m *Manager) Close() error {
 		entries = append(entries, entry)
 	}
 	m.persistent = map[string]*persistentSession{}
+	pool := m.sharedPool
+	m.sharedPool = nil
 	m.mu.Unlock()
 	var result error
 	for _, entry := range entries {
 		result = errors.Join(result, entry.session.Close())
 	}
+	if pool != nil {
+		for session := range pool.sessions {
+			result = errors.Join(result, session.Close())
+		}
+		stopSharedPool(pool)
+	}
 	return result
 }
 
 func (m *Manager) openFresh(ctx context.Context, options OpenOptions) (Session, error) {
+	return m.openFreshEndpoint(ctx, options, m.config.CDPURL, false)
+}
+
+func (m *Manager) openFreshEndpoint(ctx context.Context, options OpenOptions, cdpEndpoint string, ownedPool bool) (Session, error) {
 	if len(options.AllowedOrigins) == 0 {
 		return nil, errors.New("浏览器需要明确的授权来源白名单")
 	}
@@ -317,8 +585,8 @@ func (m *Manager) openFresh(ctx context.Context, options OpenOptions) (Session, 
 	life, cancel := context.WithCancel(ctx)
 	var launch *launcher.Launcher
 	var bridge *proxyBridge
-	remote := m.config.CDPURL != ""
-	endpoint := m.config.CDPURL
+	remote := cdpEndpoint != ""
+	endpoint := cdpEndpoint
 	fail := func() {
 		cancel()
 		if launch != nil {
@@ -355,7 +623,7 @@ func (m *Manager) openFresh(ctx context.Context, options OpenOptions) (Session, 
 		parsed.Scheme = scheme
 		proxyURL = parsed.String()
 		if (scheme == "socks5" || scheme == "socks5h") && (options.Proxy.Username != "" || options.Proxy.Password != "") {
-			if remote {
+			if remote && !ownedPool {
 				fail()
 				return nil, errors.New("远程 CDP 的认证 SOCKS5 代理需要在浏览器主机上配置桥接，禁止指向本机回环地址")
 			}
@@ -451,7 +719,7 @@ func (m *Manager) openFresh(ctx context.Context, options OpenOptions) (Session, 
 		goal:               options.Goal,
 		random:             rand.New(rand.NewSource(time.Now().UnixNano())),
 		cdpEndpoint:        endpoint,
-		sharedCDP:          remote,
+		sharedCDP:          remote && !ownedPool,
 		agentBin:           m.config.AgentBrowserBin,
 		agentRunner:        m.config.AgentBrowserRunner,
 		agentTimeout:       m.config.AgentStepTimeout,
@@ -461,6 +729,7 @@ func (m *Manager) openFresh(ctx context.Context, options OpenOptions) (Session, 
 		viewportHeight:     900,
 		requestMethods:     map[proto.NetworkRequestID]string{},
 		responses:          map[proto.NetworkRequestID]responseRecord{},
+		pool:               nil,
 	}
 	if err := s.startRequestGuard(life, options.Proxy); err != nil {
 		_ = s.Close()
@@ -563,6 +832,9 @@ func closeOtherBlankTargets(b *rod.Browser, keep proto.TargetTargetID) {
 		return
 	}
 	for _, info := range targets.TargetInfos {
+		if b.BrowserContextID != "" && info.BrowserContextID != b.BrowserContextID {
+			continue
+		}
 		if info.Type != "page" || info.TargetID == keep {
 			continue
 		}
@@ -592,6 +864,7 @@ type rodSession struct {
 	random             *rand.Rand
 	cdpEndpoint        string
 	sharedCDP          bool
+	pool               *sharedBrowserPool
 	agentBin           string
 	agentRunner        agentbrowser.CommandRunner
 	agentTimeout       time.Duration
@@ -1005,6 +1278,7 @@ func (s *rodSession) ensureAgentBrowserLocked(ctx context.Context) (*agentbrowse
 		CDPEndpoint:      s.cdpEndpoint,
 		SharedCDP:        s.sharedCDP,
 		ExpectedTargetID: string(s.page.TargetID),
+		RequireTargetID:  s.pool != nil,
 		ExpectedURL:      info.URL,
 		AllowedOrigins:   s.options.AllowedOrigins,
 		SensitiveValues: func() []string {

@@ -99,14 +99,35 @@ func run(configPath string) error {
 	newAPIProvider := newapi.New(nil)
 	registry := provider.NewRegistry(newAPIProvider, sub2api.New(nil))
 	vision := storeVision{store: store}
+	var autoResidentIDs []int64
+	if _, err := store.GetSetting(context.Background(), "browser.auto_resident_account_ids", &autoResidentIDs); err != nil {
+		return fmt.Errorf("load resident browser markers: %w", err)
+	}
 	browserManager := browser.NewManager(browser.Config{
-		DataDir:              cfg.DataDir,
-		Binary:               os.Getenv("ACH_BROWSER_BIN"),
-		CDPURL:               os.Getenv("ACH_BROWSER_CDP_URL"),
-		Headful:              envBoolDefault("ACH_BROWSER_HEADFUL", false),
-		Stealth:              envBoolDefault("ACH_BROWSER_STEALTH", true),
-		AgentBrowserBin:      os.Getenv("ACH_AGENT_BROWSER_BIN"),
-		PersistentAccountIDs: cfg.PersistentBrowserAccountIDs,
+		DataDir:                cfg.DataDir,
+		Binary:                 os.Getenv("ACH_BROWSER_BIN"),
+		CDPURL:                 os.Getenv("ACH_BROWSER_CDP_URL"),
+		Headful:                envBoolDefault("ACH_BROWSER_HEADFUL", false),
+		Stealth:                envBoolDefault("ACH_BROWSER_STEALTH", true),
+		AgentBrowserBin:        os.Getenv("ACH_AGENT_BROWSER_BIN"),
+		PersistentAccountIDs:   cfg.PersistentBrowserAccountIDs,
+		AutoResidentAccountIDs: autoResidentIDs,
+		PersistResident: func(accountID int64, resident bool) error {
+			ids := make([]int64, 0, len(autoResidentIDs)+1)
+			for _, id := range autoResidentIDs {
+				if id != accountID {
+					ids = append(ids, id)
+				}
+			}
+			if resident {
+				ids = append(ids, accountID)
+			}
+			if err := store.SetSetting(context.Background(), "browser.auto_resident_account_ids", ids); err != nil {
+				return err
+			}
+			autoResidentIDs = ids
+			return nil
+		},
 	})
 	defer func() {
 		if err := browserManager.Close(); err != nil {
