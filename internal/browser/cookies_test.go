@@ -87,11 +87,12 @@ func TestRodSelfHealingCleansStaleCookiesAndPreservesDomainHTTPOnly(t *testing.T
 
 	dataDir := t.TempDir()
 	allowed := []string{"https://connect.linux.do", "https://linux.do"}
-	manager := NewManager(Config{DataDir: dataDir, Binary: bin, Stealth: true})
+	manager := NewManager(Config{DataDir: dataDir, Binary: bin, Stealth: true, PersistentAccountIDs: []int64{4}})
+	options := OpenOptions{AccountID: 4, ProfileKey: "account:4", AllowedOrigins: allowed}
 
 	// Round 1: open persistent profile and directly seed legacy polluted cookies via CDP
 	// (simulating pre-fix production profile on disk).
-	s1, err := manager.Open(ctx, OpenOptions{ProfileKey: "acct-4", AllowedOrigins: allowed})
+	s1, err := manager.Open(ctx, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,10 +114,15 @@ func TestRodSelfHealingCleansStaleCookiesAndPreservesDomainHTTPOnly(t *testing.T
 	if err := s1.Close(); err != nil {
 		t.Fatal(err)
 	}
+	if err := manager.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	// Round 2: reopen same persistent profile; Open() must auto-clean stale connect.linux.do
 	// and non-HttpOnly Cloudflare cookies while preserving valid .linux.do HttpOnly cf_clearance.
-	s2, err := manager.Open(ctx, OpenOptions{ProfileKey: "acct-4", AllowedOrigins: allowed})
+	manager = NewManager(Config{DataDir: dataDir, Binary: bin, Stealth: true, PersistentAccountIDs: []int64{4}})
+	defer manager.Close()
+	s2, err := manager.Open(ctx, options)
 	if err != nil {
 		t.Fatal(err)
 	}

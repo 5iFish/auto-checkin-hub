@@ -180,7 +180,6 @@ const inspectScript = `(goal) => {
  const turnstileWidget=has('[id^="cf-chl"],.cf-turnstile,iframe[src*="challenges.cloudflare.com"]');
  const turnstilePending=turnstileInputs.some(e=>((e.value||'').trim()).length===0)||(turnstileInputs.length===0&&turnstileWidget);
  const otherChallenge=has('[data-ach-challenge],#challenge-running,#challenge-stage,iframe[src*="hcaptcha.com"],iframe[src*="recaptcha"],.h-captcha,.g-recaptcha,.geetest_widget,#nc_1_wrapper,.aliyun-captcha,#aliyunCaptcha-window-popup,.nc-container,#captcha-element,#capture-container,#_umfp')||!!document.querySelector('meta[name^="aliyun_waf"]');
- const challenge=goal.ChallengeSelector?has(goal.ChallengeSelector):(otherChallenge||turnstilePending);
  // 提交控件被站点锁定（disabled）时本地登录必然无效，由调用方决定是否等待。
  const submits=all('button[type="submit"],input[type="submit"]');
  const submitLocked=submits.length>0&&submits.every(e=>e.disabled||e.getAttribute('aria-disabled')==='true');
@@ -191,6 +190,7 @@ const inspectScript = `(goal) => {
  const lowerBody=bodyText.toLowerCase();
  const verifying=/正在验证|verifying|checking your browser/.test(lowerBody)||all('[aria-busy="true"],.ctp-spinner,.challenge-spinner').some(visible);
  const failed=/验证失败|verification failed|challenge failed/.test(lowerBody);
+ const challenge=goal.ChallengeSelector?has(goal.ChallengeSelector):(otherChallenge||turnstilePending||verifying||failed);
  const challengePhase=verifying?'verifying':failed?'failed':(challenge?'ready':'');
  return {URL:location.href,Ready:document.readyState!=='loading',Challenge:!!challenge,ChallengePhase:challengePhase,LoginRequired:!!login,TOTPRequired:!!otp,SubmitLocked:!!submitLocked,Completed:!!has(goal.SuccessSelector),Token:token,Title:document.title||'',BodySnippet:bodyText};
 }`

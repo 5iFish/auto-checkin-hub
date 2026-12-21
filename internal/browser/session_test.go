@@ -48,8 +48,9 @@ func TestRodLocalLoginOAuthAndActionGuards(t *testing.T) {
 	defer site.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	manager := NewManager(Config{DataDir: t.TempDir(), Binary: bin, Stealth: true})
-	options := OpenOptions{ProfileKey: "login", AllowedOrigins: []string{site.URL}}
+	manager := NewManager(Config{DataDir: t.TempDir(), Binary: bin, Stealth: true, PersistentAccountIDs: []int64{4}})
+	defer manager.Close()
+	options := OpenOptions{AccountID: 4, ProfileKey: "account:4", AllowedOrigins: []string{site.URL}}
 	session, err := manager.Open(ctx, options)
 	if err != nil {
 		t.Fatal(err)

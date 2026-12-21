@@ -710,7 +710,7 @@ func (m *Manager) openFreshEndpoint(ctx context.Context, options OpenOptions, cd
 			return nil, err
 		}
 	}
-	root := rod.New().Context(life).ControlURL(endpoint)
+	root := rod.New().NoDefaultDevice().Context(life).ControlURL(endpoint)
 	if err := root.Connect(); err != nil {
 		fail()
 		return nil, fmt.Errorf("连接浏览器失败: %w", err)
