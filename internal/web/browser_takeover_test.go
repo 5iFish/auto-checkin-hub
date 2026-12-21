@@ -2,20 +2,26 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/auth"
 	"github.com/5iFish/auto-checkin-hub/internal/browser"
 	"github.com/5iFish/auto-checkin-hub/internal/config"
+	"github.com/gorilla/websocket"
 )
 
-type takeoverManagerStub struct{ configured bool }
+type takeoverManagerStub struct {
+	configured bool
+	takeover   browser.Takeover
+}
 
 func (m takeoverManagerStub) PersistentStatuses() []browser.PersistentStatus {
 	if !m.configured {
@@ -26,8 +32,18 @@ func (m takeoverManagerStub) PersistentStatuses() []browser.PersistentStatus {
 func (m takeoverManagerStub) ResetPersistent(int64) error        { return nil }
 func (m takeoverManagerStub) PersistentConfigured(id int64) bool { return id == 8 && m.configured }
 func (m takeoverManagerStub) AcquirePersistentTakeover(int64) (browser.Takeover, error) {
+	if m.takeover != nil {
+		return m.takeover, nil
+	}
 	return nil, errors.New("not ready")
 }
+
+type immediateTakeover struct{ closed atomic.Bool }
+
+func (t *immediateTakeover) Screenshot(context.Context) ([]byte, error)         { return nil, nil }
+func (t *immediateTakeover) Input(context.Context, browser.TakeoverInput) error { return nil }
+func (t *immediateTakeover) LoginCleared(context.Context) (bool, error)         { return true, nil }
+func (t *immediateTakeover) Close()                                             { t.closed.Store(true) }
 
 func takeoverHandler(t *testing.T, manager takeoverManagerStub) http.Handler {
 	t.Helper()
@@ -116,5 +132,52 @@ func TestTakeoverStreamValidatesOriginAndConsumesTicket(t *testing.T) {
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusUnauthorized {
 		t.Fatalf("used ticket was accepted again: %d", response.Code)
+	}
+}
+
+func TestTakeoverStreamReleasesLeaseBeforeAuthenticatedMessage(t *testing.T) {
+	takeover := &immediateTakeover{}
+	server := httptest.NewServer(takeoverHandler(t, takeoverManagerStub{configured: true, takeover: takeover}))
+	defer server.Close()
+
+	response, err := http.Post(server.URL+"/api/v1/browser/sessions/8/ticket", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated ticket status = %d", response.StatusCode)
+	}
+	request, err := http.NewRequest(http.MethodPost, server.URL+"/api/v1/browser/sessions/8/ticket", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer takeover-admin")
+	response, err = http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	var issued browserTakeoverTicketResponse
+	if err := json.NewDecoder(response.Body).Decode(&issued); err != nil || response.StatusCode != http.StatusCreated {
+		t.Fatalf("ticket creation failed: status=%d err=%v", response.StatusCode, err)
+	}
+	streamURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/v1/browser/sessions/8/stream?ticket=" + issued.Ticket
+	header := http.Header{"Origin": []string{server.URL}}
+	connection, _, err := websocket.DefaultDialer.Dial(streamURL, header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+	_ = connection.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var message map[string]string
+	if err := connection.ReadJSON(&message); err != nil {
+		t.Fatal(err)
+	}
+	if message["type"] != "authenticated" {
+		t.Fatalf("unexpected takeover message: %+v", message)
+	}
+	if !takeover.closed.Load() {
+		t.Fatal("authenticated was sent before the persistent-session lease was released")
 	}
 }

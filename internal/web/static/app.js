@@ -1223,60 +1223,99 @@
     const takeoverDialog = document.querySelector("#browser-takeover-dialog");
     const frame = document.querySelector("#browser-takeover-frame");
     const status = document.querySelector("#browser-takeover-status");
-    if (activeBrowserTakeover) activeBrowserTakeover.socket?.close();
-    let ticket;
-    try {
-      status.textContent = "正在申请一次性接管票据…";
-      const response = await api(`/api/v1/browser/sessions/${account.id}/ticket`, { method: "POST" });
-      ticket = response.ticket;
-    } catch (error) {
-      status.textContent = `无法接管：${error.message}`;
-      consoleDialogs.open(takeoverDialog);
-      return;
-    }
+    if (activeBrowserTakeover) closeBrowserTakeover(activeBrowserTakeover);
+    lastBrowserTakeoverAccount = account;
+    const state = {
+      account,
+      socket: null,
+      socketAbort: null,
+      abort: new AbortController(),
+      lastMoveAt: 0,
+      imageURL: "",
+      authenticated: false,
+      connecting: false,
+      connectionSequence: 0,
+    };
+    activeBrowserTakeover = state;
     consoleDialogs.open(takeoverDialog);
     frame.removeAttribute("src");
-    const streamURL = new URL(`/api/v1/browser/sessions/${account.id}/stream`, window.location.href);
-    streamURL.protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    streamURL.searchParams.set("ticket", ticket);
-    const socket = new WebSocket(streamURL);
-    socket.binaryType = "blob";
-    const state = { socket, abort: new AbortController(), lastMoveAt: 0, imageURL: "", authenticated: false };
-    activeBrowserTakeover = state;
-    status.textContent = "正在连接账号浏览器…";
-    const closeResources = () => {
-      state.abort.abort();
-      if (state.imageURL) URL.revokeObjectURL(state.imageURL);
-      state.imageURL = "";
-      if (activeBrowserTakeover === state) activeBrowserTakeover = null;
+    const connect = async () => {
+      if (activeBrowserTakeover !== state || state.abort.signal.aborted || state.connecting) return;
+      if (state.socket && state.socket.readyState !== WebSocket.CLOSED) return;
+      state.connecting = true;
+      const sequence = ++state.connectionSequence;
+      status.textContent = "正在申请一次性接管票据…";
+      try {
+        const response = await api(`/api/v1/browser/sessions/${account.id}/ticket`, { method: "POST" });
+        if (activeBrowserTakeover !== state || state.abort.signal.aborted || sequence !== state.connectionSequence) return;
+        if (!response?.ticket) throw new Error("未收到接管票据");
+        const streamURL = new URL(`/api/v1/browser/sessions/${account.id}/stream`, window.location.href);
+        streamURL.protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+        streamURL.searchParams.set("ticket", response.ticket);
+        const socket = new WebSocket(streamURL);
+        const socketAbort = new AbortController();
+        state.socket = socket;
+        state.socketAbort = socketAbort;
+        socket.binaryType = "blob";
+        status.textContent = "正在连接账号浏览器…";
+        socket.addEventListener("open", () => {
+          state.connecting = false;
+          status.textContent = "已连接；请在页面中完成登录或验证。";
+          frame.focus();
+        }, { signal: socketAbort.signal });
+        socket.addEventListener("message", event => {
+          if (activeBrowserTakeover !== state || state.socket !== socket) return;
+          if (typeof event.data !== "string") {
+            if (state.imageURL) URL.revokeObjectURL(state.imageURL);
+            state.imageURL = URL.createObjectURL(event.data);
+            frame.src = state.imageURL;
+            return;
+          }
+          let message;
+          try { message = JSON.parse(event.data); } catch { return; }
+          if (message.type === "authenticated") {
+            state.authenticated = true;
+            status.textContent = "登录/验证已清除，正在恢复签到…";
+            closeBrowserTakeover(state);
+            takeoverDialog.close();
+            void (async () => {
+              try {
+                await loadAccounts();
+                await runCheckin(account.id);
+              } catch (error) {
+                accountsMessage.textContent = error.message || "恢复签到失败";
+              }
+            })();
+          } else if (message.type === "input_error" || message.type === "stream_error") {
+            status.textContent = message.message || "接管连接异常";
+          }
+        }, { signal: socketAbort.signal });
+        socket.addEventListener("error", () => {
+          if (activeBrowserTakeover === state && state.socket === socket) status.textContent = "接管连接失败；可重新连接。";
+        }, { signal: socketAbort.signal });
+        socket.addEventListener("close", () => {
+          socketAbort.abort();
+          if (state.socket === socket) {
+            state.socket = null;
+            state.socketAbort = null;
+            state.connecting = false;
+            if (state.imageURL) URL.revokeObjectURL(state.imageURL);
+            state.imageURL = "";
+            frame.removeAttribute("src");
+            if (!state.authenticated && takeoverDialog.open) status.textContent = "接管已断开；浏览器会话仍保留，可重新连接。";
+          }
+        }, { signal: socketAbort.signal });
+      } catch (error) {
+        if (activeBrowserTakeover === state && sequence === state.connectionSequence) {
+          status.textContent = `无法接管：${error.message}`;
+        }
+      } finally {
+        if (sequence === state.connectionSequence) state.connecting = false;
+      }
     };
-    socket.addEventListener("open", () => { status.textContent = "已连接；请在页面中完成登录或验证。"; frame.focus(); }, { signal: state.abort.signal });
-    socket.addEventListener("message", async event => {
-      if (typeof event.data !== "string") {
-        if (state.imageURL) URL.revokeObjectURL(state.imageURL);
-        state.imageURL = URL.createObjectURL(event.data);
-        frame.src = state.imageURL;
-        return;
-      }
-      let message;
-      try { message = JSON.parse(event.data); } catch { return; }
-      if (message.type === "authenticated") {
-        state.authenticated = true;
-        status.textContent = "登录/验证已清除，正在恢复签到…";
-        socket.close();
-        takeoverDialog.close();
-        await loadAccounts();
-        void runCheckin(account.id);
-      } else if (message.type === "input_error" || message.type === "stream_error") {
-        status.textContent = message.message || "接管连接异常";
-      }
-    }, { signal: state.abort.signal });
-    socket.addEventListener("error", () => { status.textContent = "接管连接失败；请关闭后重试。"; }, { signal: state.abort.signal });
-    socket.addEventListener("close", () => {
-      closeResources();
-      if (!state.authenticated && takeoverDialog.open) status.textContent = "接管已断开；浏览器会话仍保留。";
-    }, { signal: state.abort.signal });
-    const send = message => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message)); };
+    state.connect = connect;
+    status.textContent = "正在连接账号浏览器…";
+    const send = message => { if (state.socket?.readyState === WebSocket.OPEN) state.socket.send(JSON.stringify(message)); };
     const point = event => {
       const rect = frame.getBoundingClientRect();
       if (!rect.width || !rect.height) return null;
@@ -1294,7 +1333,9 @@
     frame.addEventListener("keydown", event => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "v") {
         event.preventDefault();
-        navigator.clipboard?.readText().then(text => { if (text) send({ type: "text", text: text.slice(0, 2048) }); }).catch(() => { status.textContent = "剪贴板读取被浏览器拒绝；可直接在页面中输入。"; });
+        Promise.resolve().then(() => navigator.clipboard?.readText()).then(text => {
+          if (text && activeBrowserTakeover === state) send({ type: "text", text: text.slice(0, 2048) });
+        }).catch(() => { if (activeBrowserTakeover === state) status.textContent = "剪贴板读取被浏览器拒绝；可直接在页面中输入。"; });
         return;
       }
       if (event.key === "Control" || event.key === "Meta" || event.key === "Alt" || event.key === "Shift") return;
@@ -1306,14 +1347,38 @@
       const text = event.clipboardData?.getData("text/plain");
       if (text) { event.preventDefault(); send({ type: "text", text: text.slice(0, 2048) }); }
     }, { signal: state.abort.signal });
-    takeoverDialog.addEventListener("close", () => socket.close(), { once: true });
+    void connect();
   }
+
+  let lastBrowserTakeoverAccount = null;
+  function closeBrowserTakeover(state, preserveAccount = false) {
+    if (!state) return;
+    state.abort.abort();
+    state.socketAbort?.abort();
+    const socket = state.socket;
+    state.socket = null;
+    state.socketAbort = null;
+    if (socket && socket.readyState !== WebSocket.CLOSED) socket.close();
+    if (state.imageURL) URL.revokeObjectURL(state.imageURL);
+    state.imageURL = "";
+    document.querySelector("#browser-takeover-frame").removeAttribute("src");
+    if (activeBrowserTakeover === state) activeBrowserTakeover = null;
+    if (!preserveAccount) lastBrowserTakeoverAccount = null;
+  }
+
+  document.querySelector("#browser-takeover-dialog").addEventListener("close", () => {
+    closeBrowserTakeover(activeBrowserTakeover);
+  });
+  document.querySelector("#browser-takeover-reconnect").addEventListener("click", () => {
+    if (activeBrowserTakeover?.connect) void activeBrowserTakeover.connect();
+    else if (lastBrowserTakeoverAccount) void openBrowserTakeover(lastBrowserTakeoverAccount);
+  });
   document.querySelector("#browser-takeover-clear").addEventListener("click", () => {
-    const frame = document.querySelector("#browser-takeover-frame");
-    frame.removeAttribute("src");
+    closeBrowserTakeover(activeBrowserTakeover, true);
+    document.querySelector("#browser-takeover-status").textContent = "画面已清除，接管连接已停止；可重新连接。";
   });
   document.querySelector("#browser-takeover-stop").addEventListener("click", () => {
-    activeBrowserTakeover?.socket?.close();
+    closeBrowserTakeover(activeBrowserTakeover);
     document.querySelector("#browser-takeover-dialog").close();
   });
 

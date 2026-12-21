@@ -2,11 +2,15 @@ package browser
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"net/url"
 	"strings"
 	"sync"
 
 	"github.com/go-rod/rod"
+	"github.com/go-rod/rod/lib/input"
 	"github.com/go-rod/rod/lib/proto"
 )
 
@@ -29,11 +33,13 @@ type Takeover interface {
 }
 
 type persistentTakeover struct {
-	session *rodSession
-	entry   *persistentSession
-	manager *Manager
-	path    string
-	once    sync.Once
+	session        *rodSession
+	entry          *persistentSession
+	manager        *Manager
+	path           string
+	once           sync.Once
+	loginCandidate string
+	loginSamples   int
 }
 
 func (m *Manager) AcquirePersistentTakeover(accountID int64) (Takeover, error) {
@@ -120,14 +126,53 @@ func validateTakeoverInput(event TakeoverInput) error {
 }
 
 func dispatchTakeoverKey(page *rod.Page, key string, modifiers uint) error {
-	if !allowedTakeoverKey(key) {
+	down, up, err := takeoverKeyEvents(key, modifiers)
+	if err != nil {
 		return errors.New("unsupported takeover key")
 	}
-	err := (proto.InputDispatchKeyEvent{Type: proto.InputDispatchKeyEventTypeKeyDown, Key: key, Modifiers: int(modifiers)}).Call(page)
-	if err != nil {
+	if err := down.Call(page); err != nil {
 		return err
 	}
-	return (proto.InputDispatchKeyEvent{Type: proto.InputDispatchKeyEventTypeKeyUp, Key: key, Modifiers: int(modifiers)}).Call(page)
+	return up.Call(page)
+}
+
+func takeoverKeyEvents(key string, modifiers uint) (proto.InputDispatchKeyEvent, proto.InputDispatchKeyEvent, error) {
+	if !allowedTakeoverKey(key) || modifiers > 15 {
+		return proto.InputDispatchKeyEvent{}, proto.InputDispatchKeyEvent{}, errors.New("unsupported takeover key")
+	}
+	type keyMetadata struct {
+		key     string
+		code    string
+		keyCode int
+	}
+	specialKeys := map[string]keyMetadata{
+		"enter": {key: "Enter", code: "Enter", keyCode: 13}, "tab": {key: "Tab", code: "Tab", keyCode: 9},
+		"escape": {key: "Escape", code: "Escape", keyCode: 27}, "backspace": {key: "Backspace", code: "Backspace", keyCode: 8},
+		"delete": {key: "Delete", code: "Delete", keyCode: 46}, "arrowleft": {key: "ArrowLeft", code: "ArrowLeft", keyCode: 37},
+		"arrowright": {key: "ArrowRight", code: "ArrowRight", keyCode: 39}, "arrowup": {key: "ArrowUp", code: "ArrowUp", keyCode: 38},
+		"arrowdown": {key: "ArrowDown", code: "ArrowDown", keyCode: 40}, "home": {key: "Home", code: "Home", keyCode: 36},
+		"end": {key: "End", code: "End", keyCode: 35}, "pageup": {key: "PageUp", code: "PageUp", keyCode: 33},
+		"pagedown": {key: "PageDown", code: "PageDown", keyCode: 34}, "space": {key: " ", code: "Space", keyCode: 32},
+		" ": {key: " ", code: "Space", keyCode: 32},
+	}
+	metadata, special := specialKeys[strings.ToLower(key)]
+	var keydown, keyup proto.InputDispatchKeyEvent
+	if special {
+		keydown = proto.InputDispatchKeyEvent{Type: proto.InputDispatchKeyEventTypeRawKeyDown, Key: metadata.key, Code: metadata.code, WindowsVirtualKeyCode: metadata.keyCode, NativeVirtualKeyCode: metadata.keyCode, Modifiers: int(modifiers)}
+		keyup = proto.InputDispatchKeyEvent{Type: proto.InputDispatchKeyEventTypeKeyUp, Key: metadata.key, Code: metadata.code, WindowsVirtualKeyCode: metadata.keyCode, NativeVirtualKeyCode: metadata.keyCode, Modifiers: int(modifiers)}
+	} else {
+		keyCode := input.Key(rune(key[0]))
+		info := keyCode.Info()
+		keydown = *keyCode.Encode(proto.InputDispatchKeyEventTypeKeyDown, int(modifiers))
+		keyup = *keyCode.Encode(proto.InputDispatchKeyEventTypeKeyUp, int(modifiers))
+		keydown.NativeVirtualKeyCode = info.KeyCode
+		keyup.NativeVirtualKeyCode = info.KeyCode
+		if modifiers&(input.ModifierControl|input.ModifierMeta|input.ModifierAlt) != 0 {
+			keydown.Text = ""
+			keydown.UnmodifiedText = info.Key
+		}
+	}
+	return keydown, keyup, nil
 }
 
 func allowedTakeoverKey(key string) bool {
@@ -140,18 +185,64 @@ func allowedTakeoverKey(key string) bool {
 }
 
 func (t *persistentTakeover) LoginCleared(ctx context.Context) (bool, error) {
-	state, err := t.session.Observe(ctx, t.session.goal)
+	state, title, body, err := t.session.inspectTakeoverPage(ctx, t.session.goal)
 	if err != nil {
+		t.loginCandidate = ""
+		t.loginSamples = 0
 		return false, err
+	}
+	var cleared bool
+	t.loginCandidate, t.loginSamples, cleared = nextTakeoverLoginCandidate(state, title, body, t.session.goal, t.loginCandidate, t.loginSamples)
+	if !cleared {
+		return false, nil
 	}
 	t.manager.mu.Lock()
 	if t.manager.persistent[t.path] == t.entry {
 		t.entry.observed = true
-		t.entry.loginRequired = state.LoginRequired || state.TOTPRequired
-		t.entry.challenge = state.Challenge
+		t.entry.loginRequired = false
+		t.entry.challenge = false
 	}
 	t.manager.mu.Unlock()
-	return !state.LoginRequired && !state.TOTPRequired && !state.Challenge, nil
+	return true, nil
+}
+
+func nextTakeoverLoginCandidate(state State, title, body string, goal Goal, previous string, samples int) (string, int, bool) {
+	if !positiveTakeoverLoginState(state, title, body, goal) {
+		return "", 0, false
+	}
+	digest := sha256.Sum256([]byte(state.URL + "\x00" + title + "\x00" + body))
+	candidate := hex.EncodeToString(digest[:])
+	if candidate != previous {
+		return candidate, 1, false
+	}
+	samples++
+	return candidate, samples, samples >= 2
+}
+
+func positiveTakeoverLoginState(state State, title, body string, goal Goal) bool {
+	if goal.SessionOrigin == "" || !AllowedURL(state.URL, []string{goal.SessionOrigin}) {
+		return false
+	}
+	if !state.Ready || state.DocumentStatus < 200 || state.DocumentStatus >= 300 || !state.PageObserved || state.LoginRequired || state.TOTPRequired || state.Challenge {
+		return false
+	}
+	parsed, err := url.Parse(state.URL)
+	if err != nil || authenticationRoute(parsed.EscapedPath()+"/"+parsed.Fragment) {
+		return false
+	}
+	return strings.TrimSpace(title) != "" && strings.TrimSpace(body) != ""
+}
+
+func authenticationRoute(raw string) bool {
+	for _, segment := range strings.FieldsFunc(strings.ToLower(raw), func(r rune) bool {
+		return r == '/' || r == '#' || r == '?' || r == '&' || r == '=' || r == '_'
+	}) {
+		switch segment {
+		case "login", "signin", "sign-in", "auth", "oauth", "sso", "totp", "2fa", "mfa", "challenge", "captcha", "verify", "verification":
+			return true
+		}
+	}
+	return false
 }
 
 func (t *persistentTakeover) Close() {

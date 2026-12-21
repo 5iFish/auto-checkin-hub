@@ -162,7 +162,7 @@ OAuth 只支持同一标签页授权流程；硬件密钥、新窗口、多步�
 
 控制台排程保存到 SQLite 并更新账号排程；既有持久账号排程优先于启动环境默认值。主密钥支持 32 字节原始值、64 位 hex 或 Base64；不要在已有数据库上更换，否则密文不可解密。
 
-持久浏览器只对显式配置的账号启用，常驻进程不设 idle timeout，重启服务后从各自隔离的 Profile 恢复。管理员可通过 `GET /api/v1/browser/sessions` 查看进程及最近观测到的登录/挑战状态，通过 `DELETE /api/v1/browser/sessions/{id}` 重置空闲会话，并在账号出现登录/验证阻塞时用 `POST /api/v1/browser/sessions/{id}/ticket` 获取一次性短时票据，再连接 `GET /api/v1/browser/sessions/{id}/stream?ticket=...` 进行同源 WebSocket 页面接管。
+持久浏览器只对显式配置的账号启用，常驻进程不设 idle timeout；只有显式重置、浏览器进程失效、代理/来源配置变化或服务/容器重启会替换会话，服务重启后从各自隔离的 Profile 恢复。管理员可通过 `GET /api/v1/browser/sessions` 查看 resident/alive/active 与最近确认的登录/挑战状态，通过 `DELETE /api/v1/browser/sessions/{id}` 重置空闲会话，并在账号出现登录/验证阻塞时用 `POST /api/v1/browser/sessions/{id}/ticket` 获取 30 秒有效的一次性票据，再连接 `GET /api/v1/browser/sessions/{id}/stream?ticket=...` 进行同源 WebSocket 页面接管。断线重连会重新申请票据；服务端只在连续确认同源、已加载且无登录/挑战表单的应用页面后释放接管租约并恢复签到，接管票据/流的时限不会使 resident 浏览器过期。
 
 除 `/health`、`/auth/login` 外，下列路径均在 `/api/v1` 下且需要 `Authorization: Bearer <token>`：
 

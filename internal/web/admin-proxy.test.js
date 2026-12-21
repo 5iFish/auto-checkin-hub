@@ -366,10 +366,16 @@ test("proxy list displays explicit bindings clearly and allows unbinding legacy 
 test("persistent browser login takeover has authenticated ticket, live controls, and stop/clear actions", () => {
   assert.match(indexHTML, /id="browser-takeover-dialog"/);
   assert.match(indexHTML, /id="browser-takeover-frame"/);
+  assert.match(indexHTML, /id="browser-takeover-reconnect"/);
   assert.match(appJS, /\/api\/v1\/browser\/sessions\/\$\{account\.id\}\/ticket/);
   assert.match(appJS, /new WebSocket\(streamURL\)/);
+  assert.match(appJS, /state\.connect = connect/);
+  assert.match(appJS, /state\.connectionSequence/);
+  assert.match(appJS, /closeBrowserTakeover\(state\)/);
+  assert.match(appJS, /socketAbort\.abort\(\)/);
   assert.match(appJS, /persistentSession\.login_required \|\| persistentSession\.challenge/);
   assert.match(appJS, /browser-takeover-clear/);
   assert.match(appJS, /browser-takeover-stop/);
+  assert.match(appJS, /browser-takeover-reconnect/);
   assert.match(appJS, /runCheckin\(account\.id\)/);
 });

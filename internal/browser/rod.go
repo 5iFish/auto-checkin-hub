@@ -215,7 +215,8 @@ func (m *Manager) PersistentStatuses() []PersistentStatus {
 	statuses := make([]PersistentStatus, 0, len(m.config.PersistentAccountIDs))
 	seen := map[int64]bool{}
 	for path, entry := range m.persistent {
-		statuses = append(statuses, PersistentStatus{AccountID: entry.accountID, Profile: filepath.Base(path), Configured: true, Resident: true, Active: entry.leased, Alive: isSessionAlive(entry.session), Observed: entry.observed, LoginRequired: entry.loginRequired, Challenge: entry.challenge})
+		alive := isSessionAlive(entry.session)
+		statuses = append(statuses, PersistentStatus{AccountID: entry.accountID, Profile: filepath.Base(path), Configured: true, Resident: alive, Active: entry.leased, Alive: alive, Observed: entry.observed, LoginRequired: entry.loginRequired, Challenge: entry.challenge})
 		seen[entry.accountID] = true
 	}
 	for _, id := range m.config.PersistentAccountIDs {
@@ -862,6 +863,34 @@ func (s *rodSession) Observe(ctx context.Context, goal Goal) (State, error) {
 		}
 	}
 	return state, nil
+}
+
+func (s *rodSession) inspectTakeoverPage(ctx context.Context, goal Goal) (State, string, string, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if _, err := s.authorizedURL(ctx); err != nil {
+		return State{}, "", "", err
+	}
+	result, err := s.page.Context(ctx).Eval(inspectScript, goal)
+	if err != nil {
+		return State{}, "", "", err
+	}
+	var inspected struct {
+		State
+		Title       string `json:"Title"`
+		BodySnippet string `json:"BodySnippet"`
+	}
+	if err := json.Unmarshal([]byte(result.Value.JSON("", "")), &inspected); err != nil {
+		return State{}, "", "", err
+	}
+	s.mu.Lock()
+	inspected.DocumentStatus = s.documentStatus
+	s.mu.Unlock()
+	if looksLikeWAFInterstitial(inspected.Title, inspected.BodySnippet) {
+		inspected.Challenge = true
+	}
+	inspected.PageObserved = isPageObserved(inspected.State, inspected.Title, inspected.BodySnippet)
+	return inspected.State, inspected.Title, inspected.BodySnippet, nil
 }
 
 // MarkAuthenticationComplete checks the current document against a submitted login.

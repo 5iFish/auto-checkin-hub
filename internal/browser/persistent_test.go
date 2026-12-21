@@ -125,6 +125,20 @@ func TestDeadPersistentSessionIsRebuilt(t *testing.T) {
 	}
 }
 
+func TestPersistentStatusDoesNotReportDeadSessionAsResident(t *testing.T) {
+	manager := NewManager(Config{DataDir: t.TempDir(), PersistentAccountIDs: []int64{8}})
+	options := OpenOptions{AccountID: 8, ProfileKey: "account:8"}
+	path, err := ProfilePath(manager.config.DataDir, options.ProfileKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.persistent[path] = &persistentSession{session: &retainedTestSession{alive: false}, options: options, accountID: 8, observed: true, loginRequired: true}
+	statuses := manager.PersistentStatuses()
+	if len(statuses) != 1 || statuses[0].Resident || statuses[0].Alive || !statuses[0].Observed || !statuses[0].LoginRequired {
+		t.Fatalf("dead session status is inconsistent: %+v", statuses)
+	}
+}
+
 func TestPersistentSessionIsOptIn(t *testing.T) {
 	manager := NewManager(Config{PersistentAccountIDs: []int64{8, 10}})
 	if !manager.persistentEnabled(8) || !manager.persistentEnabled(10) {
@@ -146,6 +160,66 @@ func TestTakeoverInputRejectsOutOfBoundsEvents(t *testing.T) {
 	} {
 		if err := takeover.Input(context.Background(), event); err == nil {
 			t.Errorf("unsafe takeover event was accepted: %+v", event.Type)
+		}
+	}
+}
+
+func TestTakeoverLoginClearedRequiresStablePositiveAppPage(t *testing.T) {
+	goal := Goal{SessionOrigin: "https://account.example"}
+	transient := State{URL: "https://account.example/dashboard", Ready: false, DocumentStatus: 200}
+	candidate, samples, cleared := nextTakeoverLoginCandidate(transient, "", "", goal, "", 0)
+	if cleared || candidate != "" || samples != 0 {
+		t.Fatalf("loading page was treated as authenticated: %q %d %v", candidate, samples, cleared)
+	}
+
+	clearedPage := State{URL: "https://account.example/dashboard", Ready: true, PageObserved: true, DocumentStatus: 200}
+	candidate, samples, cleared = nextTakeoverLoginCandidate(clearedPage, "Dashboard", "Welcome back", goal, candidate, samples)
+	if cleared || samples != 1 {
+		t.Fatal("a single transiently-clear observation was treated as authenticated")
+	}
+	candidate, samples, cleared = nextTakeoverLoginCandidate(clearedPage, "Dashboard", "Welcome back", goal, candidate, samples)
+	if !cleared || samples != 2 {
+		t.Fatal("two stable app-page observations did not confirm cleared login state")
+	}
+
+	for name, state := range map[string]State{
+		"login form":       {URL: clearedPage.URL, Ready: true, PageObserved: true, DocumentStatus: 200, LoginRequired: true},
+		"challenge":        {URL: clearedPage.URL, Ready: true, PageObserved: true, DocumentStatus: 200, Challenge: true},
+		"login route":      {URL: "https://account.example/login", Ready: true, PageObserved: true, DocumentStatus: 200},
+		"wrong origin":     {URL: "https://other.example/dashboard", Ready: true, PageObserved: true, DocumentStatus: 200},
+		"missing document": {URL: clearedPage.URL, Ready: true, PageObserved: false, DocumentStatus: 0},
+	} {
+		if next, count, authenticated := nextTakeoverLoginCandidate(state, "Dashboard", "Welcome back", goal, candidate, samples); authenticated || next != "" || count != 0 {
+			t.Errorf("%s was treated as authenticated: %q %d %v", name, next, count, authenticated)
+		}
+	}
+}
+
+func TestTakeoverKeyEventsIncludeCDPKeyMetadata(t *testing.T) {
+	for _, test := range []struct {
+		key      string
+		code     string
+		keyCode  int
+		modifier uint
+	}{
+		{key: "Enter", code: "Enter", keyCode: 13},
+		{key: "Tab", code: "Tab", keyCode: 9},
+		{key: "Backspace", code: "Backspace", keyCode: 8},
+		{key: "ArrowLeft", code: "ArrowLeft", keyCode: 37},
+		{key: "a", code: "KeyA", keyCode: 65, modifier: 2},
+	} {
+		down, up, err := takeoverKeyEvents(test.key, test.modifier)
+		if err != nil {
+			t.Fatalf("key %q rejected: %v", test.key, err)
+		}
+		if down.Code != test.code || down.WindowsVirtualKeyCode != test.keyCode || down.NativeVirtualKeyCode != test.keyCode || down.Modifiers != int(test.modifier) {
+			t.Errorf("keydown metadata incorrect for %q: %+v", test.key, down)
+		}
+		if test.key == "Enter" && (down.Type != "rawKeyDown" || down.Text != "") {
+			t.Errorf("Enter must be sent as a non-printable key event: %+v", down)
+		}
+		if up.Type != "keyUp" || up.Code != test.code || up.WindowsVirtualKeyCode != test.keyCode {
+			t.Errorf("keyup metadata incorrect for %q: %+v", test.key, up)
 		}
 	}
 }
