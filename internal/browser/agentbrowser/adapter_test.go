@@ -88,23 +88,31 @@ func TestAttachMissingBinaryFailsClosed(t *testing.T) {
 }
 
 func TestAttachTargetBindingGuardsAmbiguousAndCrossOriginTabs(t *testing.T) {
-	t.Run("exact target ID resolves duplicate URL tabs", func(t *testing.T) {
+	t.Run("CDP targetId resolves duplicate URLs and tabId performs switching", func(t *testing.T) {
+		switched := ""
 		runner := &fakeRunner{handler: func(args []string) ([]byte, error) {
 			sub := subcmdFromArgs(args)
-			if len(sub) == 1 && sub[0] == "tab" {
-				return []byte(`{"success":true,"data":{"tabs":[{"active":true,"tabId":"target-1","type":"page","url":"https://site.test/console"},{"active":false,"tabId":"target-2","type":"page","url":"https://site.test/console"}]},"error":null}`), nil
-			}
-			if len(sub) == 2 && sub[0] == "get" && sub[1] == "url" {
+			switch {
+			case len(sub) == 1 && sub[0] == "tab":
+				return []byte(`{"success":true,"data":{"tabs":[{"active":true,"tabId":"t1","targetId":"rod-target-1","type":"page","url":"https://site.test/console"},{"active":false,"tabId":"t2","targetId":"rod-target-2","type":"page","url":"https://site.test/console"}]},"error":null}`), nil
+			case len(sub) == 2 && sub[0] == "tab":
+				switched = sub[1]
+				return []byte(`{"success":true,"data":{"switched":true},"error":null}`), nil
+			case len(sub) == 2 && sub[0] == "get" && sub[1] == "url":
 				return []byte(`{"success":true,"data":{"url":"https://site.test/console"},"error":null}`), nil
+			default:
+				return []byte(`{"success":true,"data":{"closed":true},"error":null}`), nil
 			}
-			return []byte(`{"success":true,"data":{"closed":true},"error":null}`), nil
 		}}
 		client, err := Attach(context.Background(), AttachConfig{
-			CDPEndpoint: "ws://127.0.0.1:9222/devtools/browser/id", ExpectedTargetID: "target-2",
+			CDPEndpoint: "ws://127.0.0.1:9222/devtools/browser/id", ExpectedTargetID: "rod-target-2", RequireTargetID: true,
 			ExpectedURL: "https://site.test/console", AllowedOrigins: []string{"https://site.test"}, Runner: runner,
 		})
 		if err != nil {
-			t.Fatalf("exact target binding failed: %v", err)
+			t.Fatalf("exact CDP target binding failed: %v", err)
+		}
+		if switched != "t2" {
+			t.Fatalf("expected tab switch to use tabId t2, got %q", switched)
 		}
 		_ = client.Close()
 	})
@@ -112,7 +120,7 @@ func TestAttachTargetBindingGuardsAmbiguousAndCrossOriginTabs(t *testing.T) {
 		runner := &fakeRunner{handler: func(args []string) ([]byte, error) {
 			sub := subcmdFromArgs(args)
 			if len(sub) == 1 && sub[0] == "tab" {
-				return []byte(`{"success":true,"data":{"tabs":[{"active":true,"tabId":"other-target","type":"page","url":"https://site.test/console"}]},"error":null}`), nil
+				return []byte(`{"success":true,"data":{"tabs":[{"active":true,"tabId":"t1","type":"page","url":"https://site.test/console"}]},"error":null}`), nil
 			}
 			return []byte(`{"success":true,"data":{"closed":true},"error":null}`), nil
 		}}
@@ -123,6 +131,50 @@ func TestAttachTargetBindingGuardsAmbiguousAndCrossOriginTabs(t *testing.T) {
 		if !errors.Is(err, ErrTargetBindingFailed) {
 			t.Fatalf("shared context accepted URL-only binding: %v", err)
 		}
+	})
+	t.Run("shared context rejects tabId when CDP targetId differs", func(t *testing.T) {
+		gotURL := false
+		runner := &fakeRunner{handler: func(args []string) ([]byte, error) {
+			sub := subcmdFromArgs(args)
+			switch {
+			case len(sub) == 1 && sub[0] == "tab":
+				return []byte(`{"success":true,"data":{"tabs":[{"active":true,"tabId":"t1","targetId":"another-cdp-target","type":"page","url":"https://site.test/console"}]},"error":null}`), nil
+			case len(sub) == 2 && sub[0] == "get" && sub[1] == "url":
+				gotURL = true
+			}
+			return []byte(`{"success":true,"data":{"closed":true},"error":null}`), nil
+		}}
+		_, err := Attach(context.Background(), AttachConfig{
+			CDPEndpoint: "ws://127.0.0.1:9222/devtools/browser/id", ExpectedTargetID: "t1", RequireTargetID: true,
+			ExpectedURL: "https://site.test/console", AllowedOrigins: []string{"https://site.test"}, Runner: runner,
+		})
+		if !errors.Is(err, ErrTargetBindingFailed) {
+			t.Fatalf("shared context accepted a tabId with a different CDP targetId: %v", err)
+		}
+		if gotURL {
+			t.Fatal("binding mismatch reached URL verification; target IDs must bind first")
+		}
+	})
+	t.Run("dedicated browser accepts legacy tab response without targetId", func(t *testing.T) {
+		runner := &fakeRunner{handler: func(args []string) ([]byte, error) {
+			sub := subcmdFromArgs(args)
+			switch {
+			case len(sub) == 1 && sub[0] == "tab":
+				return []byte(`{"success":true,"data":{"tabs":[{"active":true,"tabId":"t1","type":"page","url":"https://site.test/console"}]},"error":null}`), nil
+			case len(sub) == 2 && sub[0] == "get" && sub[1] == "url":
+				return []byte(`{"success":true,"data":{"url":"https://site.test/console"},"error":null}`), nil
+			default:
+				return []byte(`{"success":true,"data":{"closed":true},"error":null}`), nil
+			}
+		}}
+		client, err := Attach(context.Background(), AttachConfig{
+			CDPEndpoint: "ws://127.0.0.1:9222/devtools/browser/id", ExpectedTargetID: "legacy-target",
+			ExpectedURL: "https://site.test/console", AllowedOrigins: []string{"https://site.test"}, Runner: runner,
+		})
+		if err != nil {
+			t.Fatalf("dedicated browser rejected the legacy response: %v", err)
+		}
+		_ = client.Close()
 	})
 
 	t.Run("ambiguous duplicate tabs fail closed", func(t *testing.T) {

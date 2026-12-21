@@ -53,7 +53,7 @@ func TestPersistentProfileStorageAndNativeFingerprint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	firstSession := first.(*rodSession)
+	firstSession := testRodSession(first)
 	if err := first.Navigate(ctx, site.URL); err != nil {
 		_ = first.Close()
 		t.Fatal(err)
@@ -106,7 +106,7 @@ func TestPersistentProfileStorageAndNativeFingerprint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secondSession := second.(*rodSession)
+	secondSession := testRodSession(second)
 	if err := second.Navigate(ctx, site.URL); err != nil {
 		_ = second.Close()
 		t.Fatal(err)
@@ -146,7 +146,7 @@ func TestPersistentProfileStorageAndNativeFingerprint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	thirdSession := third.(*rodSession)
+	thirdSession := testRodSession(third)
 	if err := third.Navigate(ctx, site.URL); err != nil {
 		_ = third.Close()
 		t.Fatal(err)

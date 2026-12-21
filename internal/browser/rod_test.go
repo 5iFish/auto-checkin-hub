@@ -17,6 +17,22 @@ import (
 	"github.com/go-rod/rod/lib/proto"
 )
 
+func testRodSession(session Session) *rodSession {
+	switch current := session.(type) {
+	case *rodSession:
+		return current
+	case *managedSession:
+		if rod, ok := current.Session.(*rodSession); ok {
+			return rod
+		}
+	case *persistentLease:
+		if rod, ok := current.Session.(*rodSession); ok {
+			return rod
+		}
+	}
+	panic("browser session does not expose a rod session")
+}
+
 func TestBuildLauncherHeadful(t *testing.T) {
 	for _, headful := range []bool{false, true} {
 		launch := buildLauncher(t.Context(), "/usr/bin/chromium", t.TempDir(), headful, true, "")
@@ -53,7 +69,7 @@ func TestHeadfulChromiumUnderXVFB(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer session.Close()
-	version, err := (proto.BrowserGetVersion{}).Call(session.(*rodSession).browser)
+	version, err := (proto.BrowserGetVersion{}).Call(testRodSession(session).browser)
 	if err != nil {
 		t.Fatal(err)
 	}

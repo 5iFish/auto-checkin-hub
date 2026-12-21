@@ -226,7 +226,7 @@ func TestRodAgentBrowserLocalSmokeAndStealthCompatibility(t *testing.T) {
 	}
 	// Chromium compatibility verification: agent-browser through --cdp must not
 	// alter navigator.webdriver, the native UA, or the viewport dimensions.
-	rs := session.(*rodSession)
+	rs := testRodSession(session)
 	res, err := rs.page.Context(ctx).Eval(`() => ({webdriver: navigator.webdriver, ua: navigator.userAgent, width: innerWidth, height: innerHeight})`)
 	if err != nil {
 		t.Fatal(err)
@@ -363,7 +363,7 @@ func TestSameOriginIframeMaskingAndLocalTextExtraction(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rs := session.(*rodSession)
+	rs := testRodSession(session)
 	frameText := rs.collectSameOriginFrameTextLocked(ctx)
 	if !strings.Contains(frameText, "本轮已签到") || !strings.Contains(frameText, "已领取，等待下次 12:00") {
 		t.Fatalf("expected same-origin iframe text to be collected, got %q", frameText)

@@ -95,7 +95,7 @@ func TestRodSelfHealingCleansStaleCookiesAndPreservesDomainHTTPOnly(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	rs1 := s1.(*rodSession)
+	rs1 := testRodSession(s1)
 	future := proto.TimeSinceEpoch(float64(time.Now().Add(24 * time.Hour).Unix()))
 	seed := []*proto.NetworkCookieParam{
 		{Name: "cf_clearance", Value: "stale-host-only-cf", Domain: "connect.linux.do", Path: "/", Secure: true, HTTPOnly: false, Expires: future},
@@ -194,7 +194,7 @@ func TestRodStealthFingerprintShortCookieRedactionAnd5xxStatus(t *testing.T) {
 	}
 
 	// Verify navigator.webdriver === false and Chromium returns a native UA.
-	rs := session.(*rodSession)
+	rs := testRodSession(session)
 	wd, err := rs.page.Context(ctx).Eval(`() => navigator.webdriver`)
 	if err != nil {
 		t.Fatal(err)

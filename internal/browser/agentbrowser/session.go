@@ -68,12 +68,13 @@ type cliResponse struct {
 }
 
 type tabInfo struct {
-	Active bool   `json:"active"`
-	Label  string `json:"label"`
-	TabID  string `json:"tabId"`
-	Title  string `json:"title"`
-	Type   string `json:"type"`
-	URL    string `json:"url"`
+	Active   bool   `json:"active"`
+	Label    string `json:"label"`
+	TabID    string `json:"tabId"`
+	TargetID string `json:"targetId"`
+	Title    string `json:"title"`
+	Type     string `json:"type"`
+	URL      string `json:"url"`
 }
 
 // Attach connects an isolated agent-browser session to an already-prepared
@@ -158,16 +159,23 @@ func (c *Client) bindAndVerifyTarget(ctx context.Context, expectedURL string) er
 	}
 
 	var matched []tabInfo
+	hasCDPTargetIDs := false
+	for _, tab := range tabs {
+		if strings.TrimSpace(tab.TargetID) != "" {
+			hasCDPTargetIDs = true
+			break
+		}
+	}
 	if c.expectedTargetID != "" {
 		for _, tab := range tabs {
-			if tab.TabID == c.expectedTargetID {
+			if strings.TrimSpace(tab.TargetID) == c.expectedTargetID {
 				if tab.Type != "" && tab.Type != "page" || !urlsMatchBinding(tab.URL, expectedURL) || !AllowedURL(tab.URL, c.allowedOrigins) {
 					return wrapError(CategoryTargetBindingFailed, "预期 CDP target 与 agent-browser tab 不匹配", nil)
 				}
 				matched = append(matched, tab)
 			}
 		}
-		if c.requireTargetID && len(matched) != 1 {
+		if (c.requireTargetID || hasCDPTargetIDs) && len(matched) != 1 {
 			return wrapError(CategoryTargetBindingFailed, "无法通过 CDP target ID 唯一绑定页面，拒绝按 URL 猜测", nil)
 		}
 	} else if c.requireTargetID {
