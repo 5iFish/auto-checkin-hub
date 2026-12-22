@@ -18,7 +18,8 @@ const consoleDialogs = (() => {
     form?.querySelectorAll('[aria-invalid]').forEach(clearError);
     dialog.returnValue = '';
     dialog.showModal();
-    dialog.querySelector('.dialog-body').scrollTop = 0;
+    const body = dialog.querySelector('.dialog-body');
+    if (body) body.scrollTop = 0;
     dialog.addEventListener('close', () => {
       if (dialog.open) return;
       form?.reset();

@@ -774,7 +774,7 @@ func TestFrontendJSUnitTests(t *testing.T) {
 	if err != nil {
 		t.Skip("node not installed")
 	}
-	cmd := exec.Command(nodeBin, "--test", "account-format.test.js", "admin-proxy.test.js")
+	cmd := exec.Command(nodeBin, "--test", "account-format.test.js", "admin-proxy.test.js", "dialogs.test.js")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("node --test failed: %v\noutput:\n%s", err, string(out))

@@ -75,6 +75,10 @@ func TestHealthAndEmbeddedConsoleArePublic(t *testing.T) {
 	if health.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("missing security headers")
 	}
+	wantCSP := "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+	if got := health.Header().Get("Content-Security-Policy"); got != wantCSP {
+		t.Fatalf("unexpected Content-Security-Policy: %q", got)
+	}
 	page := doRequest(handler, http.MethodGet, "/", "", nil)
 	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "自动签到中心") {
 		t.Fatalf("embedded console unavailable: status=%d", page.Code)
