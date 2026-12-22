@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/input"
@@ -299,17 +300,20 @@ func (t *persistentTakeover) Close() {
 		if t.session != nil {
 			t.session.opMu.Lock()
 			if t.mouseDown && t.session.page != nil {
-				page := t.session.page.Context(context.Background())
-				_ = page.Mouse.MoveTo(proto.Point{X: t.mouseX, Y: t.mouseY})
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				page := t.session.page.Context(ctx)
 				_ = page.Mouse.Up(proto.InputMouseButtonLeft, 1)
+				cancel()
 				t.mouseDown = false
 			}
 			t.session.opMu.Unlock()
 		}
-		t.manager.mu.Lock()
-		if t.manager.persistent[t.path] == t.entry {
-			t.entry.leased = false
+		if t.manager != nil {
+			t.manager.mu.Lock()
+			if t.entry != nil && t.manager.persistent[t.path] == t.entry {
+				t.entry.leased = false
+			}
+			t.manager.mu.Unlock()
 		}
-		t.manager.mu.Unlock()
 	})
 }

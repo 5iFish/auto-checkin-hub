@@ -220,6 +220,14 @@ test("browser takeover opens, streams frames and inputs, and cleans up on every 
   assert.deepEqual(firstSocket.sent[3], { type: "mouse_up", x: 50, y: 60 });
   assert.equal(frame.pointerCaptures.size, 0, "pointerup releases pointer capture");
 
+  frame.dispatchEvent({ type: "pointerdown", pointerId: 5, button: 0, clientX: 80, clientY: 90, preventDefault() {} });
+  frame.dispatchEvent({ type: "pointerup", pointerId: 5, clientX: 80, clientY: 90 });
+  frame.dispatchEvent({ type: "click", clientX: 80, clientY: 90, preventDefault() {} });
+  assert.deepEqual(firstSocket.sent.slice(-2), [
+    { type: "mouse_down", x: 80, y: 90 },
+    { type: "mouse_up", x: 80, y: 90 },
+  ], "a stationary pointer gesture dispatches exactly one remote click sequence");
+
   frame.dispatchEvent({ type: "pointerdown", pointerId: 4, button: 0, clientX: 100, clientY: 100, preventDefault() {} });
   frame.dispatchEvent({ type: "pointercancel", pointerId: 4, clientX: 110, clientY: 110 });
   assert.deepEqual(firstSocket.sent.slice(-2).map((message) => message.type), ["mouse_down", "mouse_up"]);

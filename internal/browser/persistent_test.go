@@ -344,8 +344,12 @@ func TestTakeoverInputRejectsOutOfBoundsEvents(t *testing.T) {
 	}
 }
 
+func TestPersistentTakeoverCloseWithoutSessionOrManagerIsSafe(t *testing.T) {
+	(&persistentTakeover{}).Close()
+}
+
 type recordedTakeoverMouse struct {
-	events []string
+	events  []string
 	pressed bool
 }
 
