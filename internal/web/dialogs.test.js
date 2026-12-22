@@ -23,6 +23,7 @@ function makeElement(tag = "div") {
     listeners: new Map(),
     nodes: new Map(),
     focusCount: 0,
+    pointerCaptures: new Set(),
     classList: {
       add(name) { if (!element.className.split(/\s+/).includes(name)) element.className = `${element.className} ${name}`.trim(); },
       remove(name) { element.className = element.className.split(/\s+/).filter((item) => item && item !== name).join(" "); },
@@ -52,6 +53,9 @@ function makeElement(tag = "div") {
     showModal() { element.open = true; element.showModalCount = (element.showModalCount || 0) + 1; },
     close() { element.open = false; element.dispatchEvent({ type: "close" }); },
     focus() { element.focusCount += 1; },
+    setPointerCapture(id) { element.pointerCaptures.add(id); },
+    hasPointerCapture(id) { return element.pointerCaptures.has(id); },
+    releasePointerCapture(id) { element.pointerCaptures.delete(id); },
     removeAttribute(name) { element.attrs.delete(name); if (name === "src") element.src = ""; },
     getBoundingClientRect() { return { left: 0, top: 0, width: 1280, height: 900 }; },
   };
@@ -196,16 +200,30 @@ test("browser takeover opens, streams frames and inputs, and cleans up on every 
   const firstSocket = sockets[0];
   assert.equal(firstSocket.url, "ws://localhost/api/v1/browser/sessions/7/stream?ticket=ticket-1");
   assert.equal(firstSocket.binaryType, "blob");
-  assert.equal(activeFrameListeners(), 5);
+  assert.equal(activeFrameListeners(), 9);
+  assert.equal(frame.getAttribute("draggable"), "false");
   firstSocket.readyState = MockSocket.OPEN;
   firstSocket.dispatch("open");
   firstSocket.dispatch("message", new Blob(["image"]));
   assert.match(frame.src, /^blob:frame-/);
   frame.dispatchEvent({ type: "click", clientX: 100, clientY: 200 });
+  frame.dispatchEvent({ type: "pointerdown", pointerId: 3, button: 0, clientX: 10, clientY: 20, preventDefault() {} });
+  frame.dispatchEvent({ type: "pointermove", pointerId: 3, clientX: 50, clientY: 60 });
+  frame.dispatchEvent({ type: "pointerup", pointerId: 3, clientX: 50, clientY: 60 });
+  frame.dispatchEvent({ type: "click", clientX: 50, clientY: 60, preventDefault() {} });
   frame.dispatchEvent({ type: "pointermove", clientX: 120, clientY: 240 });
   frame.dispatchEvent({ type: "wheel", deltaX: 5, deltaY: 20, preventDefault() {} });
   frame.dispatchEvent({ type: "keydown", key: "a", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, preventDefault() {} });
-  assert.deepEqual(firstSocket.sent.map((message) => message.type), ["click", "move", "wheel", "text"]);
+  assert.deepEqual(firstSocket.sent.map((message) => message.type), ["click", "mouse_down", "move", "mouse_up", "wheel", "text"]);
+  assert.deepEqual(firstSocket.sent[1], { type: "mouse_down", x: 10, y: 20 });
+  assert.deepEqual(firstSocket.sent[2], { type: "move", x: 50, y: 60 });
+  assert.deepEqual(firstSocket.sent[3], { type: "mouse_up", x: 50, y: 60 });
+  assert.equal(frame.pointerCaptures.size, 0, "pointerup releases pointer capture");
+
+  frame.dispatchEvent({ type: "pointerdown", pointerId: 4, button: 0, clientX: 100, clientY: 100, preventDefault() {} });
+  frame.dispatchEvent({ type: "pointercancel", pointerId: 4, clientX: 110, clientY: 110 });
+  assert.deepEqual(firstSocket.sent.slice(-2).map((message) => message.type), ["mouse_down", "mouse_up"]);
+  assert.equal(frame.pointerCaptures.size, 0, "pointercancel releases pointer capture");
 
   firstSocket.readyState = MockSocket.CLOSED;
   firstSocket.dispatch("close");

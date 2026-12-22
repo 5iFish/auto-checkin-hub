@@ -2,7 +2,11 @@ package browser
 
 import (
 	"context"
+	"fmt"
+	"reflect"
 	"testing"
+
+	"github.com/go-rod/rod/lib/proto"
 )
 
 type retainedTestSession struct {
@@ -337,6 +341,54 @@ func TestTakeoverInputRejectsOutOfBoundsEvents(t *testing.T) {
 		if err := takeover.Input(context.Background(), event); err == nil {
 			t.Errorf("unsafe takeover event was accepted: %+v", event.Type)
 		}
+	}
+}
+
+type recordedTakeoverMouse struct {
+	events []string
+	pressed bool
+}
+
+func (mouse *recordedTakeoverMouse) MoveTo(point proto.Point) error {
+	mouse.events = append(mouse.events, fmt.Sprintf("move:%.0f,%.0f:pressed=%t", point.X, point.Y, mouse.pressed))
+	return nil
+}
+
+func (mouse *recordedTakeoverMouse) Down(button proto.InputMouseButton, clicks int) error {
+	mouse.events = append(mouse.events, fmt.Sprintf("down:%s:%d", button, clicks))
+	mouse.pressed = true
+	return nil
+}
+
+func (mouse *recordedTakeoverMouse) Up(button proto.InputMouseButton, clicks int) error {
+	mouse.events = append(mouse.events, fmt.Sprintf("up:%s:%d", button, clicks))
+	mouse.pressed = false
+	return nil
+}
+
+func TestTakeoverMouseDragDispatchesLeftButtonSequence(t *testing.T) {
+	mouse := &recordedTakeoverMouse{}
+	inputs := []TakeoverInput{
+		{Type: "mouse_down", X: 100, Y: 200},
+		{Type: "move", X: 150, Y: 220},
+		{Type: "move", X: 300, Y: 240},
+		{Type: "mouse_up", X: 300, Y: 240},
+	}
+	for _, event := range inputs {
+		if err := validateTakeoverInput(event); err != nil {
+			t.Fatalf("input %q rejected: %v", event.Type, err)
+		}
+		if event.Type == "move" {
+			if err := mouse.MoveTo(proto.Point{X: event.X, Y: event.Y}); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := dispatchTakeoverMouse(mouse, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"move:100,200:pressed=false", "down:left:1", "move:150,220:pressed=true", "move:300,240:pressed=true", "move:300,240:pressed=true", "up:left:1"}
+	if !reflect.DeepEqual(mouse.events, want) {
+		t.Fatalf("mouse drag sequence mismatch: got %v, want %v", mouse.events, want)
 	}
 }
 

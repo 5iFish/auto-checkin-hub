@@ -1235,12 +1235,19 @@
       socketAbort: null,
       abort: new AbortController(),
       lastMoveAt: 0,
+      pointerId: null,
+      pointerDown: false,
+      lastPointerPoint: null,
+      suppressClick: false,
       imageURL: "",
       authenticated: false,
       connecting: false,
       connectionSequence: 0,
     };
     activeBrowserTakeover = state;
+    frame.setAttribute("draggable", "false");
+    frame.style.userSelect = "none";
+    frame.style.webkitUserDrag = "none";
     consoleDialogs.open(takeoverDialog);
     frame.removeAttribute("src");
     const connect = async () => {
@@ -1300,6 +1307,7 @@
         socket.addEventListener("close", () => {
           socketAbort.abort();
           if (state.socket === socket) {
+            releasePointer();
             state.socket = null;
             state.socketAbort = null;
             state.connecting = false;
@@ -1325,14 +1333,49 @@
       if (!rect.width || !rect.height) return null;
       return { x: Math.max(0, Math.min(1280, (event.clientX - rect.left) * 1280 / rect.width)), y: Math.max(0, Math.min(900, (event.clientY - rect.top) * 900 / rect.height)) };
     };
-    frame.addEventListener("click", event => { const at = point(event); if (at) send({ type: "click", ...at }); }, { signal: state.abort.signal });
+    const releasePointer = event => {
+      if (!state.pointerDown || (event?.pointerId !== undefined && event.pointerId !== state.pointerId)) return;
+      const at = event && Number.isFinite(event.clientX) ? point(event) : state.lastPointerPoint;
+      if (at) send({ type: "mouse_up", ...at });
+      if (event?.type === "pointercancel" || event?.type === "lostpointercapture") state.suppressClick = false;
+      state.pointerDown = false;
+      state.pointerId = null;
+      state.lastPointerPoint = at || state.lastPointerPoint;
+      if (event?.type !== "lostpointercapture" && event?.pointerId !== undefined && frame.hasPointerCapture?.(event.pointerId)) {
+        frame.releasePointerCapture(event.pointerId);
+      }
+    };
+    frame.addEventListener("click", event => {
+      if (state.suppressClick) { state.suppressClick = false; event.preventDefault?.(); return; }
+      const at = point(event); if (at) send({ type: "click", ...at });
+    }, { signal: state.abort.signal });
+    frame.addEventListener("pointerdown", event => {
+      if (event.button !== undefined && event.button !== 0) return;
+      const at = point(event);
+      if (!at) return;
+      state.pointerDown = true;
+      state.pointerId = event.pointerId;
+      state.lastPointerPoint = at;
+      state.suppressClick = true;
+      frame.setPointerCapture?.(event.pointerId);
+      send({ type: "mouse_down", ...at });
+      event.preventDefault?.();
+    }, { signal: state.abort.signal });
     frame.addEventListener("pointermove", event => {
       const now = performance.now();
       if (now - state.lastMoveAt < 80) return;
       state.lastMoveAt = now;
       const at = point(event);
-      if (at) send({ type: "move", ...at });
+      if (at) {
+        if (state.pointerDown && event.pointerId === state.pointerId) {
+          state.lastPointerPoint = at;
+        }
+        send({ type: "move", ...at });
+      }
     }, { signal: state.abort.signal });
+    frame.addEventListener("pointerup", releasePointer, { signal: state.abort.signal });
+    frame.addEventListener("pointercancel", releasePointer, { signal: state.abort.signal });
+    frame.addEventListener("lostpointercapture", releasePointer, { signal: state.abort.signal });
     frame.addEventListener("wheel", event => { event.preventDefault(); send({ type: "wheel", delta_x: Math.max(-1200, Math.min(1200, event.deltaX)), delta_y: Math.max(-1200, Math.min(1200, event.deltaY)) }); }, { passive: false, signal: state.abort.signal });
     frame.addEventListener("keydown", event => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "v") {
@@ -1357,6 +1400,15 @@
   let lastBrowserTakeoverAccount = null;
   function closeBrowserTakeover(state, preserveAccount = false) {
     if (!state) return;
+    if (state.pointerDown) {
+      const frame = document.querySelector("#browser-takeover-frame");
+      if (state.lastPointerPoint) state.socket?.readyState === WebSocket.OPEN && state.socket.send(JSON.stringify({ type: "mouse_up", ...state.lastPointerPoint }));
+      const pointerId = state.pointerId;
+      state.pointerDown = false;
+      state.pointerId = null;
+      state.lastPointerPoint = null;
+      if (pointerId !== null && frame.hasPointerCapture?.(pointerId)) frame.releasePointerCapture(pointerId);
+    }
     state.abort.abort();
     state.socketAbort?.abort();
     const socket = state.socket;

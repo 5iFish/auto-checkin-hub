@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"math"
 	"net/url"
 	"strings"
 	"sync"
@@ -40,6 +41,15 @@ type persistentTakeover struct {
 	once           sync.Once
 	loginCandidate string
 	loginSamples   int
+	mouseDown      bool
+	mouseX         float64
+	mouseY         float64
+}
+
+type takeoverMouse interface {
+	MoveTo(proto.Point) error
+	Down(proto.InputMouseButton, int) error
+	Up(proto.InputMouseButton, int) error
 }
 
 func (m *Manager) AcquirePersistentTakeover(accountID int64) (Takeover, error) {
@@ -86,7 +96,26 @@ func (t *persistentTakeover) Input(ctx context.Context, event TakeoverInput) err
 	page := t.session.page.Context(ctx)
 	switch event.Type {
 	case "move":
-		return page.Mouse.MoveTo(proto.Point{X: event.X, Y: event.Y})
+		if err := page.Mouse.MoveTo(proto.Point{X: event.X, Y: event.Y}); err != nil {
+			return err
+		}
+		if t.mouseDown {
+			t.mouseX, t.mouseY = event.X, event.Y
+		}
+		return nil
+	case "mouse_down":
+		if err := dispatchTakeoverMouse(page.Mouse, event); err != nil {
+			return err
+		}
+		t.mouseDown, t.mouseX, t.mouseY = true, event.X, event.Y
+		return nil
+	case "mouse_up":
+		if err := dispatchTakeoverMouse(page.Mouse, event); err != nil {
+			return err
+		}
+		t.mouseDown = false
+		t.mouseX, t.mouseY = event.X, event.Y
+		return nil
 	case "click":
 		if err := page.Mouse.MoveTo(proto.Point{X: event.X, Y: event.Y}); err != nil {
 			return err
@@ -104,11 +133,11 @@ func (t *persistentTakeover) Input(ctx context.Context, event TakeoverInput) err
 }
 
 func validateTakeoverInput(event TakeoverInput) error {
-	if event.X < 0 || event.X > 1280 || event.Y < 0 || event.Y > 900 || event.DeltaX < -1200 || event.DeltaX > 1200 || event.DeltaY < -1200 || event.DeltaY > 1200 || event.Modifiers > 15 || len(event.Text) > 2048 {
+	if math.IsNaN(event.X) || math.IsNaN(event.Y) || math.IsNaN(event.DeltaX) || math.IsNaN(event.DeltaY) || event.X < 0 || event.X > 1280 || event.Y < 0 || event.Y > 900 || event.DeltaX < -1200 || event.DeltaX > 1200 || event.DeltaY < -1200 || event.DeltaY > 1200 || event.Modifiers > 15 || len(event.Text) > 2048 {
 		return errors.New("takeover input is outside allowed bounds")
 	}
 	switch event.Type {
-	case "move", "click", "wheel":
+	case "move", "click", "wheel", "mouse_down", "mouse_up":
 		return nil
 	case "text":
 		if event.Text == "" {
@@ -123,6 +152,17 @@ func validateTakeoverInput(event TakeoverInput) error {
 	default:
 		return errors.New("unsupported takeover input")
 	}
+}
+
+func dispatchTakeoverMouse(mouse takeoverMouse, event TakeoverInput) error {
+	point := proto.Point{X: event.X, Y: event.Y}
+	if err := mouse.MoveTo(point); err != nil {
+		return err
+	}
+	if event.Type == "mouse_down" {
+		return mouse.Down(proto.InputMouseButtonLeft, 1)
+	}
+	return mouse.Up(proto.InputMouseButtonLeft, 1)
 }
 
 func dispatchTakeoverKey(page *rod.Page, key string, modifiers uint) error {
@@ -256,6 +296,16 @@ func authenticationRoute(raw string) bool {
 
 func (t *persistentTakeover) Close() {
 	t.once.Do(func() {
+		if t.session != nil {
+			t.session.opMu.Lock()
+			if t.mouseDown && t.session.page != nil {
+				page := t.session.page.Context(context.Background())
+				_ = page.Mouse.MoveTo(proto.Point{X: t.mouseX, Y: t.mouseY})
+				_ = page.Mouse.Up(proto.InputMouseButtonLeft, 1)
+				t.mouseDown = false
+			}
+			t.session.opMu.Unlock()
+		}
 		t.manager.mu.Lock()
 		if t.manager.persistent[t.path] == t.entry {
 			t.entry.leased = false
