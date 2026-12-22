@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -17,6 +18,13 @@ import (
 )
 
 const browserTakeoverTicketTTL = 30 * time.Second
+
+const browserTakeoverFrameInterval = 750 * time.Millisecond
+
+type browserTakeoverInbound struct {
+	messageType int
+	payload     []byte
+}
 
 type browserTakeoverTicketResponse struct {
 	Ticket    string    `json:"ticket"`
@@ -115,47 +123,83 @@ func (s *Server) browserTakeoverStream(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	defer conn.Close()
 	conn.SetReadLimit(4096)
-	nextFrame := time.Now()
-	for {
-		if time.Now().After(nextFrame) {
-			cleared, stateErr := takeover.LoginCleared(r.Context())
-			if stateErr == nil && cleared {
-				takeover.Close()
-				_ = conn.WriteJSON(map[string]string{"type": "authenticated"})
+	ctx, cancel := context.WithCancel(r.Context())
+	inbound := make(chan browserTakeoverInbound)
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			messageType, payload, readErr := conn.ReadMessage()
+			if readErr != nil {
+				cancel()
 				return
 			}
-			image, imageErr := takeover.Screenshot(r.Context())
-			if imageErr != nil || len(image) > 2<<20 {
-				_ = conn.WriteJSON(map[string]string{"type": "stream_error", "message": "browser frame unavailable"})
+			select {
+			case inbound <- browserTakeoverInbound{messageType: messageType, payload: payload}:
+			case <-ctx.Done():
 				return
 			}
-			_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-			if err := conn.WriteMessage(websocket.BinaryMessage, image); err != nil {
-				return
-			}
-			nextFrame = time.Now().Add(750 * time.Millisecond)
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-		messageType, payload, readErr := conn.ReadMessage()
-		if readErr != nil {
-			if timeout, ok := readErr.(interface{ Timeout() bool }); ok && timeout.Timeout() {
+	}()
+	defer func() {
+		cancel()
+		_ = conn.Close()
+		<-readerDone
+	}()
+	writeJSON := func(message map[string]string) error {
+		if err := conn.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			return err
+		}
+		return conn.WriteJSON(message)
+	}
+	writeFrame := func() (bool, error) {
+		cleared, stateErr := takeover.LoginCleared(ctx)
+		if stateErr == nil && cleared {
+			takeover.Close()
+			return true, writeJSON(map[string]string{"type": "authenticated"})
+		}
+		image, imageErr := takeover.Screenshot(ctx)
+		if imageErr != nil || len(image) > 2<<20 {
+			return true, writeJSON(map[string]string{"type": "stream_error", "message": "browser frame unavailable"})
+		}
+		if err := conn.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			return true, err
+		}
+		return false, conn.WriteMessage(websocket.BinaryMessage, image)
+	}
+	if done, frameErr := writeFrame(); done || frameErr != nil {
+		return
+	}
+	ticker := time.NewTicker(browserTakeoverFrameInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if done, frameErr := writeFrame(); done || frameErr != nil {
+				return
+			}
+		case message := <-inbound:
+			if message.messageType != websocket.TextMessage {
+				if err := writeJSON(map[string]string{"type": "input_error", "message": "text input messages required"}); err != nil {
+					return
+				}
 				continue
 			}
-			return
-		}
-		if messageType != websocket.TextMessage {
-			_ = conn.WriteJSON(map[string]string{"type": "input_error", "message": "text input messages required"})
-			continue
-		}
-		var input browser.TakeoverInput
-		if err := json.Unmarshal(payload, &input); err != nil {
-			_ = conn.WriteJSON(map[string]string{"type": "input_error", "message": "invalid input"})
-			continue
-		}
-		if err := takeover.Input(r.Context(), input); err != nil {
-			_ = conn.WriteJSON(map[string]string{"type": "input_error", "message": "input rejected"})
+			var input browser.TakeoverInput
+			if err := json.Unmarshal(message.payload, &input); err != nil {
+				if err := writeJSON(map[string]string{"type": "input_error", "message": "invalid input"}); err != nil {
+					return
+				}
+				continue
+			}
+			if err := takeover.Input(ctx, input); err != nil {
+				if err := writeJSON(map[string]string{"type": "input_error", "message": "input rejected"}); err != nil {
+					return
+				}
+			}
 		}
 	}
 }
