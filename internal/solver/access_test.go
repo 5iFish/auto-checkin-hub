@@ -89,6 +89,163 @@ func TestStoreResolverKeepsSub2APILoginAndTOTPGoals(t *testing.T) {
 	}
 }
 
+func TestStoreResolverBuildsBrowserStorageInjection(t *testing.T) {
+	ctx := context.Background()
+	v, _ := storage.NewVault(bytes.Repeat([]byte{4}, 32))
+	s, err := storage.Open(t.TempDir(), v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	id, err := s.CreateAccountWithOptions(ctx, storage.AccountInput{Name: "claims", SiteType: "sub2api", BaseURL: "https://openminds.one", Enabled: true, AuthMode: "token", CheckInMode: "browser_action"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := map[string]string{
+		"access_token":                      "jwt-access-token",
+		"browser_token_storage_key":         "auth_token",
+		"browser_session_token_storage_key": "gy_tok",
+		"user_id":                           "42",
+		"browser_user_storage_key":          "user_id",
+		"browser_user_json_storage_key":     "auth_user",
+		"checkin_page_path":                 "/claim/",
+	}
+	for key, value := range values {
+		if _, err := s.PutCredential(ctx, id, key, []byte(value), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	access, err := StoreResolver(s)(ctx, provider.ChallengeRequest{
+		AccountID: id,
+		Site:      provider.SiteSub2API,
+		Type:      provider.ChallengeUnknown,
+		URL:       "https://openminds.one/claim/",
+		Metadata:  map[string]string{"action": "browser_action"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLocal := map[string]string{
+		"auth_token": "jwt-access-token",
+		"user_id":    "42",
+		"auth_user":  `{"id":42}`,
+	}
+	if len(access.LocalStorage) != len(wantLocal) {
+		t.Fatalf("localStorage injection = %+v", access.LocalStorage)
+	}
+	for _, item := range access.LocalStorage {
+		if wantLocal[item.Key] != item.Value {
+			t.Fatalf("unexpected localStorage item %+v", item)
+		}
+		delete(wantLocal, item.Key)
+	}
+	if len(wantLocal) != 0 {
+		t.Fatalf("missing localStorage items: %v", wantLocal)
+	}
+	if len(access.SessionStorage) != 1 || access.SessionStorage[0].Key != "gy_tok" || access.SessionStorage[0].Value != "jwt-access-token" {
+		t.Fatalf("sessionStorage injection = %+v", access.SessionStorage)
+	}
+	if access.Goal.SessionStorageTokenKey != "gy_tok" {
+		t.Fatalf("sessionStorage token key = %q", access.Goal.SessionStorageTokenKey)
+	}
+}
+
+func TestStoreResolverSkipsIncompleteOrInvalidStorageInjection(t *testing.T) {
+	ctx := context.Background()
+	v, _ := storage.NewVault(bytes.Repeat([]byte{4}, 32))
+	s, err := storage.Open(t.TempDir(), v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	id, err := s.CreateAccountWithOptions(ctx, storage.AccountInput{Name: "claims", SiteType: "sub2api", BaseURL: "https://openminds.one", Enabled: true, AuthMode: "token", CheckInMode: "browser_action"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range map[string]string{
+		"access_token":                      "jwt-access-token",
+		"browser_token_storage_key":         "bad\nkey",
+		"browser_session_token_storage_key": "gy_tok",
+		"user_id":                           "42",
+		"browser_user_storage_key":          "",
+		"browser_user_json_storage_key":     "auth_user",
+	} {
+		if _, err := s.PutCredential(ctx, id, key, []byte(value), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	access, err := StoreResolver(s)(ctx, provider.ChallengeRequest{
+		AccountID: id,
+		Site:      provider.SiteSub2API,
+		Type:      provider.ChallengeUnknown,
+		URL:       "https://openminds.one/claim/",
+		Metadata:  map[string]string{"action": "browser_action"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range access.LocalStorage {
+		if item.Key == "auth_token" {
+			t.Fatalf("invalid local token key should not inject the token: %+v", access.LocalStorage)
+		}
+	}
+	if len(access.LocalStorage) != 1 || access.LocalStorage[0].Key != "auth_user" {
+		t.Fatalf("expected sessionStorage-only configuration to inject the configured user JSON field: %+v", access.LocalStorage)
+	}
+	if len(access.SessionStorage) != 1 || access.SessionStorage[0].Key != "gy_tok" {
+		t.Fatalf("valid session storage missing: %+v", access.SessionStorage)
+	}
+}
+
+func TestSessionStorageOnlyInjectionStillIncludesUserFields(t *testing.T) {
+	local, session := browserStorageInjection(map[string]string{
+		"access_token":                      "jwt-access-token",
+		"browser_session_token_storage_key": "gy_tok",
+		"user_id":                           "42",
+		"browser_user_storage_key":          "user_id",
+		"browser_user_json_storage_key":     "auth_user",
+	})
+	if len(session) != 1 || session[0].Key != "gy_tok" {
+		t.Fatalf("sessionStorage injection = %+v", session)
+	}
+	if len(local) != 2 {
+		t.Fatalf("expected user fields in localStorage, got %+v", local)
+	}
+}
+
+func TestStoreResolverRequiresTokenForBrowserStorageInjection(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		creds map[string]string
+	}{
+		{
+			name: "missing token",
+			creds: map[string]string{
+				"browser_token_storage_key":     "auth_token",
+				"user_id":                       "42",
+				"browser_user_storage_key":      "user_id",
+				"browser_user_json_storage_key": "auth_user",
+			},
+		},
+		{
+			name: "missing storage key",
+			creds: map[string]string{
+				"access_token":                  "jwt-access-token",
+				"user_id":                       "42",
+				"browser_user_storage_key":      "user_id",
+				"browser_user_json_storage_key": "auth_user",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local, session := browserStorageInjection(tc.creds)
+			if len(local) != 0 || len(session) != 0 {
+				t.Fatalf("incomplete config injected storage: local=%+v session=%+v", local, session)
+			}
+		})
+	}
+}
+
 // Use the production authentication predicate and expose the configured storage
 // value only after the browser has accepted the current document.
 type authTransitionSession struct {

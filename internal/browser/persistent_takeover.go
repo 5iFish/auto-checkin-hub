@@ -74,6 +74,7 @@ func (m *Manager) AcquirePersistentTakeover(accountID int64) (Takeover, error) {
 			return nil, errors.New("账号浏览器会话不可用")
 		}
 		entry.leased = true
+		entry.lastUsed = time.Now()
 		return &persistentTakeover{session: session, entry: entry, manager: m, path: path}, nil
 	}
 	return nil, errors.New("账号持久浏览器尚未启动")
@@ -251,6 +252,7 @@ func (t *persistentTakeover) LoginCleared(ctx context.Context) (bool, error) {
 		t.entry.observed = true
 		t.entry.loginRequired = false
 		t.entry.challenge = false
+		t.entry.lastUsed = time.Now()
 	}
 	t.manager.mu.Unlock()
 	return true, nil
@@ -312,6 +314,7 @@ func (t *persistentTakeover) Close() {
 			t.manager.mu.Lock()
 			if t.entry != nil && t.manager.persistent[t.path] == t.entry {
 				t.entry.leased = false
+				t.entry.lastUsed = time.Now()
 			}
 			t.manager.mu.Unlock()
 		}

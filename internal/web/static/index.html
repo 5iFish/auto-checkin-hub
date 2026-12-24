@@ -156,7 +156,10 @@
               <summary>专属代理与浏览器设置</summary>
               <div class="editor-grid">
                 <label class="field field-wide"><span>专属代理（留空直连，不会全局生效）</span><select name="proxy_id"><option value="">直连（不使用代理）</option></select></label>
-                <label class="field"><span>浏览器会话 Token 存储键（可选）</span><input name="browser_token_storage_key" placeholder="例如 access_token，仅按站点实际配置"></label>
+                <label class="field"><span>浏览器 localStorage Token 键（可选）</span><input name="browser_token_storage_key" placeholder="键名，例如 auth_token"></label>
+                <label class="field"><span>浏览器 sessionStorage Token 键（可选）</span><input name="browser_session_token_storage_key" placeholder="键名，例如 gy_tok"></label>
+                <label class="field"><span>用户 ID 存储键（可选）</span><input name="browser_user_storage_key" placeholder="键名，例如 user_id"></label>
+                <label class="field"><span>用户 JSON 存储键（可选）</span><input name="browser_user_json_storage_key" placeholder="键名，例如 auth_user"></label>
                 <label class="field"><span>过检成功选择器（可选）</span><input name="challenge_success_selector" placeholder="例如 [data-user-profile]"></label>
               </div>
             </details>

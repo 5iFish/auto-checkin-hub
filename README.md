@@ -111,7 +111,14 @@ Chromium 沙箱默认开启。宿主机须支持非特权 user namespace；若�
 
 本地 Chromium Profile 在此目录持续保存浏览器管理的 Cookie、localStorage、IndexedDB 与站点状态；请持久化并限制 `data_dir`，不要在账号间复制 Profile。关闭本地浏览器时会等待 Chromium 退出并释放 Profile 锁，再释放该账号的会话名额；正常容器重启后同一账号会复用原 Profile。浏览器保留 Chromium 原生 UA、Client Hints、平台、语言、时区及图形/音频实现，不按每次签到生成随机指纹；自动化标记仅通过移除 `enable-automation` 默认开关并禁用 `AutomationControlled` Blink feature 处理。站点仍可因 Cookie 到期、出口 IP 或其自身策略要求重新验证。
 
-登录控件有常用自动选择器，可通过账号 `credentials` 配置 `login_username_selector`、`login_password_selector`、`login_otp_selector`、`login_submit_selector`、`challenge_success_selector`、`challenge_selector`、`challenge_token_selector`。若 SPA 将访问 Token 放在 localStorage，可设置 **`browser_token_storage_key`**，只在本站确认成功后读取这个键并 CAS 保存到 `access_token`；没有配置不会猜测或枚举存储。标准 Turnstile 使用 `input[name="cf-turnstile-response"]`；一次性 Token 仅用于当前重试。
+登录控件有常用自动选择器，可通过账号 `credentials` 配置 `login_username_selector`、`login_password_selector`、`login_otp_selector`、`login_submit_selector`、`challenge_success_selector`、`challenge_selector`、`challenge_token_selector`。
+
+当 SPA（如 OpenMinds 类站点）在页面脚本启动前从浏览器存储读取登录态时，可用 `browser_token_storage_key` 指定 localStorage 的 Token **键名**（例如 `auth_token`），也可用 `browser_session_token_storage_key` 指定 sessionStorage 键名（例如 `gy_tok`）。配置后，浏览器会在首次进入该账号站点来源、页面脚本执行前写入 `access_token`，同时可写：
+
+- `browser_user_storage_key`：将 `user_id` 以原始字符串写入指定 localStorage 键（例如 `user_id`）。
+- `browser_user_json_storage_key`：将 `user_id` 以 JSON `{"id":...}` 写入指定 localStorage 键（例如 `auth_user`）。
+
+预注入只允许当前账号的精确 `base_url` 来源，不写入第三方 OAuth 来源，也不注入 iframe；注入脚本会在首次加载目标来源页面后立即移除，之后站点自行刷新 Token 不会被重复覆盖。常驻浏览器在每次新的签到租约开始前，都会按 Vault 当前值重新装载注入脚本，因此 Token 轮换后下次签到会自动使用新值。仅填写键名，不要填写 Token 内容；未配置 Token 键名或缺少访问 Token 时不会注入存储。浏览器确认登录/签到成功后，会优先读取 `browser_session_token_storage_key` 指定的 sessionStorage 键，为空时再回退读取 `browser_token_storage_key` 指定的 localStorage 键，并 CAS 保存到 `access_token`；没有配置不会猜测或枚举存储。标准 Turnstile 使用 `input[name="cf-turnstile-response"]`；一次性 Token 仅用于当前重试。
 
 OAuth 只支持同一标签页授权流程；硬件密钥、新窗口、多步非标准 IdP 登录可能失败。第三方来源来自本地可信配置而非网页提示，模型无法扩大访问白名单。
 
@@ -162,7 +169,7 @@ OAuth 只支持同一标签页授权流程；硬件密钥、新窗口、多步�
 
 控制台排程保存到 SQLite 并更新账号排程；既有持久账号排程优先于启动环境默认值。主密钥支持 32 字节原始值、64 位 hex 或 Base64；不要在已有数据库上更换，否则密文不可解密。
 
-普通浏览器任务按需共用一个 Chromium 进程，每个账号任务创建独立 BrowserContext，并通过该 context 的代理绑定隔离直连/代理账号；最后一个普通任务关闭时进程退出。自动签到/登录在 WAF、Cloudflare/Turnstile、TOTP 或登录阻塞且自动处理失败时，会保留并自动常驻到达阻塞页的同一个 BrowserContext/page，并将其 Chromium 进程从普通池摘出、关闭同进程的其他任务 context；后续普通任务启动新池。自动常驻标记保存于 SQLite，服务重启后下次任务会按账号隔离 Profile 创建专属浏览器。常驻会话不设 idle timeout，只在显式重置、浏览器进程失效、代理/来源配置变化或服务/容器重启时替换。管理员可通过 `GET /api/v1/browser/sessions` 查看 resident/alive/active 与最近确认的登录/挑战状态，通过 `DELETE /api/v1/browser/sessions/{id}` 重置空闲会话，并在账号出现登录/验证阻塞时用 `POST /api/v1/browser/sessions/{id}/ticket` 获取 30 秒有效的一次性票据，再连接 `GET /api/v1/browser/sessions/{id}/stream?ticket=...` 进行同源 WebSocket 页面接管。断线重连会重新申请票据；服务端只在连续确认同源、已加载且无登录/挑战表单的应用页面后释放接管租约并恢复签到，接管票据/流的时限不会使 resident 浏览器过期。
+普通浏览器任务按需共用一个 Chromium 进程，每个账号任务创建独立 BrowserContext，并通过该 context 的代理绑定隔离直连/代理账号；最后一个普通任务关闭时进程退出。自动签到/登录在 WAF、Cloudflare/Turnstile、TOTP 或登录阻塞且自动处理失败时，会保留并自动常驻到达阻塞页的同一个 BrowserContext/page，并将其 Chromium 进程从普通池摘出、关闭同进程的其他任务 context；后续普通任务启动新池。自动常驻标记保存于 SQLite，服务重启后下次任务会按账号隔离 Profile 创建专属浏览器。常驻会话不设 idle timeout，但全局最多保留 1 个常驻 Chromium；打开另一个常驻账号时，会按最近使用时间淘汰最久未使用的空闲实例，淘汰前保存加密会话状态并保留账号 Profile（由共享池提升的临时 Profile 会移回账号稳定路径），下次需要时按需重开并恢复登录态；正在签到或人工接管中的实例不会被淘汰，若唯一名额被占用则本次打开失败并等待后续重试。除上述全局容量淘汰外，常驻会话仅在显式重置、浏览器进程失效、代理/来源配置变化或服务/容器重启时关闭或替换。管理员可通过 `GET /api/v1/browser/sessions` 查看 resident/alive/active 与最近确认的登录/挑战状态，通过 `DELETE /api/v1/browser/sessions/{id}` 重置空闲会话，并在账号出现登录/验证阻塞时用 `POST /api/v1/browser/sessions/{id}/ticket` 获取 30 秒有效的一次性票据，再连接 `GET /api/v1/browser/sessions/{id}/stream?ticket=...` 进行同源 WebSocket 页面接管。断线重连会重新申请票据；服务端只在连续确认同源、已加载且无登录/挑战表单的应用页面后释放接管租约并恢复签到，接管票据/流的时限不会使 resident 浏览器过期。
 
 除 `/health`、`/auth/login` 外，下列路径均在 `/api/v1` 下且需要 `Authorization: Bearer <token>`：
 

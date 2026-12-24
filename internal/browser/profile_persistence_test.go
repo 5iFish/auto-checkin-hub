@@ -47,9 +47,9 @@ func TestPersistentProfileStorageAndNativeFingerprint(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	dataDir := t.TempDir()
-	manager := NewManager(Config{DataDir: dataDir, Binary: bin, Headful: headful, Stealth: true})
+	manager := NewManager(Config{DataDir: dataDir, Binary: bin, Headful: headful, Stealth: true, PersistentAccountIDs: []int64{8, 10}})
 	allowed := []string{site.URL}
-	first, err := manager.Open(ctx, OpenOptions{ProfileKey: "account:openminds", AllowedOrigins: allowed})
+	first, err := manager.Open(ctx, OpenOptions{AccountID: 8, ProfileKey: "account:openminds", AllowedOrigins: allowed})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestPersistentProfileStorageAndNativeFingerprint(t *testing.T) {
 		t.Fatalf("close first profile cleanly: %v", err)
 	}
 
-	second, err := manager.Open(ctx, OpenOptions{ProfileKey: "account:openminds", AllowedOrigins: allowed})
+	second, err := manager.Open(ctx, OpenOptions{AccountID: 8, ProfileKey: "account:openminds", AllowedOrigins: allowed})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +142,7 @@ func TestPersistentProfileStorageAndNativeFingerprint(t *testing.T) {
 		t.Fatalf("close reopened profile cleanly: %v", err)
 	}
 
-	third, err := manager.Open(ctx, OpenOptions{ProfileKey: "account:xingchi_zt", AllowedOrigins: allowed})
+	third, err := manager.Open(ctx, OpenOptions{AccountID: 10, ProfileKey: "account:xingchi_zt", AllowedOrigins: allowed})
 	if err != nil {
 		t.Fatal(err)
 	}

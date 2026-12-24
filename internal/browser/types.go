@@ -37,6 +37,17 @@ type OpenOptions struct {
 	AllowedOrigins []string
 	// SensitiveValues 仅供本地截图遮罩，不得进入 VLM 请求。
 	SensitiveValues []string
+	// LocalStorageOrigin 是允许进行浏览器存储预注入的唯一目标来源。
+	LocalStorageOrigin string
+	// LocalStorage 在首次进入授权来源、页面脚本执行前写入，覆盖已有同名键。
+	LocalStorage []StorageValue
+	// SessionStorage 与 LocalStorage 共用目标来源，同样仅在首次进入时写入。
+	SessionStorage []StorageValue
+}
+
+type StorageValue struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
 }
 
 type Factory interface {
@@ -54,8 +65,9 @@ type Goal struct {
 	OAuthState        string
 	SessionOrigin     string
 	// Timezone binds live DOM date interpretation to the account's local day.
-	Timezone        string
-	SessionTokenKey string
+	Timezone               string
+	SessionTokenKey        string
+	SessionStorageTokenKey string
 	// ResponseURL 与 ResponseSuccessKey 均为 browser_action 的可选高级配置；
 	// 配置时优先匹配，未配置时回落至同源非 GET 签到响应自动识别 + Tier 2/3 分层证据。
 	// AllowGETResponse 默认为 false，显式开启时仍强制要求 checked_in_today == true 且先过失败检测。

@@ -263,7 +263,7 @@ func validCheckinPath(path string) bool {
 	return !strings.Contains(parsed.Path, "..") && !strings.Contains(parsed.Path, "\\") && !strings.HasPrefix(parsed.Path, "//")
 }
 func checkedIn(object map[string]any) bool {
-	keys := []string{"checked_in_today", "already_checked_in", "checked_in", "is_checked_in", "signed_today"}
+	keys := []string{"checked_in_today", "already_checked_in", "checked_in", "is_checked_in", "signed_today", "claimed_today"}
 	if val := lookupShallow(object, keys...); val != nil {
 		return valueBool(val)
 	}

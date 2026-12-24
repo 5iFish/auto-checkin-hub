@@ -109,7 +109,11 @@ func TestPageCheckInAccountAPIAndDiagnostics(t *testing.T) {
 			"checkin_response_url":"/api/welfare/claim",
 			"checkin_response_success_key":"ok",
 			"checkin_success_selector":".done",
-			"checkin_already_selector":".already"
+			"checkin_already_selector":".already",
+			"browser_token_storage_key":"auth_token",
+			"browser_session_token_storage_key":"gy_tok",
+			"browser_user_storage_key":"user_id",
+			"browser_user_json_storage_key":"auth_user"
 		}
 	}`, site.URL))
 	updated := doRequest(handler, http.MethodPut, fmt.Sprintf("/api/v1/accounts/%d", acc.ID), login.Token, updateBody)
@@ -117,7 +121,7 @@ func TestPageCheckInAccountAPIAndDiagnostics(t *testing.T) {
 		t.Fatalf("update with advanced fields failed: %d %s", updated.Code, updated.Body.String())
 	}
 	listed2 := doRequest(handler, http.MethodGet, "/api/v1/accounts", login.Token, nil)
-	for _, want := range []string{`"/welfare"`, `"/api/welfare/claim"`, `"ok"`, `".done"`, `".already"`} {
+	for _, want := range []string{`"/welfare"`, `"/api/welfare/claim"`, `"ok"`, `".done"`, `".already"`, `"auth_token"`, `"gy_tok"`, `"user_id"`, `"auth_user"`} {
 		if !strings.Contains(listed2.Body.String(), want) {
 			t.Fatalf("expected %s in account summary: %s", want, listed2.Body.String())
 		}
@@ -133,14 +137,14 @@ func TestPageCheckInAccountAPIAndDiagnostics(t *testing.T) {
 		"checkin_at":"09:00",
 		"jitter_minutes":5,
 		"timezone":"Asia/Shanghai",
-		"clear_page_checkin_fields":["checkin_response_url","checkin_already_selector"]
+		"clear_page_checkin_fields":["checkin_response_url","checkin_already_selector","browser_token_storage_key","browser_session_token_storage_key","browser_user_storage_key","browser_user_json_storage_key"]
 	}`, site.URL))
 	cleared := doRequest(handler, http.MethodPut, fmt.Sprintf("/api/v1/accounts/%d", acc.ID), login.Token, clearBody)
 	if cleared.Code != http.StatusOK {
 		t.Fatalf("clear optional fields failed: %d %s", cleared.Code, cleared.Body.String())
 	}
 	listed3 := doRequest(handler, http.MethodGet, "/api/v1/accounts", login.Token, nil)
-	if strings.Contains(listed3.Body.String(), "/api/welfare/claim") || strings.Contains(listed3.Body.String(), ".already") || !strings.Contains(listed3.Body.String(), `"/welfare"`) {
+	if strings.Contains(listed3.Body.String(), "/api/welfare/claim") || strings.Contains(listed3.Body.String(), ".already") || strings.Contains(listed3.Body.String(), `"browser_token_storage_key"`) || strings.Contains(listed3.Body.String(), `"browser_session_token_storage_key"`) || strings.Contains(listed3.Body.String(), `"browser_user_storage_key"`) || strings.Contains(listed3.Body.String(), `"browser_user_json_storage_key"`) || !strings.Contains(listed3.Body.String(), `"/welfare"`) {
 		t.Fatalf("expected cleared fields removed while keeping /welfare: %s", listed3.Body.String())
 	}
 	// Secret token must still be preserved!

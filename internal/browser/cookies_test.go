@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/go-rod/rod/lib/launcher"
 	"github.com/go-rod/rod/lib/proto"
 )
@@ -233,6 +234,9 @@ func TestRodStealthFingerprintShortCookieRedactionAnd5xxStatus(t *testing.T) {
 
 	// Verify Snapshot does NOT black out "Error reference number: 520" due to 1-char cookie "5",
 	// while it DOES black out the 16-char secret cookie text.
+	if _, err := agentbrowser.ResolveBinary(""); err != nil {
+		t.Skip("没有本机 agent-browser CLI")
+	}
 	shot, err := session.Snapshot(ctx)
 	if err != nil {
 		t.Fatal(err)

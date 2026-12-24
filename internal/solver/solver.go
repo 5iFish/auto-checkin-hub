@@ -50,6 +50,8 @@ type Access struct {
 	SiteOrigin         string
 	OAuthOrigin        string
 	OAuthOrigins       []string
+	LocalStorage       []browser.StorageValue
+	SessionStorage     []browser.StorageValue
 }
 
 // Result 保留带域的全部 Cookie，避免把第三方 OAuth Cookie 注入目标站点。
@@ -505,7 +507,15 @@ func observeSession(ctx context.Context, session browser.Session, goal browser.G
 }
 
 func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a Access, p storage.Proxy, round int) (Result, error) {
-	opts := browser.OpenOptions{AccountID: a.AccountID, ProfileKey: a.ProfileKey, AllowedOrigins: a.AllowedOrigins, Goal: a.Goal}
+	opts := browser.OpenOptions{
+		AccountID:          a.AccountID,
+		ProfileKey:         a.ProfileKey,
+		AllowedOrigins:     a.AllowedOrigins,
+		Goal:               a.Goal,
+		LocalStorageOrigin: a.SiteOrigin,
+		LocalStorage:       a.LocalStorage,
+		SessionStorage:     a.SessionStorage,
+	}
 	if p.ID != 0 {
 		opts.Proxy = &browser.Proxy{URL: p.URL, Username: p.Username, Password: p.Password}
 	}

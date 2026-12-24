@@ -1698,20 +1698,31 @@
       add("checkin_already_selector");
     }
     add("browser_token_storage_key");
+    add("browser_session_token_storage_key");
+    add("browser_user_storage_key");
+    add("browser_user_json_storage_key");
     add("challenge_success_selector");
     return credentials;
   }
 
   function clearedPageCheckInFields() {
-    if (!editingAccount || accountForm.elements.checkin_mode.value !== "browser_action") return [];
+    if (!editingAccount) return [];
     const values = new FormData(accountForm);
     const cleared = [];
     const pairs = [
-      ["checkin_response_url", editingAccount.checkin_response_url],
-      ["checkin_response_success_key", editingAccount.checkin_response_success_key],
-      ["checkin_success_selector", editingAccount.checkin_success_selector],
-      ["checkin_already_selector", editingAccount.checkin_already_selector],
+      ["browser_token_storage_key", editingAccount.browser_token_storage_key],
+      ["browser_session_token_storage_key", editingAccount.browser_session_token_storage_key],
+      ["browser_user_storage_key", editingAccount.browser_user_storage_key],
+      ["browser_user_json_storage_key", editingAccount.browser_user_json_storage_key],
     ];
+    if (accountForm.elements.checkin_mode.value === "browser_action") {
+      pairs.push(
+        ["checkin_response_url", editingAccount.checkin_response_url],
+        ["checkin_response_success_key", editingAccount.checkin_response_success_key],
+        ["checkin_success_selector", editingAccount.checkin_success_selector],
+        ["checkin_already_selector", editingAccount.checkin_already_selector],
+      );
+    }
     for (const [key, prior] of pairs) {
       if (prior && !String(values.get(key) || "").trim()) cleared.push(key);
     }
@@ -1799,6 +1810,10 @@
     if (accountForm.elements.checkin_response_success_key) accountForm.elements.checkin_response_success_key.value = account?.checkin_response_success_key || "";
     if (accountForm.elements.checkin_success_selector) accountForm.elements.checkin_success_selector.value = account?.checkin_success_selector || "";
     if (accountForm.elements.checkin_already_selector) accountForm.elements.checkin_already_selector.value = account?.checkin_already_selector || "";
+    if (accountForm.elements.browser_token_storage_key) accountForm.elements.browser_token_storage_key.value = account?.browser_token_storage_key || "";
+    if (accountForm.elements.browser_session_token_storage_key) accountForm.elements.browser_session_token_storage_key.value = account?.browser_session_token_storage_key || "";
+    if (accountForm.elements.browser_user_storage_key) accountForm.elements.browser_user_storage_key.value = account?.browser_user_storage_key || "";
+    if (accountForm.elements.browser_user_json_storage_key) accountForm.elements.browser_user_json_storage_key.value = account?.browser_user_json_storage_key || "";
     const advDetails = document.querySelector("#page-checkin-advanced");
     if (advDetails) {
       advDetails.open = Boolean(account?.checkin_response_url || account?.checkin_response_success_key || account?.checkin_success_selector || account?.checkin_already_selector);
@@ -1808,7 +1823,7 @@
     document.querySelector("#probe-message").textContent = "";
     populateProxyOptions(account?.proxy_id || 0);
     updateSiteFields();
-    accountForm.querySelector('#site-options').open = Boolean(account?.proxy_id);
+    accountForm.querySelector('#site-options').open = Boolean(account?.proxy_id || account?.browser_token_storage_key || account?.browser_session_token_storage_key || account?.browser_user_storage_key || account?.browser_user_json_storage_key);
     accountForm.querySelector('details.sub2api-field').open = false;
     consoleDialogs.open(accountDialog);
   }

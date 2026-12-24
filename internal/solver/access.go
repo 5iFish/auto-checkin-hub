@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/5iFish/auto-checkin-hub/internal/browser"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
@@ -169,12 +171,87 @@ func StoreResolver(store *storage.Store) func(context.Context, provider.Challeng
 			access.Goal.Kind = request.Metadata["action"]
 		}
 		access.Goal.SessionOrigin = siteOrigin
-		access.Goal.SessionTokenKey = text["browser_token_storage_key"]
+		access.Goal.SessionTokenKey = storageKey(text["browser_token_storage_key"])
+		access.Goal.SessionStorageTokenKey = storageKey(text["browser_session_token_storage_key"])
+		access.LocalStorage, access.SessionStorage = browserStorageInjection(text)
 		if !browser.AllowedURL(request.URL, access.AllowedOrigins) {
 			return Access{}, errors.New("challenge URL is outside the configured account origins")
 		}
 		return access, nil
 	}
+}
+
+func browserStorageInjection(text map[string]string) ([]browser.StorageValue, []browser.StorageValue) {
+	local := make([]browser.StorageValue, 0, 3)
+	session := make([]browser.StorageValue, 0, 1)
+	localSeen := map[string]bool{}
+	sessionSeen := map[string]bool{}
+	add := func(target *[]browser.StorageValue, seen map[string]bool, rawKey, value string) {
+		key := storageKey(rawKey)
+		if key == "" || seen[key] || !validStorageValue(value) {
+			return
+		}
+		seen[key] = true
+		*target = append(*target, browser.StorageValue{Key: key, Value: value})
+	}
+	token := strings.TrimSpace(firstCredential(text, "access_token", "pat", "token"))
+	if !validStorageValue(token) {
+		return local, session
+	}
+	rawTokenKey := strings.TrimSpace(text["browser_token_storage_key"])
+	rawSessionTokenKey := strings.TrimSpace(text["browser_session_token_storage_key"])
+	if rawTokenKey == "" && rawSessionTokenKey == "" {
+		return local, session
+	}
+	tokenKey := storageKey(rawTokenKey)
+	sessionTokenKey := storageKey(rawSessionTokenKey)
+	if rawTokenKey != "" && tokenKey != "" {
+		add(&local, localSeen, tokenKey, token)
+	}
+	if rawSessionTokenKey != "" && sessionTokenKey != "" {
+		add(&session, sessionSeen, sessionTokenKey, token)
+	}
+	if tokenKey == "" && sessionTokenKey == "" {
+		return local, session
+	}
+	userID := strings.TrimSpace(text["user_id"])
+	if userID == "" || len([]rune(userID)) > 128 || containsStorageControl(userID) {
+		return local, session
+	}
+	add(&local, localSeen, text["browser_user_storage_key"], userID)
+	if key := storageKey(text["browser_user_json_storage_key"]); key != "" && !localSeen[key] {
+		var encoded []byte
+		if numeric, err := strconv.ParseInt(userID, 10, 64); err == nil && numeric > 0 {
+			encoded = []byte(`{"id":` + strconv.FormatInt(numeric, 10) + `}`)
+		} else if raw, err := json.Marshal(map[string]string{"id": userID}); err == nil {
+			encoded = raw
+		}
+		add(&local, localSeen, key, string(encoded))
+	}
+	return local, session
+}
+
+func storageKey(raw string) string {
+	key := strings.TrimSpace(raw)
+	if key == "" || !utf8.ValidString(key) || len(key) > maxStorageKeyBytes || containsStorageControl(key) {
+		return ""
+	}
+	return key
+}
+
+const maxStorageKeyBytes = 128
+
+func validStorageValue(value string) bool {
+	return value != "" && utf8.ValidString(value) && len(value) <= 16<<10 && !containsStorageControl(value)
+}
+
+func containsStorageControl(value string) bool {
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // StorePersister stores browser cookies and short-lived challenge tokens using credential CAS.

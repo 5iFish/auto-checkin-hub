@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -151,5 +152,88 @@ func TestRodSharedPoolContextIsolationAndLifecycle(t *testing.T) {
 	}
 	if err := b.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRodSharedPoolPromotionAllowsFreshPool(t *testing.T) {
+	bin, found := launcher.LookPath()
+	if !found {
+		t.Skip("没有系统 Chrome/Chromium/Edge")
+	}
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprint(w, `<html><body>ready</body></html>`)
+	}))
+	defer site.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	manager := NewManager(Config{DataDir: t.TempDir(), Binary: bin, Stealth: true})
+	defer manager.Close()
+	open := func(accountID int64) (Session, error) {
+		return manager.Open(ctx, OpenOptions{
+			AccountID:      accountID,
+			ProfileKey:     fmt.Sprintf("account:%d", accountID),
+			AllowedOrigins: []string{site.URL},
+			Goal:           Goal{Kind: "browser_action"},
+		})
+	}
+
+	first, err := open(61)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstRod := testRodSession(first)
+	if firstRod.pool == nil || firstRod.pool.profilePath == "" {
+		_ = first.Close()
+		t.Fatal("shared pool did not own a temporary profile")
+	}
+	firstPool := firstRod.pool
+	pinnedProfile := firstPool.profilePath
+	if err := first.Navigate(ctx, site.URL); err != nil {
+		_ = first.Close()
+		t.Fatal(err)
+	}
+	if err := first.(interface{ PromoteResident(State) error }).PromoteResident(State{Challenge: true}); err != nil {
+		_ = first.Close()
+		t.Fatal(err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(pinnedProfile); err != nil {
+		t.Fatalf("promoted resident profile disappeared: %v", err)
+	}
+
+	second, err := open(62)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondRod := testRodSession(second)
+	if secondRod.pool == nil || secondRod.pool == firstPool {
+		_ = second.Close()
+		t.Fatal("ordinary account did not receive a fresh shared pool")
+	}
+	secondProfile := secondRod.pool.profilePath
+	if secondProfile == "" || secondProfile == pinnedProfile {
+		_ = second.Close()
+		t.Fatalf("fresh shared pool reused the pinned profile: %q", secondProfile)
+	}
+	if err := second.Navigate(ctx, site.URL); err != nil {
+		_ = second.Close()
+		t.Fatal(err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(secondProfile); !os.IsNotExist(err) {
+		t.Fatalf("fresh shared pool profile was not cleaned up: %v", err)
+	}
+
+	if err := manager.ResetPersistent(61); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(pinnedProfile); !os.IsNotExist(err) {
+		t.Fatalf("promoted resident profile was not cleaned up on reset: %v", err)
 	}
 }

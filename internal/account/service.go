@@ -46,6 +46,10 @@ type Cache struct {
 type Summary struct {
 	storage.Account
 	OAuthProvider             string                   `json:"oauth_provider,omitempty"`
+	BrowserTokenStorageKey    string                   `json:"browser_token_storage_key,omitempty"`
+	BrowserSessionTokenKey    string                   `json:"browser_session_token_storage_key,omitempty"`
+	BrowserUserStorageKey     string                   `json:"browser_user_storage_key,omitempty"`
+	BrowserUserJSONStorageKey string                   `json:"browser_user_json_storage_key,omitempty"`
 	CheckInPagePath           string                   `json:"checkin_page_path,omitempty"`
 	CheckInResponseURL        string                   `json:"checkin_response_url,omitempty"`
 	CheckInResponseSuccessKey string                   `json:"checkin_response_success_key,omitempty"`
@@ -509,12 +513,16 @@ func (s *Service) validate(ctx context.Context, in Input) error {
 }
 
 var clearablePageCheckInKeys = map[string]bool{
-	"checkin_response_url":         true,
-	"checkin_response_success_key": true,
-	"checkin_success_selector":     true,
-	"checkin_already_selector":     true,
-	"checkin_path":                 true,
-	"challenge_success_selector":   true,
+	"checkin_response_url":              true,
+	"checkin_response_success_key":      true,
+	"checkin_success_selector":          true,
+	"checkin_already_selector":          true,
+	"checkin_path":                      true,
+	"challenge_success_selector":        true,
+	"browser_token_storage_key":         true,
+	"browser_session_token_storage_key": true,
+	"browser_user_storage_key":          true,
+	"browser_user_json_storage_key":     true,
 }
 
 func populatePageCheckInSummary(ctx context.Context, store *storage.Store, accountID int64, item *Summary) {
@@ -524,6 +532,10 @@ func populatePageCheckInSummary(ctx context.Context, store *storage.Store, accou
 		}
 		return ""
 	}
+	item.BrowserTokenStorageKey = read("browser_token_storage_key")
+	item.BrowserSessionTokenKey = read("browser_session_token_storage_key")
+	item.BrowserUserStorageKey = read("browser_user_storage_key")
+	item.BrowserUserJSONStorageKey = read("browser_user_json_storage_key")
 	item.CheckInPagePath = read("checkin_page_path")
 	item.CheckInResponseURL = read("checkin_response_url")
 	if item.CheckInResponseURL == "" && item.CheckInMode == "browser_action" {

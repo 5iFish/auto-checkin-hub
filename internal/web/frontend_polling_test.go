@@ -39,6 +39,38 @@ func TestDashboardRefreshIntervalOptions(t *testing.T) {
 	}
 }
 
+func TestAccountFormExposesBrowserStorageInjectionKeys(t *testing.T) {
+	indexHTML, err := os.ReadFile(filepath.Join("static", "index.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(indexHTML)
+	for _, field := range []string{
+		`name="browser_token_storage_key"`,
+		`name="browser_session_token_storage_key"`,
+		`name="browser_user_storage_key"`,
+		`name="browser_user_json_storage_key"`,
+	} {
+		if !strings.Contains(html, field) {
+			t.Fatalf("account form is missing %s", field)
+		}
+	}
+	appJS, err := os.ReadFile(filepath.Join("static", "app.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{
+		"browser_token_storage_key",
+		"browser_session_token_storage_key",
+		"browser_user_storage_key",
+		"browser_user_json_storage_key",
+	} {
+		if strings.Count(string(appJS), key) < 2 {
+			t.Fatalf("app.js does not both save and restore %s", key)
+		}
+	}
+}
+
 func TestAppJSRunningPollingAndFetchTimeoutBehavior(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {

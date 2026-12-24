@@ -254,6 +254,37 @@ func TestAPIcheckinCustomPathAndDuplicate(t *testing.T) {
 	}
 }
 
+func TestAPIcheckinRecognizesClaimedToday(t *testing.T) {
+	posts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/user/checkin" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method == http.MethodGet {
+			reply(w, map[string]any{"enabled": true, "claimed_today": true, "today": "2026-12-23"})
+			return
+		}
+		posts++
+		http.Error(w, "unexpected POST", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	session := testSession(server.URL, provider.Credentials{"access_token": []byte("token")})
+	result, err := New(server.Client()).CheckIn(context.Background(), session)
+	if err != nil || !result.Succeeded || result.Message != "already checked in today" || posts != 0 {
+		t.Fatalf("claimed_today result=%+v err=%v posts=%d", result, err, posts)
+	}
+}
+
+func TestCheckedInRecognizesClaimedTodayNested(t *testing.T) {
+	if !checkedIn(map[string]any{"status": map[string]any{"claimed_today": true}}) {
+		t.Fatal("nested claimed_today=true was not recognized")
+	}
+	if checkedIn(map[string]any{"status": map[string]any{"claimed_today": false}}) {
+		t.Fatal("nested claimed_today=false was treated as checked in")
+	}
+}
+
 func TestLoginAndBrowserActionVerifyAllowance(t *testing.T) {
 	for _, mode := range []string{"login", "browser_action"} {
 		for _, kind := range []string{"balance", "subscription", "no_change"} {
