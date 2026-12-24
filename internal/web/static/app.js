@@ -1623,6 +1623,12 @@
       document.querySelector("#version").textContent = system.version || "dev";
       document.querySelector("#providers").textContent = system.providers?.length ? system.providers.join(" · ") : "暂无注册";
       document.querySelector("#browser-status").textContent = system.browser?.status || "未知";
+      const retention = document.querySelector("#trace-retention");
+      if (retention) {
+        const days = system.evidence?.challenge_trace_retention_days;
+        const rows = system.evidence?.challenge_trace_max_rows;
+        retention.textContent = days && rows ? `每天清理，保留 ${days} 天内最新 ${rows} 条记录（所有账号合计）` : "暂无保留策略信息";
+      }
       const ab = system.agent_browser || {};
       const abEl = document.querySelector("#agent-browser-status");
       if (abEl) {
@@ -1671,6 +1677,18 @@
     return siteType === "sub2api" ? "/dashboard" : "/console";
   }
 
+  const browserFields = ["browser_token_storage_key", "browser_session_token_storage_key", "browser_user_storage_key", "browser_user_json_storage_key", "challenge_success_selector"];
+  const checkInFields = ["checkin_response_url", "checkin_response_success_key", "checkin_success_selector", "checkin_already_selector"];
+
+  function advancedFields() {
+    return accountForm.elements.checkin_mode.value === "browser_action" ? [...browserFields, ...checkInFields] : browserFields;
+  }
+
+  function advancedValue(account, key) {
+    if (key === "checkin_success_selector" && account?.checkin_selector_inherited) return "";
+    return account?.[key] || "";
+  }
+
   function credentialsFromForm() {
     const mode = accountForm.elements.auth_mode.value;
     const checkInMode = accountForm.elements.checkin_mode.value;
@@ -1690,43 +1708,15 @@
     if (accountForm.elements.site_type.value === "sub2api") {
       for (const key of ["refresh_token", "totp_secret", "totp_code", "checkin_path"]) add(key);
     }
-    if (checkInMode === "browser_action") {
-      add("checkin_page_path");
-      add("checkin_response_url");
-      add("checkin_response_success_key");
-      add("checkin_success_selector");
-      add("checkin_already_selector");
-    }
-    add("browser_token_storage_key");
-    add("browser_session_token_storage_key");
-    add("browser_user_storage_key");
-    add("browser_user_json_storage_key");
-    add("challenge_success_selector");
+    if (checkInMode === "browser_action") add("checkin_page_path");
+    advancedFields().forEach(add);
     return credentials;
   }
 
   function clearedPageCheckInFields() {
     if (!editingAccount) return [];
     const values = new FormData(accountForm);
-    const cleared = [];
-    const pairs = [
-      ["browser_token_storage_key", editingAccount.browser_token_storage_key],
-      ["browser_session_token_storage_key", editingAccount.browser_session_token_storage_key],
-      ["browser_user_storage_key", editingAccount.browser_user_storage_key],
-      ["browser_user_json_storage_key", editingAccount.browser_user_json_storage_key],
-    ];
-    if (accountForm.elements.checkin_mode.value === "browser_action") {
-      pairs.push(
-        ["checkin_response_url", editingAccount.checkin_response_url],
-        ["checkin_response_success_key", editingAccount.checkin_response_success_key],
-        ["checkin_success_selector", editingAccount.checkin_success_selector],
-        ["checkin_already_selector", editingAccount.checkin_already_selector],
-      );
-    }
-    for (const [key, prior] of pairs) {
-      if (prior && !String(values.get(key) || "").trim()) cleared.push(key);
-    }
-    return cleared;
+    return advancedFields().filter((key) => advancedValue(editingAccount, key) && !String(values.get(key) || "").trim());
   }
 
   function updateCheckInModeFields() {
@@ -1806,24 +1796,17 @@
       pagePathInput.value = account?.checkin_page_path || "";
       pagePathInput.dataset.autoDefault = account?.checkin_page_path ? "false" : "true";
     }
-    if (accountForm.elements.checkin_response_url) accountForm.elements.checkin_response_url.value = account?.checkin_response_url || "";
-    if (accountForm.elements.checkin_response_success_key) accountForm.elements.checkin_response_success_key.value = account?.checkin_response_success_key || "";
-    if (accountForm.elements.checkin_success_selector) accountForm.elements.checkin_success_selector.value = account?.checkin_success_selector || "";
-    if (accountForm.elements.checkin_already_selector) accountForm.elements.checkin_already_selector.value = account?.checkin_already_selector || "";
-    if (accountForm.elements.browser_token_storage_key) accountForm.elements.browser_token_storage_key.value = account?.browser_token_storage_key || "";
-    if (accountForm.elements.browser_session_token_storage_key) accountForm.elements.browser_session_token_storage_key.value = account?.browser_session_token_storage_key || "";
-    if (accountForm.elements.browser_user_storage_key) accountForm.elements.browser_user_storage_key.value = account?.browser_user_storage_key || "";
-    if (accountForm.elements.browser_user_json_storage_key) accountForm.elements.browser_user_json_storage_key.value = account?.browser_user_json_storage_key || "";
-    const advDetails = document.querySelector("#page-checkin-advanced");
-    if (advDetails) {
-      advDetails.open = Boolean(account?.checkin_response_url || account?.checkin_response_success_key || account?.checkin_success_selector || account?.checkin_already_selector);
+    for (const key of [...browserFields, ...checkInFields]) {
+      if (accountForm.elements[key]) accountForm.elements[key].value = advancedValue(account, key);
     }
+    const advDetails = document.querySelector("#page-checkin-advanced");
+    if (advDetails) advDetails.open = advancedFields().some((key) => advancedValue(account, key));
     document.querySelector("#account-editor-title").textContent = account ? "编辑签到账号" : "添加签到账号";
     document.querySelector("#account-form-message").textContent = "";
     document.querySelector("#probe-message").textContent = "";
     populateProxyOptions(account?.proxy_id || 0);
     updateSiteFields();
-    accountForm.querySelector('#site-options').open = Boolean(account?.proxy_id || account?.browser_token_storage_key || account?.browser_session_token_storage_key || account?.browser_user_storage_key || account?.browser_user_json_storage_key);
+    accountForm.querySelector('#site-options').open = Boolean(account?.proxy_id);
     accountForm.querySelector('details.sub2api-field').open = false;
     consoleDialogs.open(accountDialog);
   }

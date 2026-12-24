@@ -44,29 +44,21 @@ func TestAccountFormExposesBrowserStorageInjectionKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	html := string(indexHTML)
-	for _, field := range []string{
-		`name="browser_token_storage_key"`,
-		`name="browser_session_token_storage_key"`,
-		`name="browser_user_storage_key"`,
-		`name="browser_user_json_storage_key"`,
-	} {
-		if !strings.Contains(html, field) {
-			t.Fatalf("account form is missing %s", field)
-		}
+	_, details, ok := strings.Cut(string(indexHTML), `<details id="page-checkin-advanced"`)
+	if !ok {
+		t.Fatal("missing SPA settings panel")
 	}
-	appJS, err := os.ReadFile(filepath.Join("static", "app.js"))
-	if err != nil {
-		t.Fatal(err)
+	panel, _, ok := strings.Cut(details, "</details>")
+	if !ok || !strings.Contains(panel, "页面/SPA 适配（高级）") {
+		t.Fatal("missing SPA panel summary")
 	}
 	for _, key := range []string{
-		"browser_token_storage_key",
-		"browser_session_token_storage_key",
-		"browser_user_storage_key",
-		"browser_user_json_storage_key",
+		"browser_token_storage_key", "browser_session_token_storage_key", "browser_user_storage_key", "browser_user_json_storage_key",
+		"challenge_success_selector", "checkin_response_url", "checkin_response_success_key", "checkin_success_selector", "checkin_already_selector",
 	} {
-		if strings.Count(string(appJS), key) < 2 {
-			t.Fatalf("app.js does not both save and restore %s", key)
+		field := `name="` + key + `"`
+		if strings.Count(string(indexHTML), field) != 1 || !strings.Contains(panel, field) {
+			t.Fatalf("expected one %s inside the SPA settings panel", field)
 		}
 	}
 }

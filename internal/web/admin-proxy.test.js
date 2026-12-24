@@ -218,6 +218,33 @@ test("top navigation consolidates system configuration into three tabs", () => {
   assert.doesNotMatch(adminJS, /automation-panel|notify-panel/);
 });
 
+test("SPA settings restore, save and clear fields according to the selected mode", () => {
+  const browser = ["browser_token_storage_key", "browser_session_token_storage_key", "browser_user_storage_key", "browser_user_json_storage_key", "challenge_success_selector"];
+  const page = ["checkin_response_url", "checkin_response_success_key", "checkin_success_selector", "checkin_already_selector"];
+  const keys = [...browser, ...page];
+  const elements = Object.fromEntries(keys.map(key => [key, makeNode("input")]));
+  elements.auth_mode = { value: "token" };
+  elements.site_type = { value: "newapi" };
+  elements.checkin_mode = { value: "browser_action" };
+  const account = Object.fromEntries(keys.map(key => [key, `value-${key}`]));
+  const ctx = {
+    accountForm: { elements }, editingAccount: account,
+    FormData: class { get(key) { return elements[key]?.value; } },
+  };
+  const helpers = appJS.slice(appJS.indexOf("const browserFields ="), appJS.indexOf("function updateCheckInModeFields"));
+  vm.runInNewContext(helpers, ctx);
+  for (const key of keys) elements[key].value = ctx.advancedValue(account, key);
+  assert.deepEqual({ ...ctx.credentialsFromForm() }, account);
+  for (const key of keys) elements[key].value = "";
+  assert.deepEqual([...ctx.clearedPageCheckInFields()], keys);
+  elements.checkin_mode.value = "api";
+  assert.deepEqual([...ctx.clearedPageCheckInFields()], browser);
+  for (const key of keys) elements[key].value = account[key];
+  assert.deepEqual(Object.keys(ctx.credentialsFromForm()), browser);
+  account.checkin_selector_inherited = true;
+  assert.equal(ctx.advancedValue(account, "checkin_success_selector"), "");
+});
+
 test("account card grid is isolated from shared single-column resource lists", () => {
   const css = fs.readFileSync(path.join(staticDir, "app.css"), "utf8");
   assert.match(css, /\.accounts-list\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*minmax\(0, 1fr\)/);

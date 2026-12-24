@@ -53,6 +53,8 @@ type Summary struct {
 	CheckInPagePath           string                   `json:"checkin_page_path,omitempty"`
 	CheckInResponseURL        string                   `json:"checkin_response_url,omitempty"`
 	CheckInResponseSuccessKey string                   `json:"checkin_response_success_key,omitempty"`
+	ChallengeSuccessSelector  string                   `json:"challenge_success_selector,omitempty"`
+	CheckInSelectorInherited  bool                     `json:"checkin_selector_inherited,omitempty"`
 	CheckInSuccessSelector    string                   `json:"checkin_success_selector,omitempty"`
 	CheckInAlreadySelector    string                   `json:"checkin_already_selector,omitempty"`
 	Profile                   *provider.AccountProfile `json:"profile,omitempty"`
@@ -542,9 +544,12 @@ func populatePageCheckInSummary(ctx context.Context, store *storage.Store, accou
 		item.CheckInResponseURL = read("checkin_path")
 	}
 	item.CheckInResponseSuccessKey = read("checkin_response_success_key")
+	item.ChallengeSuccessSelector = read("challenge_success_selector")
 	item.CheckInSuccessSelector = read("checkin_success_selector")
-	if item.CheckInSuccessSelector == "" {
-		item.CheckInSuccessSelector = read("challenge_success_selector")
+	if item.CheckInSuccessSelector == "" && item.ChallengeSuccessSelector != "" {
+		// Preserve the effective selector for older clients without making the editor save a copy.
+		item.CheckInSuccessSelector = item.ChallengeSuccessSelector
+		item.CheckInSelectorInherited = true
 	}
 	item.CheckInAlreadySelector = read("checkin_already_selector")
 }

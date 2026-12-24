@@ -72,7 +72,10 @@ h1 { margin: 0; font-size: 17px; }
 .dashboard { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
 .system-settings-panel > section, .system-settings-panel > article { margin-top: 22px; }
 .system-settings-panel > .section-heading { margin-bottom: 0; }
-.system-settings-panel .settings-section { margin-top: 30px; }
+.system-settings-panel .settings-section { margin-top: 18px; }
+.system-settings-panel .settings-section h2 { font-size: 18px; }
+.system-settings-panel .settings-section .lead { margin-top: 0; font-size: 14px; }
+.dashboard > .card { min-width: 0; }
 .card { padding: 27px 29px 29px; border: 1px solid rgba(227, 234, 230, .88); border-radius: 17px; background: rgba(255, 255, 255, .86); box-shadow: var(--shadow); }
 .card-heading { display: flex; min-height: 47px; align-items: flex-start; justify-content: space-between; }
 .card-heading .eyebrow { margin-bottom: 6px; }
@@ -242,6 +245,8 @@ dialog::backdrop { background: rgba(15, 34, 27, .47); backdrop-filter: blur(3px)
 .field-error { color: var(--danger); }
 .field:has(:required) > span::after { content: ' *'; color: var(--danger); }
 .field [aria-invalid=true] { border-color: #bd5041; }
+.advanced-grid h4 { margin: 4px 0 0; padding-top: 12px; border-top: 1px solid var(--line); font-size: 13px; }
+.advanced-grid .field-hint { margin: 0; }
 .advanced-panel { min-width: 0; }
 .advanced-panel > summary { font-size: 13px; font-weight: 600; color: var(--green); }
 .advanced-panel[open] { padding: 10px 14px 14px; border-radius: 10px; background: #f3f7f5; }

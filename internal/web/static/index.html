@@ -33,8 +33,8 @@
     </header>
     <section id="system-panel" class="tab-panel system-settings-panel" aria-label="系统设置" hidden>
       <div class="section-heading"><div><p class="eyebrow">SETTINGS</p><h2>系统设置</h2></div></div>
-      <section aria-labelledby="system-status-title">
-        <article class="card status-card">
+      <section class="dashboard" aria-label="运行状态与排程">
+        <article class="card status-card" aria-labelledby="system-status-title">
           <div class="card-heading">
             <div><p class="eyebrow">SYSTEM</p><h2 id="system-status-title">系统状态</h2></div>
             <span class="status-pill" id="health-status"><span class="status-dot"></span><span id="health-label">正在检查</span></span>
@@ -44,30 +44,30 @@
             <div><dt>已注册 Provider</dt><dd id="providers">—</dd></div>
             <div><dt>浏览器配置状态</dt><dd id="browser-status">—</dd></div>
             <div><dt>大模型浏览器引擎</dt><dd id="agent-browser-status">—</dd></div>
-            <div><dt>审计保存策略</dt><dd>默认保留 7 天，截图默认关闭</dd></div>
+            <div class="field-wide"><dt>过检审计保留策略</dt><dd id="trace-retention">读取中…</dd></div>
           </dl>
         </article>
+        <article class="card schedule-card">
+          <div class="card-heading"><div><p class="eyebrow">SCHEDULE</p><h2>签到排程</h2></div><span class="quiet-label">本地时间</span></div>
+          <form id="settings-form" class="settings-form">
+            <label class="field"><span>每日签到时间</span><input name="checkin_at" type="time" value="09:00" required></label>
+            <label class="field"><span>随机延迟（分钟）</span><input name="jitter_minutes" type="number" min="0" max="1440" value="10" required></label>
+            <label class="field"><span>时区</span><input name="timezone" type="text" value="Asia/Shanghai" placeholder="Asia/Shanghai" required></label>
+            <div class="form-footer"><p id="settings-message" class="form-message" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">保存排程 <span aria-hidden="true">→</span></button></div>
+          </form>
+        </article>
       </section>
-      <article class="card schedule-card">
-        <div class="card-heading"><div><p class="eyebrow">SCHEDULE</p><h2>签到排程</h2></div><span class="quiet-label">本地时间</span></div>
-        <form id="settings-form" class="settings-form">
-          <label class="field"><span>每日签到时间</span><input name="checkin_at" type="time" value="09:00" required></label>
-          <label class="field"><span>随机延迟（分钟）</span><input name="jitter_minutes" type="number" min="0" max="1440" value="10" required></label>
-          <label class="field"><span>时区</span><input name="timezone" type="text" value="Asia/Shanghai" placeholder="Asia/Shanghai" required></label>
-          <div class="form-footer"><p id="settings-message" class="form-message" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">保存设置 <span aria-hidden="true">→</span></button></div>
-        </form>
-      </article>
-      <section id="llm-panel" class="settings-section">
+      <section id="llm-panel" class="settings-section card">
         <div class="section-heading"><div><p class="eyebrow">VISION MODEL</p><h2>视觉模型</h2></div><button class="button button-primary" data-add="llm" type="button">配置模型</button></div>
         <p class="lead">配置一个 OpenAI 兼容视觉服务；先验证地址与 API Key 并获取模型列表，再选择模型保存。</p>
         <p class="form-message" id="llm-message" role="status"></p><div id="llm-list" class="accounts-list"></div>
       </section>
-      <section id="proxies-panel" class="settings-section">
+      <section id="proxies-panel" class="settings-section card">
         <div class="section-heading"><div><p class="eyebrow">NETWORK</p><h2>代理池配置</h2></div><button class="button button-primary" data-add="proxies" type="button">添加代理</button></div>
         <p class="lead">支持 HTTP / HTTPS / SOCKS5（含认证）。代理不会全局生效，仅对账号编辑页显式绑定的账号生效；未绑定代理的账号一律直连，编辑账号时可随时绑定。</p>
         <p class="form-message" id="proxies-message" role="status"></p><div id="proxies-list" class="accounts-list"></div>
       </section>
-      <section id="notification-settings" class="settings-section">
+      <section id="notification-settings" class="settings-section card">
         <div class="section-heading"><div><p class="eyebrow">NOTIFICATIONS</p><h2>通知渠道</h2></div><button class="button button-primary" data-add="notify" type="button">添加渠道</button></div>
         <p class="lead">签到批次完成后推送汇总与奖励，重试耗尽推送异常告警。Webhook 地址和自定义 Header 均加密保存。</p>
         <p class="form-message" id="notify-message" role="status"></p><div id="notify-list" class="accounts-list"></div>
@@ -153,14 +153,9 @@
             </div>
             <p id="probe-message" class="form-message field-wide" role="status"></p>
             <details class="advanced-panel field-wide" id="site-options">
-              <summary>专属代理与浏览器设置</summary>
+              <summary>专属代理</summary>
               <div class="editor-grid">
                 <label class="field field-wide"><span>专属代理（留空直连，不会全局生效）</span><select name="proxy_id"><option value="">直连（不使用代理）</option></select></label>
-                <label class="field"><span>浏览器 localStorage Token 键（可选）</span><input name="browser_token_storage_key" placeholder="键名，例如 auth_token"></label>
-                <label class="field"><span>浏览器 sessionStorage Token 键（可选）</span><input name="browser_session_token_storage_key" placeholder="键名，例如 gy_tok"></label>
-                <label class="field"><span>用户 ID 存储键（可选）</span><input name="browser_user_storage_key" placeholder="键名，例如 user_id"></label>
-                <label class="field"><span>用户 JSON 存储键（可选）</span><input name="browser_user_json_storage_key" placeholder="键名，例如 auth_user"></label>
-                <label class="field"><span>过检成功选择器（可选）</span><input name="challenge_success_selector" placeholder="例如 [data-user-profile]"></label>
               </div>
             </details>
           </div>
@@ -205,17 +200,26 @@
               <input name="checkin_page_path" placeholder="/console">
               <small class="field-hint">填写站内路径，如 /console。大模型将识别并点击签到，结合响应、页面状态和额度增量判断结果。</small>
             </label>
-            <details id="page-checkin-advanced" class="advanced-panel field-wide page-checkin-field" hidden>
-              <summary>高级页面判定配置</summary>
+            <label class="field"><span>随机延迟上限（分钟）</span><input name="jitter_minutes" type="number" min="0" max="1440" required></label>
+            <label class="field"><span>IANA 时区</span><input name="timezone" type="text" placeholder="Asia/Shanghai" required></label>
+            <details id="page-checkin-advanced" class="advanced-panel field-wide">
+              <summary>页面/SPA 适配（高级）</summary>
               <div class="editor-grid advanced-grid">
+                <p class="field-hint field-wide">以下设置均可留空。浏览器存储只填写键名，请勿填入令牌或用户数据。</p>
+                <label class="field"><span>localStorage Token 键</span><input name="browser_token_storage_key" placeholder="例如 auth_token"></label>
+                <label class="field"><span>sessionStorage Token 键</span><input name="browser_session_token_storage_key" placeholder="例如 gy_tok"></label>
+                <label class="field"><span>用户 ID 存储键</span><input name="browser_user_storage_key" placeholder="例如 user_id"></label>
+                <label class="field"><span>用户 JSON 存储键</span><input name="browser_user_json_storage_key" placeholder="例如 auth_user"></label>
+                <label class="field field-wide"><span>过检成功选择器</span><input name="challenge_success_selector" placeholder="例如 [data-user-profile]"></label>
+              </div>
+              <div class="editor-grid advanced-grid page-checkin-field" hidden>
+                <h4 class="field-wide">页面签到结果判定</h4>
                 <label class="field"><span>成功响应 URL 或站内路径</span><input name="checkin_response_url" placeholder="/api/user/checkin"></label>
                 <label class="field"><span>成功响应 JSON 字段</span><input name="checkin_response_success_key" placeholder="success"></label>
                 <label class="field"><span>成功状态 CSS 选择器</span><input name="checkin_success_selector" placeholder="例如 [data-checked-in='true']"></label>
                 <label class="field"><span>已签到状态 CSS 选择器</span><input name="checkin_already_selector" placeholder="例如 .checked-in-badge"></label>
               </div>
             </details>
-            <label class="field"><span>随机延迟上限（分钟）</span><input name="jitter_minutes" type="number" min="0" max="1440" required></label>
-            <label class="field"><span>IANA 时区</span><input name="timezone" type="text" placeholder="Asia/Shanghai" required></label>
           </div>
         </section>
       </div>
