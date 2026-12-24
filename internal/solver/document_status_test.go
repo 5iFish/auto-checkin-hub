@@ -148,7 +148,7 @@ func TestWAFGoalClearsOnHTTP401InPassivePhase(t *testing.T) {
 		t.Fatalf("expected harvested cookies, got sol=%+v persisted=%+v", sol.Cookies, persisted.Cookies)
 	}
 	traces, err := store.ListChallengeTraces(context.Background(), accountID, time.Time{}, 10)
-	if err != nil || len(traces) == 0 || traces[0].Status != "challenge_cleared" {
+	if err != nil || len(traces) != 1 || traces[0].Status != "challenge_cleared" || traces[0].Metadata["step"] != float64(0) || traces[0].Metadata["http_status"] != float64(401) {
 		t.Fatalf("expected challenge_cleared trace, got err=%v traces=%+v", err, traces)
 	}
 }
@@ -198,8 +198,38 @@ func TestWAFGoalClearsOnHTTP401AfterAction(t *testing.T) {
 	if vlmCalls != 1 {
 		t.Fatalf("expected exactly 1 VLM call (slider drag), got %d", vlmCalls)
 	}
-	if sol.Cookies["session"] != "site-cookie" {
+	if sol.Cookies["session"] != "site-cookie" || len(sol.CookieJar) != 1 || sol.CookieJar[0].Value != "after-slider" {
 		t.Fatalf("expected harvested cookie after drag, got %+v", sol.Cookies)
+	}
+	traces, err := store.ListChallengeTraces(context.Background(), accountID, time.Time{}, 1)
+	if err != nil || len(traces) != 1 || traces[0].Status != "challenge_cleared" || traces[0].Metadata["step"] != float64(2) || traces[0].Metadata["http_status"] != float64(401) {
+		t.Fatalf("missing step 2 authorization result: %v %v", traces, err)
+	}
+}
+
+func TestSecurityGoalPlainAuthorizationResponseNeedsNoVision(t *testing.T) {
+	for _, kind := range []provider.ChallengeType{provider.ChallengeWAF, provider.ChallengeTurnstile} {
+		for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+			session := &fakeSession{state: browser.State{Ready: true, DocumentStatus: status}}
+			s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, nil, nil, baseAccess(0, string(kind)), nil)
+			sol, err := s.Solve(context.Background(), provider.ChallengeRequest{Type: kind, URL: "https://site.test/api/user/self"})
+			if err != nil || sol.Cookies["session"] != "site-cookie" || sol.ActionCompleted || sol.ActionExecuted || sol.ActionOutcome != "" {
+				t.Fatalf("%s %d did not hand off cookies only: %+v %v", kind, status, sol, err)
+			}
+		}
+	}
+	for _, state := range []browser.State{
+		{DocumentStatus: 403, Ready: true, Challenge: true},
+		{DocumentStatus: 401, Ready: true, LoginRequired: true},
+		{DocumentStatus: 401, Ready: true, TOTPRequired: true},
+		{DocumentStatus: 401},
+	} {
+		if canCollectChallenge("waf", true, state) {
+			t.Fatalf("cleared blocked or loading state: %+v", state)
+		}
+	}
+	if canCollectChallenge("browser_action", true, browser.State{DocumentStatus: 401, Ready: true}) {
+		t.Fatal("authorization response must not confirm business actions")
 	}
 }
 
@@ -213,6 +243,33 @@ func TestWAFGoalDoesNotClearOnHTTP401WhenChallengeActive(t *testing.T) {
 	}
 	if challengeCleared(state) {
 		t.Fatal("must not treat active challenge as cleared even on HTTP 401")
+	}
+}
+
+type updatingPageSession struct {
+	fakeSession
+	snapshots int
+}
+
+func (s *updatingPageSession) Snapshot(ctx context.Context) (browser.Snapshot, error) {
+	snap, err := s.fakeSession.Snapshot(ctx)
+	s.snapshots++
+	if s.snapshots == 1 {
+		snap.SanitizedTree = "loading"
+	} else {
+		snap.SanitizedTree = "ready"
+	}
+	return snap, err
+}
+
+func TestRetryOnChangingSPAWaitsForStableSnapshot(t *testing.T) {
+	session := &updatingPageSession{fakeSession: fakeSession{state: browser.State{Ready: true, DocumentStatus: http.StatusOK}}}
+	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) { return llm.Decision{Action: llm.ActionRetry}, "test", nil }}
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, vision, nil, baseAccess(0, "browser_action"), nil)
+	_, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test/console"})
+	var classified *ClassifiedError
+	if !errors.As(err, &classified) || classified.Category != "static_retry_loop" || session.snapshots != 3 {
+		t.Fatalf("expected retry count to reset after page change, snapshots=%d err=%v", session.snapshots, err)
 	}
 }
 

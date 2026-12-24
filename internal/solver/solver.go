@@ -171,6 +171,13 @@ func challengeCleared(state browser.State) bool {
 		!state.Challenge && !state.LoginRequired && !state.TOTPRequired
 }
 
+// A plain authorization response can be handed back without any visual interaction.
+// A successful page still requires the account's existing auto-verification opt-in.
+func canCollectChallenge(kind string, autoVerify bool, state browser.State) bool {
+	return isSecurityChallengeGoal(kind) && challengeCleared(state) &&
+		(autoVerify || state.DocumentStatus == http.StatusUnauthorized || state.DocumentStatus == http.StatusForbidden)
+}
+
 func (s *Solver) manualVerificationRequired(ctx context.Context, request provider.ChallengeRequest, a Access, round, step int, phase string) error {
 	failure := &ClassifiedError{
 		Category:  "manual_verification_required",
@@ -653,14 +660,14 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			}
 			continue
 		}
-		if isSecurityChallengeGoal(a.Goal.Kind) && challengeCleared(state) {
-			if autoVerify {
-				extra := map[string]any{"phase": "page_observation", "http_status": state.DocumentStatus, "business_confirmation": "pending", "outcome": string(provider.CheckInOutcomeUnknown), "evidence_level": string(provider.EvidenceNone)}
-				if err := s.trace(ctx, request, a, round, 0, "passive", "challenge_cleared", "", start, nil, nil, extra); err != nil {
-					return Result{}, err
-				}
-				return s.collectChallengeCleared(ctx, session, request, a, state)
+		if canCollectChallenge(a.Goal.Kind, autoVerify, state) {
+			extra := map[string]any{"phase": "page_observation", "http_status": state.DocumentStatus, "business_confirmation": "pending", "outcome": string(provider.CheckInOutcomeUnknown), "evidence_level": string(provider.EvidenceNone)}
+			if err := s.trace(ctx, request, a, round, 0, "passive", "challenge_cleared", "", start, nil, nil, extra); err != nil {
+				return Result{}, err
 			}
+			return s.collectChallengeCleared(ctx, session, request, a, state)
+		}
+		if isSecurityChallengeGoal(a.Goal.Kind) && pageObserved(state) {
 			break
 		}
 		if state.Completed {
@@ -699,7 +706,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	if lastPassiveErr != nil {
 		return Result{}, lastPassiveErr
 	}
-	if isSecurityChallengeGoal(a.Goal.Kind) && !autoVerify && lastPassiveState.DocumentStatus < 500 && (isManualVerificationState(lastPassiveState) || challengeCleared(lastPassiveState)) {
+	if isSecurityChallengeGoal(a.Goal.Kind) && !autoVerify && lastPassiveState.DocumentStatus < 500 && isManualVerificationState(lastPassiveState) {
 		return Result{}, manualVerification(0, "page_observation")
 	}
 	passiveStatus := "pending_interaction"
@@ -723,7 +730,10 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	consecutiveVLMFailures := 0
 	consecutiveUnverifiedDone := 0
 	consecutiveStaticRetries := 0
-	lastRetrySignature := ""
+	var lastRetryStep int
+	var lastRetryState browser.State
+	var lastRetryImage []byte
+	var lastRetryTree string
 	serverErrRetries := 0
 	var lastVLMError *ClassifiedError
 	var challengeActionPending bool
@@ -767,7 +777,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		if !browser.AllowedURL(state.URL, a.AllowedOrigins) {
 			return Result{}, errors.New("页面跳转超出授权来源")
 		}
-		if autoVerify && challengeCleared(state) {
+		if canCollectChallenge(a.Goal.Kind, autoVerify, state) {
 			extra := map[string]any{"phase": "step_observation", "http_status": state.DocumentStatus, "business_confirmation": "pending", "outcome": string(provider.CheckInOutcomeUnknown), "evidence_level": string(provider.EvidenceNone)}
 			if err := s.trace(ctx, request, a, round, step, "observe", "challenge_cleared", "", start, nil, nil, extra); err != nil {
 				return Result{}, err
@@ -1098,14 +1108,18 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			return Result{}, errors.New("视觉模型未找到可执行动作")
 		}
 		if decision.Action == llm.ActionRetry && !state.Challenge {
-			sig := fmt.Sprintf("%s|%d|%t|%t", state.URL, state.DocumentStatus, state.LoginRequired, state.TOTPRequired)
-			if sig == lastRetrySignature {
+			// SPA content can change without a navigation. Compare the redacted
+			// snapshot, excluding the per-snapshot nonce and generation.
+			if lastRetryStep == step-1 && lastRetryState.URL == state.URL && lastRetryState.DocumentStatus == state.DocumentStatus &&
+				lastRetryState.Ready == state.Ready && lastRetryState.LoginRequired == state.LoginRequired && lastRetryState.TOTPRequired == state.TOTPRequired &&
+				lastRetryTree == snapshot.SanitizedTree && bytes.Equal(lastRetryImage, snapshot.Image) {
 				consecutiveStaticRetries++
 			} else {
-				lastRetrySignature = sig
 				consecutiveStaticRetries = 1
 			}
-			if consecutiveStaticRetries >= maxConsecutiveStaticRetries {
+			lastRetryStep, lastRetryState = step, state
+			lastRetryImage, lastRetryTree = snapshot.Image, snapshot.SanitizedTree
+			if consecutiveStaticRetries >= maxConsecutiveStaticRetries && !actionExecuted {
 				failure := &ClassifiedError{
 					Category:  "static_retry_loop",
 					Message:   "页面状态无变化且视觉模型在非验证页面连续返回重试，已提前终止",
@@ -1124,7 +1138,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			}
 		} else {
 			consecutiveStaticRetries = 0
-			lastRetrySignature = ""
+			lastRetryImage, lastRetryTree = nil, ""
 		}
 		if err := s.options.Sleep(ctx, s.options.PollInterval); err != nil {
 			return Result{}, err
@@ -1150,7 +1164,8 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				}
 				return s.collect(ctx, session, request, a, verified, actionExecuted)
 			}
-			if decision.Action == llm.ActionDone && actionExecuted {
+			// After submitting a check-in, keep an inconclusive result eligible for provider confirmation.
+			if actionExecuted && (decision.Action == llm.ActionDone || consecutiveStaticRetries >= maxConsecutiveStaticRetries) {
 				extra := map[string]any{
 					"engine":                engineName,
 					"outcome":               string(provider.CheckInOutcomeUnknown),
@@ -1249,11 +1264,9 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			return Result{}, &ClassifiedError{Category: category, Message: fmt.Sprintf("目标站点持续返回 HTTP %d", state.DocumentStatus)}
 		}
 		if state.Challenge {
-			if !autoVerify || !challengeCleared(state) {
-				return Result{}, manualVerification(s.options.MaxSteps, "final_observation")
-			}
+			return Result{}, manualVerification(s.options.MaxSteps, "final_observation")
 		}
-		if autoVerify && challengeCleared(state) {
+		if canCollectChallenge(a.Goal.Kind, autoVerify, state) {
 			extra := map[string]any{"phase": "final_observation", "http_status": state.DocumentStatus, "business_confirmation": "pending", "outcome": string(provider.CheckInOutcomeUnknown), "evidence_level": string(provider.EvidenceNone)}
 			if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "observe", "challenge_cleared", "", start, nil, nil, extra); err != nil {
 				return Result{}, err
@@ -1468,7 +1481,7 @@ func (s *Solver) collectChallengeCleared(ctx context.Context, session browser.Se
 	result.Solution.ActionExecuted = false
 	result.Solution.ActionCompleted = false
 	result.Solution.ActionOutcome = ""
-	result.Solution.EvidenceSummary = "interactive verification completed by the visual model; business result not confirmed here"
+	result.Solution.EvidenceSummary = "security challenge no longer observed; business result not confirmed here"
 	// 一次性 Token 仅用于当前重试，不写入持久凭据（StorePersister 只在 SiteToken 非空时写 access_token）。
 	result.Solution.Token = state.Token
 	result.SiteToken = ""

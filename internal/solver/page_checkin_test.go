@@ -275,35 +275,40 @@ func TestPageCheckInRejectsModelDoneWithoutLocalEvidence(t *testing.T) {
 		}
 	})
 
-	t.Run("model clicks then claims done without Tier 1/2 returns unknown for Tier 3 check", func(t *testing.T) {
-		sess := &pageCheckInSession{
-			fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console"}},
-			initialDOM: &browser.DOMSnapshot{
-				URL:      "https://site.test/console",
-				Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
-				BodyText: "控制台",
-			},
-			afterDOM: &browser.DOMSnapshot{
-				URL:      "https://site.test/console",
-				Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
-				BodyText: "控制台",
-			},
-		}
-		vision := &scriptedVision{fn: func(step int) (llm.Decision, string, error) {
-			if step == 1 {
-				return llm.Decision{Action: llm.ActionClickRef, Ref: "@e1"}, "deepseek", nil
+	for _, next := range []llm.Action{llm.ActionDone, llm.ActionRetry} {
+		t.Run("check-in click then "+string(next)+" without Tier 1/2 returns unknown for Tier 3 check", func(t *testing.T) {
+			sess := &pageCheckInSession{
+				fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console"}},
+				initialDOM: &browser.DOMSnapshot{
+					URL:      "https://site.test/console",
+					Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+					BodyText: "控制台",
+				},
+				afterDOM: &browser.DOMSnapshot{
+					URL:      "https://site.test/console",
+					Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+					BodyText: "控制台",
+				},
 			}
-			return llm.Decision{Action: llm.ActionDone}, "deepseek", nil
-		}}
-		s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return sess, nil }}, vision, nil, baseAccess(0, "browser_action"), func(o *Options) { o.MaxSteps = 3 })
-		res, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{URL: "https://site.test/console"})
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if res.Solution.ActionCompleted || !res.Solution.ActionExecuted || res.Solution.ActionOutcome != provider.CheckInOutcomeUnknown || res.Solution.EvidenceLevel != provider.EvidenceNone {
-			t.Fatalf("expected unknown outcome awaiting Tier 3, got %+v", res.Solution)
-		}
-	})
+			vision := &scriptedVision{fn: func(step int) (llm.Decision, string, error) {
+				if step == 1 {
+					return llm.Decision{Action: llm.ActionClickRef, Ref: "@e1"}, "deepseek", nil
+				}
+				return llm.Decision{Action: next}, "deepseek", nil
+			}}
+			s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return sess, nil }}, vision, nil, baseAccess(0, "browser_action"), func(o *Options) { o.MaxSteps = 6 })
+			res, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{URL: "https://site.test/console"})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if next == llm.ActionRetry && vision.calls != 1+maxConsecutiveStaticRetries {
+				t.Fatalf("expected early stop after click, got %d model calls", vision.calls)
+			}
+			if res.Solution.ActionCompleted || !res.Solution.ActionExecuted || res.Solution.ActionOutcome != provider.CheckInOutcomeUnknown || res.Solution.EvidenceLevel != provider.EvidenceNone {
+				t.Fatalf("expected unknown outcome awaiting Tier 3, got %+v", res.Solution)
+			}
+		})
+	}
 }
 
 func TestPageCheckInContinuesAfterFirstClickUntilConfirmationEvidence(t *testing.T) {
