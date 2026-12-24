@@ -87,9 +87,10 @@ const (
 	challengeWaitIncrement       = 2 * time.Second
 	browserActionSettleChecks    = 3
 	postLoginWaitChecks          = 5
-	maxConsecutiveVLMFailures    = 3
-	maxConsecutiveUnverifiedDone = 3
-	maxServerErrorReloads        = 2
+	maxConsecutiveVLMFailures       = 3
+	maxConsecutiveUnverifiedDone    = 3
+	maxConsecutiveStaticRetries     = 2
+	maxServerErrorReloads           = 2
 	proxyProbeTimeout            = 10 * time.Second
 )
 
@@ -155,6 +156,19 @@ func isManualVerificationState(state browser.State) bool {
 
 func pageObserved(state browser.State) bool {
 	return state.PageObserved && state.DocumentStatus >= http.StatusOK && state.DocumentStatus < http.StatusMultipleChoices &&
+		!state.Challenge && !state.LoginRequired && !state.TOTPRequired
+}
+
+// challengeCleared reports whether a security challenge (WAF/Turnstile) is no longer blocking
+// the main document. In addition to a clean 2xx page, protected API/auth endpoints such as
+// /api/user/self may return HTTP 401 (or 403 without a challenge page) once the WAF clears;
+// returning the harvested cookies lets the provider handle re-authentication cleanly.
+func challengeCleared(state browser.State) bool {
+	if pageObserved(state) {
+		return true
+	}
+	return (state.PageObserved || state.Ready) &&
+		(state.DocumentStatus == http.StatusUnauthorized || state.DocumentStatus == http.StatusForbidden) &&
 		!state.Challenge && !state.LoginRequired && !state.TOTPRequired
 }
 
@@ -646,9 +660,9 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			}
 			continue
 		}
-		if isSecurityChallengeGoal(a.Goal.Kind) && pageObserved(state) {
+		if isSecurityChallengeGoal(a.Goal.Kind) && challengeCleared(state) {
 			if autoVerify {
-				extra := map[string]any{"phase": "page_observation", "business_confirmation": "pending", "outcome": string(provider.CheckInOutcomeUnknown), "evidence_level": string(provider.EvidenceNone)}
+				extra := map[string]any{"phase": "page_observation", "http_status": state.DocumentStatus, "business_confirmation": "pending", "outcome": string(provider.CheckInOutcomeUnknown), "evidence_level": string(provider.EvidenceNone)}
 				if err := s.trace(ctx, request, a, round, 0, "passive", "challenge_cleared", "", start, nil, nil, extra); err != nil {
 					return Result{}, err
 				}
@@ -692,7 +706,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	if lastPassiveErr != nil {
 		return Result{}, lastPassiveErr
 	}
-	if isSecurityChallengeGoal(a.Goal.Kind) && !autoVerify && lastPassiveState.DocumentStatus < 500 && isManualVerificationState(lastPassiveState) {
+	if isSecurityChallengeGoal(a.Goal.Kind) && !autoVerify && lastPassiveState.DocumentStatus < 500 && (isManualVerificationState(lastPassiveState) || challengeCleared(lastPassiveState)) {
 		return Result{}, manualVerification(0, "page_observation")
 	}
 	passiveStatus := "pending_interaction"
@@ -715,6 +729,8 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	modelOffset := 0
 	consecutiveVLMFailures := 0
 	consecutiveUnverifiedDone := 0
+	consecutiveStaticRetries := 0
+	lastRetrySignature := ""
 	serverErrRetries := 0
 	var lastVLMError *ClassifiedError
 	var challengeActionPending bool
@@ -758,8 +774,8 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		if !browser.AllowedURL(state.URL, a.AllowedOrigins) {
 			return Result{}, errors.New("页面跳转超出授权来源")
 		}
-		if autoVerify && pageObserved(state) {
-			extra := map[string]any{"phase": "step_observation", "business_confirmation": "pending", "outcome": string(provider.CheckInOutcomeUnknown), "evidence_level": string(provider.EvidenceNone)}
+		if autoVerify && challengeCleared(state) {
+			extra := map[string]any{"phase": "step_observation", "http_status": state.DocumentStatus, "business_confirmation": "pending", "outcome": string(provider.CheckInOutcomeUnknown), "evidence_level": string(provider.EvidenceNone)}
 			if err := s.trace(ctx, request, a, round, step, "observe", "challenge_cleared", "", start, nil, nil, extra); err != nil {
 				return Result{}, err
 			}
@@ -1088,6 +1104,35 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		if decision.Action == llm.ActionFailed {
 			return Result{}, errors.New("视觉模型未找到可执行动作")
 		}
+		if decision.Action == llm.ActionRetry && !state.Challenge {
+			sig := fmt.Sprintf("%s|%d|%t|%t", state.URL, state.DocumentStatus, state.LoginRequired, state.TOTPRequired)
+			if sig == lastRetrySignature {
+				consecutiveStaticRetries++
+			} else {
+				lastRetrySignature = sig
+				consecutiveStaticRetries = 1
+			}
+			if consecutiveStaticRetries >= maxConsecutiveStaticRetries {
+				failure := &ClassifiedError{
+					Category:  "static_retry_loop",
+					Message:   "页面状态无变化且视觉模型在非验证页面连续返回重试，已提前终止",
+					permanent: true,
+				}
+				extra := map[string]any{
+					"engine":         engineName,
+					"error_category": failure.Category,
+					"http_status":    state.DocumentStatus,
+					"retry_count":    consecutiveStaticRetries,
+				}
+				if e := s.trace(ctx, request, a, round, step, "retry", "failed", model, s.options.Now(), nil, nil, extra); e != nil {
+					return Result{}, errors.Join(failure, e)
+				}
+				return Result{}, failure
+			}
+		} else {
+			consecutiveStaticRetries = 0
+			lastRetrySignature = ""
+		}
 		if err := s.options.Sleep(ctx, s.options.PollInterval); err != nil {
 			return Result{}, err
 		}
@@ -1211,12 +1256,12 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			return Result{}, &ClassifiedError{Category: category, Message: fmt.Sprintf("目标站点持续返回 HTTP %d", state.DocumentStatus)}
 		}
 		if state.Challenge {
-			if !autoVerify || !pageObserved(state) {
+			if !autoVerify || !challengeCleared(state) {
 				return Result{}, manualVerification(s.options.MaxSteps, "final_observation")
 			}
 		}
-		if autoVerify && pageObserved(state) {
-			extra := map[string]any{"phase": "final_observation", "business_confirmation": "pending", "outcome": string(provider.CheckInOutcomeUnknown), "evidence_level": string(provider.EvidenceNone)}
+		if autoVerify && challengeCleared(state) {
+			extra := map[string]any{"phase": "final_observation", "http_status": state.DocumentStatus, "business_confirmation": "pending", "outcome": string(provider.CheckInOutcomeUnknown), "evidence_level": string(provider.EvidenceNone)}
 			if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "observe", "challenge_cleared", "", start, nil, nil, extra); err != nil {
 				return Result{}, err
 			}
