@@ -40,6 +40,8 @@ func TestRodLocalLoginOAuthAndActionGuards(t *testing.T) {
 			http.SetCookie(w, &http.Cookie{Name: "session", Value: "rotated", Path: "/"})
 			http.Redirect(w, r, "/callback?state=expected&code=code123", http.StatusFound)
 		case "/callback":
+			t.Error("browser must leave OAuth code redemption to the provider")
+		case "/search":
 			fmt.Fprint(w, `<input name="search" id="search"><button>Continue</button>`)
 		default:
 			fmt.Fprint(w, `<body>hello</body>`)
@@ -107,6 +109,10 @@ func TestRodLocalLoginOAuthAndActionGuards(t *testing.T) {
 		t.Fatal("缺少轮换 Cookie")
 	}
 	if _, err := agentbrowser.ResolveBinary(""); err == nil {
+		// The OAuth guard serves a synthetic response without interactive elements.
+		if err := session.Navigate(ctx, site.URL+"/search"); err != nil {
+			t.Fatal(err)
+		}
 		shot, err := session.Snapshot(ctx)
 		if err != nil {
 			t.Fatal(err)
