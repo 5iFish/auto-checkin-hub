@@ -8,10 +8,13 @@ import (
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
 )
 
-type storeVision struct{ store *storage.Store }
+type storeVision struct {
+	store   *storage.Store
+	options llm.Options
+}
 
 func (v storeVision) Decide(ctx context.Context, request llm.DecisionRequest) (llm.Decision, string, error) {
-	client, err := solver.VisionFromStore(ctx, v.store, llm.OptionsFromEnv())
+	client, err := solver.VisionFromStore(ctx, v.store, v.options)
 	if err != nil {
 		return llm.Decision{}, "", err
 	}

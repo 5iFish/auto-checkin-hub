@@ -249,7 +249,7 @@ func (s *Server) testLLMProvider(w http.ResponseWriter, r *http.Request) {
 	}
 	baseURL, _ := item.Config["base_url"].(string)
 	model, _ := item.Config["model"].(string)
-	client, err := llm.NewClient([]llm.Provider{{Name: item.Name, BaseURL: baseURL, Model: model, APIKey: item.APIKey, Enabled: true}}, llm.Options{})
+	client, err := llm.NewClient([]llm.Provider{{Name: item.Name, BaseURL: baseURL, Model: model, APIKey: item.APIKey, Enabled: true}}, llm.Options{Timeout: s.config.Solver.VLMTimeout, MaxTokens: s.config.Solver.VLMMaxTokens})
 	if err == nil {
 		err = client.TestProvider(r.Context(), item.Name)
 	}

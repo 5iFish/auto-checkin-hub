@@ -22,11 +22,20 @@ services:
       ACH_SCHEDULE_TIMEZONE: ${ACH_SCHEDULE_TIMEZONE:-Asia/Shanghai}
       # 推荐默认 full 目标使用每任务专用本地 Chromium + agent-browser；
       # 共享远程 CDP（ACH_BROWSER_CDP_URL）无法安全绑定独立 BrowserContext，涉及 agent-browser / 页面签到时会 fail-closed。
+      ACH_BROWSER_BIN: ${ACH_BROWSER_BIN:-/usr/bin/chromium}
       ACH_BROWSER_CDP_URL: ${ACH_BROWSER_CDP_URL:-}
       ACH_BROWSER_HEADFUL: ${ACH_BROWSER_HEADFUL:-false}
+      ACH_BROWSER_STEALTH: ${ACH_BROWSER_STEALTH:-true}
       ACH_BROWSER_PERSISTENT_ACCOUNT_IDS: ${ACH_BROWSER_PERSISTENT_ACCOUNT_IDS:-}
       ACH_AGENT_BROWSER_BIN: ${ACH_AGENT_BROWSER_BIN:-agent-browser}
+      # 交互总时限与单次模型请求限制
+      ACH_SOLVER_TIMEOUT: ${ACH_SOLVER_TIMEOUT:-5m}
+      ACH_VLM_TIMEOUT: ${ACH_VLM_TIMEOUT:-90s}
+      ACH_VLM_MAX_TOKENS: ${ACH_VLM_MAX_TOKENS:-2048}
+      # 审计与截图，清理上限按全部账号合计
       ACH_BROWSER_SAVE_SCREENSHOTS: ${ACH_BROWSER_SAVE_SCREENSHOTS:-false}
+      ACH_EVIDENCE_CHALLENGE_TRACE_RETENTION_DAYS: ${ACH_EVIDENCE_CHALLENGE_TRACE_RETENTION_DAYS:-7}
+      ACH_EVIDENCE_CHALLENGE_TRACE_MAX_ROWS: ${ACH_EVIDENCE_CHALLENGE_TRACE_MAX_ROWS:-300}
     healthcheck:
       test: [CMD, /app/auto-checkin-hub, -healthcheck]
       interval: 30s

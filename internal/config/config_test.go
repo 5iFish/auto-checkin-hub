@@ -3,8 +3,10 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadDefaultsAndEnvironmentOverrides(t *testing.T) {
@@ -35,11 +37,16 @@ func TestLoadDefaultsAndEnvironmentOverrides(t *testing.T) {
 
 func TestLoadRejectsUnknownFieldsAndInvalidValues(t *testing.T) {
 	for name, body := range map[string]string{
-		"unknown":  "server:\n  port: 9000\n",
-		"address":  "server:\n  addr: nope\n",
-		"port":     "server:\n  addr: localhost:70000\n",
-		"schedule": "schedule:\n  checkin_at: later\n",
-		"timezone": "schedule:\n  timezone: Mars/Olympus\n",
+		"unknown":   "server:\n  port: 9000\n",
+		"address":   "server:\n  addr: nope\n",
+		"port":      "server:\n  addr: localhost:70000\n",
+		"schedule":  "schedule:\n  checkin_at: later\n",
+		"timezone":  "schedule:\n  timezone: Mars/Olympus\n",
+		"solver":    "solver:\n  timeout: -1s\n",
+		"tokens":    "solver:\n  vlm_max_tokens: 16385\n",
+		"retention": "evidence:\n  challenge_trace_retention_days: 0\n",
+		"rows":      "evidence:\n  challenge_trace_max_rows: -1\n",
+		"browser":   "browser:\n  persistent_account_ids: [1, 1]\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")
@@ -63,6 +70,78 @@ func TestLoadRejectsInvalidIntegerEnvironmentOverride(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "ACH_SCHEDULE_JITTER_MINUTES") {
 		t.Fatalf("expected named environment validation error, got %v", err)
+	}
+}
+
+func TestRuntimeSectionsAndLegacyEnvironment(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(`persistent_browser_account_ids: [42]
+browser:
+  bin: /local/browser
+  agent_browser_bin: /local/agent
+  cdp_url: http://localhost:9000
+  headful: true
+  stealth: false
+  persistent_account_ids: [3, 4]
+solver:
+  timeout: 4m
+  vlm_timeout: 1m
+  vlm_max_tokens: 4096
+evidence:
+  save_screenshots: true
+  challenge_trace_retention_days: 3
+  challenge_trace_max_rows: 50
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{}
+	load := func() Config {
+		t.Helper()
+		cfg, err := LoadWithEnvironment(path, func(k string) (string, bool) { v, ok := env[k]; return v, ok })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	cfg := load()
+	b := cfg.Browser
+	if b.Binary != "/local/browser" || b.AgentBrowserBin != "/local/agent" || b.CDPURL != "http://localhost:9000" || !b.Headful || b.Stealth || !slices.Equal(b.PersistentAccountIDs, []int64{3, 4}) {
+		t.Fatalf("unexpected YAML browser settings: %+v", b)
+	}
+	if cfg.Solver != (SolverConfig{Timeout: 4 * time.Minute, VLMTimeout: time.Minute, VLMMaxTokens: 4096}) || cfg.Evidence != (EvidenceConfig{SaveScreenshots: true, ChallengeTraceRetentionDays: 3, ChallengeTraceMaxRows: 50}) {
+		t.Fatalf("unexpected YAML limits: %+v %+v", cfg.Solver, cfg.Evidence)
+	}
+	env = map[string]string{
+		"ACH_BROWSER_BIN": "/env/chrome", "ACH_AGENT_BROWSER_BIN": "agent", "ACH_BROWSER_CDP_URL": "",
+		"ACH_BROWSER_HEADFUL": "off", "ACH_BROWSER_STEALTH": "1", "ACH_BROWSER_PERSISTENT_ACCOUNT_IDS": "8, 9",
+		"ACH_SOLVER_TIMEOUT": "360", "ACH_VLM_TIMEOUT": " 110s ", "ACH_VLM_MAX_TOKENS": "3072",
+		"ACH_BROWSER_SAVE_SCREENSHOTS": "1", "ACH_EVIDENCE_CHALLENGE_TRACE_RETENTION_DAYS": "14", "ACH_EVIDENCE_CHALLENGE_TRACE_MAX_ROWS": "500",
+	}
+	cfg = load()
+	b = cfg.Browser
+	if b.Binary != "/env/chrome" || b.AgentBrowserBin != "agent" || b.CDPURL != "" || b.Headful || !b.Stealth || !slices.Equal(b.PersistentAccountIDs, []int64{8, 9}) || !slices.Equal(cfg.PersistentBrowserAccountIDs, b.PersistentAccountIDs) {
+		t.Fatalf("browser overrides: %+v", b)
+	}
+	if cfg.Solver != (SolverConfig{Timeout: 6 * time.Minute, VLMTimeout: 110 * time.Second, VLMMaxTokens: 3072}) || cfg.Evidence != (EvidenceConfig{ChallengeTraceRetentionDays: 14, ChallengeTraceMaxRows: 500}) {
+		t.Fatalf("limit overrides: %+v %+v", cfg.Solver, cfg.Evidence)
+	}
+	if err := os.WriteFile(path, []byte("persistent_browser_account_ids: [42]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	env = map[string]string{"ACH_SOLVER_TIMEOUT": "bad", "ACH_VLM_TIMEOUT": "0", "ACH_VLM_MAX_TOKENS": "63"}
+	cfg = load()
+	if !slices.Equal(cfg.Browser.PersistentAccountIDs, []int64{42}) || cfg.Solver != Default().Solver {
+		t.Fatal("legacy YAML or invalid environment fallback changed")
+	}
+}
+
+func TestExampleConfigDefaults(t *testing.T) {
+	cfg, err := LoadWithEnvironment("../../config.example.yaml", func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Browser.Stealth || cfg.Browser.Headful || cfg.Solver != Default().Solver || cfg.Evidence != (EvidenceConfig{ChallengeTraceRetentionDays: 7, ChallengeTraceMaxRows: 300}) {
+		t.Fatal("example does not match runtime defaults")
 	}
 }
 

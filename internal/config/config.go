@@ -14,13 +14,17 @@ import (
 
 // Config contains the runtime configuration. Environment variables use the ACH_ prefix.
 type Config struct {
-	Server                      ServerConfig   `yaml:"server"`
-	DataDir                     string         `yaml:"data_dir"`
-	MasterKey                   string         `yaml:"master_key,omitempty"`
-	Auth                        AuthConfig     `yaml:"auth"`
-	Schedule                    ScheduleConfig `yaml:"schedule"`
-	Evidence                    EvidenceConfig `yaml:"evidence"`
-	PersistentBrowserAccountIDs []int64        `yaml:"persistent_browser_account_ids,omitempty"`
+	Server    ServerConfig   `yaml:"server"`
+	DataDir   string         `yaml:"data_dir"`
+	MasterKey string         `yaml:"master_key,omitempty"`
+	Auth      AuthConfig     `yaml:"auth"`
+	Schedule  ScheduleConfig `yaml:"schedule"`
+	Browser   BrowserConfig  `yaml:"browser"`
+	Solver    SolverConfig   `yaml:"solver"`
+	Evidence  EvidenceConfig `yaml:"evidence"`
+
+	// Legacy alias for browser.persistent_account_ids.
+	PersistentBrowserAccountIDs []int64 `yaml:"persistent_browser_account_ids,omitempty"`
 }
 
 type ServerConfig struct {
@@ -38,9 +42,31 @@ type ScheduleConfig struct {
 	Timezone      string `yaml:"timezone"`
 }
 
+type BrowserConfig struct {
+	Binary               string  `yaml:"bin"`
+	AgentBrowserBin      string  `yaml:"agent_browser_bin"`
+	CDPURL               string  `yaml:"cdp_url"`
+	Headful              bool    `yaml:"headful"`
+	Stealth              bool    `yaml:"stealth"`
+	PersistentAccountIDs []int64 `yaml:"persistent_account_ids,omitempty"`
+}
+
+const (
+	MinVLMMaxTokens     = 64
+	MaxVLMMaxTokens     = 16384
+	DefaultVLMMaxTokens = 2048
+)
+
+type SolverConfig struct {
+	Timeout      time.Duration `yaml:"timeout"`
+	VLMTimeout   time.Duration `yaml:"vlm_timeout"`
+	VLMMaxTokens int           `yaml:"vlm_max_tokens"`
+}
+
 type EvidenceConfig struct {
-	ChallengeTraceRetentionDays int `yaml:"challenge_trace_retention_days"`
-	ChallengeTraceMaxRows       int `yaml:"challenge_trace_max_rows"`
+	SaveScreenshots             bool `yaml:"save_screenshots"`
+	ChallengeTraceRetentionDays int  `yaml:"challenge_trace_retention_days"`
+	ChallengeTraceMaxRows       int  `yaml:"challenge_trace_max_rows"`
 }
 
 func Default() Config {
@@ -48,6 +74,8 @@ func Default() Config {
 		Server:   ServerConfig{Addr: "127.0.0.1:8080"},
 		DataDir:  "./data",
 		Schedule: ScheduleConfig{CheckInAt: "09:00", JitterMinutes: 10, Timezone: "Asia/Shanghai"},
+		Browser:  BrowserConfig{Stealth: true},
+		Solver:   SolverConfig{Timeout: 5 * time.Minute, VLMTimeout: 90 * time.Second, VLMMaxTokens: DefaultVLMMaxTokens},
 		Evidence: EvidenceConfig{ChallengeTraceRetentionDays: 7, ChallengeTraceMaxRows: 300},
 	}
 }
@@ -73,9 +101,13 @@ func LoadWithEnvironment(path string, lookup func(string) (string, bool)) (Confi
 			}
 		}
 	}
+	if cfg.Browser.PersistentAccountIDs == nil {
+		cfg.Browser.PersistentAccountIDs = cfg.PersistentBrowserAccountIDs
+	}
 	if err := cfg.applyEnvironment(lookup); err != nil {
 		return Config{}, err
 	}
+	cfg.PersistentBrowserAccountIDs = cfg.Browser.PersistentAccountIDs
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -95,29 +127,46 @@ func (c *Config) applyEnvironment(lookup func(string) (string, bool)) error {
 	setString("ACH_AUTH_ADMIN_PASSWORD", &c.Auth.AdminPassword)
 	setString("ACH_SCHEDULE_CHECKIN_AT", &c.Schedule.CheckInAt)
 	setString("ACH_SCHEDULE_TIMEZONE", &c.Schedule.Timezone)
-	if value, ok := lookup("ACH_SCHEDULE_JITTER_MINUTES"); ok {
-		minutes, err := strconv.Atoi(value)
-		if err != nil {
-			return fmt.Errorf("ACH_SCHEDULE_JITTER_MINUTES must be an integer: %w", err)
+	setString("ACH_BROWSER_BIN", &c.Browser.Binary)
+	setString("ACH_BROWSER_CDP_URL", &c.Browser.CDPURL)
+	setString("ACH_AGENT_BROWSER_BIN", &c.Browser.AgentBrowserBin)
+	setBool := func(key string, dst *bool) {
+		value, ok := lookup(key)
+		if !ok {
+			return
 		}
-		c.Schedule.JitterMinutes = minutes
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case "1", "true", "yes", "on":
+			*dst = true
+		case "0", "false", "no", "off":
+			*dst = false
+		}
 	}
-	if value, ok := lookup("ACH_EVIDENCE_CHALLENGE_TRACE_RETENTION_DAYS"); ok {
-		days, err := strconv.Atoi(value)
-		if err != nil {
-			return fmt.Errorf("ACH_EVIDENCE_CHALLENGE_TRACE_RETENTION_DAYS must be an integer: %w", err)
-		}
-		c.Evidence.ChallengeTraceRetentionDays = days
+	setBool("ACH_BROWSER_HEADFUL", &c.Browser.Headful)
+	setBool("ACH_BROWSER_STEALTH", &c.Browser.Stealth)
+	// Saving evidence has always required an explicit, literal true.
+	if v, ok := lookup("ACH_BROWSER_SAVE_SCREENSHOTS"); ok {
+		c.Evidence.SaveScreenshots = v == "true"
 	}
-	if value, ok := lookup("ACH_EVIDENCE_CHALLENGE_TRACE_MAX_ROWS"); ok {
-		rows, err := strconv.Atoi(value)
-		if err != nil {
-			return fmt.Errorf("ACH_EVIDENCE_CHALLENGE_TRACE_MAX_ROWS must be an integer: %w", err)
+	c.Solver.applyEnvironment(lookup)
+	for _, setting := range []struct {
+		key string
+		dst *int
+	}{
+		{"ACH_SCHEDULE_JITTER_MINUTES", &c.Schedule.JitterMinutes},
+		{"ACH_EVIDENCE_CHALLENGE_TRACE_RETENTION_DAYS", &c.Evidence.ChallengeTraceRetentionDays},
+		{"ACH_EVIDENCE_CHALLENGE_TRACE_MAX_ROWS", &c.Evidence.ChallengeTraceMaxRows},
+	} {
+		if raw, ok := lookup(setting.key); ok {
+			n, err := strconv.Atoi(raw)
+			if err != nil {
+				return fmt.Errorf("%s must be an integer: %w", setting.key, err)
+			}
+			*setting.dst = n
 		}
-		c.Evidence.ChallengeTraceMaxRows = rows
 	}
 	if value, ok := lookup("ACH_BROWSER_PERSISTENT_ACCOUNT_IDS"); ok {
-		c.PersistentBrowserAccountIDs = nil
+		c.Browser.PersistentAccountIDs = nil
 		for _, raw := range strings.Split(value, ",") {
 			if strings.TrimSpace(raw) == "" {
 				continue
@@ -126,10 +175,41 @@ func (c *Config) applyEnvironment(lookup func(string) (string, bool)) error {
 			if err != nil {
 				return fmt.Errorf("ACH_BROWSER_PERSISTENT_ACCOUNT_IDS must be comma-separated positive integers: %w", err)
 			}
-			c.PersistentBrowserAccountIDs = append(c.PersistentBrowserAccountIDs, id)
+			c.Browser.PersistentAccountIDs = append(c.Browser.PersistentAccountIDs, id)
 		}
 	}
 	return nil
+}
+
+// SolverEnvironment preserves the standalone solver and LLM constructors' env overrides.
+func SolverEnvironment() SolverConfig {
+	var s SolverConfig
+	s.applyEnvironment(os.LookupEnv)
+	return s
+}
+
+func (s *SolverConfig) applyEnvironment(lookup func(string) (string, bool)) {
+	// Legacy timeouts accept Go durations or whole seconds. Invalid overrides are ignored.
+	setDuration := func(key string, dst *time.Duration) {
+		raw, ok := lookup(key)
+		if !ok {
+			return
+		}
+		raw = strings.TrimSpace(raw)
+		if _, err := strconv.Atoi(raw); err == nil {
+			raw += "s"
+		}
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			*dst = d
+		}
+	}
+	setDuration("ACH_SOLVER_TIMEOUT", &s.Timeout)
+	setDuration("ACH_VLM_TIMEOUT", &s.VLMTimeout)
+	if raw, ok := lookup("ACH_VLM_MAX_TOKENS"); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n >= MinVLMMaxTokens && n <= MaxVLMMaxTokens {
+			s.VLMMaxTokens = n
+		}
+	}
 }
 
 func (c Config) Validate() error {
@@ -162,8 +242,18 @@ func (c Config) Validate() error {
 	if _, err := time.LoadLocation(c.Schedule.Timezone); err != nil {
 		return fmt.Errorf("invalid schedule.timezone: %w", err)
 	}
+	if c.Solver.Timeout <= 0 || c.Solver.VLMTimeout <= 0 {
+		return errors.New("solver.timeout and solver.vlm_timeout must be positive durations")
+	}
+	if c.Solver.VLMMaxTokens < MinVLMMaxTokens || c.Solver.VLMMaxTokens > MaxVLMMaxTokens {
+		return fmt.Errorf("solver.vlm_max_tokens must be between %d and %d", MinVLMMaxTokens, MaxVLMMaxTokens)
+	}
+	ids := c.Browser.PersistentAccountIDs
+	if ids == nil {
+		ids = c.PersistentBrowserAccountIDs
+	}
 	seen := map[int64]bool{}
-	for _, id := range c.PersistentBrowserAccountIDs {
+	for _, id := range ids {
 		if id <= 0 || seen[id] {
 			return errors.New("persistent_browser_account_ids must contain unique positive account IDs")
 		}

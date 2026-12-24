@@ -1,23 +1,22 @@
 package main
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/5iFish/auto-checkin-hub/internal/config"
+)
 
 func TestEnvBoolDefaultStealth(t *testing.T) {
-	t.Setenv("ACH_BROWSER_STEALTH", "")
-	if !envBoolDefault("ACH_BROWSER_STEALTH", true) {
-		t.Fatal("ACH_BROWSER_STEALTH should default to true when empty")
-	}
-	t.Setenv("ACH_BROWSER_STEALTH", "false")
-	if envBoolDefault("ACH_BROWSER_STEALTH", true) {
-		t.Fatal("ACH_BROWSER_STEALTH=false should disable stealth")
-	}
-	t.Setenv("ACH_BROWSER_STEALTH", "0")
-	if envBoolDefault("ACH_BROWSER_STEALTH", true) {
-		t.Fatal("ACH_BROWSER_STEALTH=0 should disable stealth")
-	}
-	t.Setenv("ACH_BROWSER_STEALTH", "true")
-	if !envBoolDefault("ACH_BROWSER_STEALTH", false) {
-		t.Fatal("ACH_BROWSER_STEALTH=true should enable stealth")
+	for value, want := range map[string]bool{"": true, "false": false, "0": false, "true": true, "off": false, " YES ": true} {
+		cfg, err := config.LoadWithEnvironment("", func(key string) (string, bool) {
+			if key == "ACH_BROWSER_STEALTH" {
+				return value, true
+			}
+			return "", false
+		})
+		if err != nil || cfg.Browser.Stealth != want {
+			t.Errorf("ACH_BROWSER_STEALTH=%q: got %t, want %t (err %v)", value, cfg.Browser.Stealth, want, err)
+		}
 	}
 }
 

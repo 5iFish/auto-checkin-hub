@@ -18,19 +18,25 @@ schedule:
   jitter_minutes: 10
   timezone: Asia/Shanghai
 
+# 账号 Profile 位于 data_dir/profiles，请限制访问权限。
+browser:
+  bin: ""                 # 留空自动探测本机 Chromium
+  agent_browser_bin: ""   # 留空从 PATH 查找 agent-browser
+  cdp_url: ""             # 页面签到需要本地 Chromium，请留空
+  headful: false          # Linux 有头模式需要 xvfb-run，full 镜像已包含
+  stealth: true
+  persistent_account_ids: []  # 可选，遇到验证阻塞时会自动常驻
+
+# 时长使用 Go 格式。旧环境变量也支持整数秒。
+solver:
+  timeout: 5m
+  vlm_timeout: 90s
+  vlm_max_tokens: 2048
+
 evidence:
-  # Automatic daily cleanup of challenge traces (including encrypted evidence).
+  save_screenshots: false  # 控制台保存的截图偏好优先，仅加密保存脱敏截图
+  # 启动时及每天清理过期记录和截图，所有账号合计保留最新记录。
   challenge_trace_retention_days: 7
   challenge_trace_max_rows: 300
-
-# Optional advanced override; blocked sessions are promoted automatically.
-
-# 浏览器使用环境变量，不在此 YAML 添加未知字段：
-# ACH_BROWSER_BIN=/usr/bin/chromium
-# ACH_BROWSER_HEADFUL=false（full 镜像设为 true 时通过 xvfb-run 启动本地有头 Chromium）
-# ACH_AGENT_BROWSER_BIN=/usr/local/bin/agent-browser
-# ACH_BROWSER_CDP_URL=（仅限非 agent-browser 场景；页面签到请留空以使用每任务专用本地 Chromium）
-# ACH_BROWSER_SAVE_SCREENSHOTS=false（显式 true 才加密保存脱敏截图，保留 7 天）
-# Profile 位于 data_dir/profiles，必须限制访问权限。
 # VLM / 代理 / 通知渠道通过中文控制台配置，敏感字段由 Vault 加密。
 # Docker Compose 默认 full，lite 可设置 ACH_IMAGE_TARGET=lite。

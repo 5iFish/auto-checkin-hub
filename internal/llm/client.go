@@ -17,18 +17,15 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
+
+	"github.com/5iFish/auto-checkin-hub/internal/config"
 )
 
 const (
-	defaultTimeout   = 90 * time.Second
-	defaultMaxTokens = 2048
-	minMaxTokens     = 64
-	maxMaxTokens     = 16384
+	defaultMaxTokens = config.DefaultVLMMaxTokens
 	maxImageBytes    = 8 << 20
 	maxResponseSize  = 1 << 20
 )
@@ -198,36 +195,8 @@ type Options struct {
 
 // OptionsFromEnv reads ACH_VLM_TIMEOUT and ACH_VLM_MAX_TOKENS with safe bounds.
 func OptionsFromEnv() Options {
-	return Options{
-		Timeout:   envVLMTimeout(),
-		MaxTokens: envVLMMaxTokens(),
-	}
-}
-
-func envVLMTimeout() time.Duration {
-	raw := strings.TrimSpace(os.Getenv("ACH_VLM_TIMEOUT"))
-	if raw == "" {
-		return 0
-	}
-	if d, err := time.ParseDuration(raw); err == nil && d > 0 {
-		return d
-	}
-	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
-		return time.Duration(secs) * time.Second
-	}
-	return 0
-}
-
-func envVLMMaxTokens() int {
-	raw := strings.TrimSpace(os.Getenv("ACH_VLM_MAX_TOKENS"))
-	if raw == "" {
-		return 0
-	}
-	n, err := strconv.Atoi(raw)
-	if err != nil || n < minMaxTokens || n > maxMaxTokens {
-		return 0
-	}
-	return n
+	env := config.SolverEnvironment()
+	return Options{Timeout: env.VLMTimeout, MaxTokens: env.VLMMaxTokens}
 }
 
 type Client struct {
@@ -241,24 +210,22 @@ func NewClient(providers []Provider, options Options) (*Client, error) {
 	if len(providers) == 0 {
 		return nil, errors.New("at least one VLM provider is required")
 	}
-	if options.Timeout <= 0 {
-		options.Timeout = envVLMTimeout()
+	if options.Timeout <= 0 || options.MaxTokens <= 0 {
+		env := OptionsFromEnv()
+		if options.Timeout <= 0 {
+			options.Timeout = env.Timeout
+		}
+		if options.MaxTokens <= 0 {
+			options.MaxTokens = env.MaxTokens
+		}
 	}
 	if options.Timeout <= 0 {
-		options.Timeout = defaultTimeout
-	}
-	if options.MaxTokens <= 0 {
-		options.MaxTokens = envVLMMaxTokens()
+		options.Timeout = config.Default().Solver.VLMTimeout
 	}
 	if options.MaxTokens <= 0 {
 		options.MaxTokens = defaultMaxTokens
 	}
-	if options.MaxTokens < minMaxTokens {
-		options.MaxTokens = minMaxTokens
-	}
-	if options.MaxTokens > maxMaxTokens {
-		options.MaxTokens = maxMaxTokens
-	}
+	options.MaxTokens = max(config.MinVLMMaxTokens, min(config.MaxVLMMaxTokens, options.MaxTokens))
 	if options.HTTPClient == nil {
 		options.HTTPClient = &http.Client{Timeout: options.Timeout}
 	}

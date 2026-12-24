@@ -19,6 +19,7 @@ import (
 	"github.com/5iFish/auto-checkin-hub/internal/browser"
 	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/engine"
+	"github.com/5iFish/auto-checkin-hub/internal/llm"
 	"github.com/5iFish/auto-checkin-hub/internal/notify"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 	"github.com/5iFish/auto-checkin-hub/internal/provider/newapi"
@@ -98,19 +99,19 @@ func run(configPath string) error {
 
 	newAPIProvider := newapi.New(nil)
 	registry := provider.NewRegistry(newAPIProvider, sub2api.New(nil))
-	vision := storeVision{store: store}
+	vision := storeVision{store: store, options: llm.Options{Timeout: cfg.Solver.VLMTimeout, MaxTokens: cfg.Solver.VLMMaxTokens}}
 	var autoResidentIDs []int64
 	if _, err := store.GetSetting(context.Background(), "browser.auto_resident_account_ids", &autoResidentIDs); err != nil {
 		return fmt.Errorf("load resident browser markers: %w", err)
 	}
 	browserManager := browser.NewManager(browser.Config{
 		DataDir:                cfg.DataDir,
-		Binary:                 os.Getenv("ACH_BROWSER_BIN"),
-		CDPURL:                 os.Getenv("ACH_BROWSER_CDP_URL"),
-		Headful:                envBoolDefault("ACH_BROWSER_HEADFUL", false),
-		Stealth:                envBoolDefault("ACH_BROWSER_STEALTH", true),
-		AgentBrowserBin:        os.Getenv("ACH_AGENT_BROWSER_BIN"),
-		PersistentAccountIDs:   cfg.PersistentBrowserAccountIDs,
+		Binary:                 cfg.Browser.Binary,
+		CDPURL:                 cfg.Browser.CDPURL,
+		Headful:                cfg.Browser.Headful,
+		Stealth:                cfg.Browser.Stealth,
+		AgentBrowserBin:        cfg.Browser.AgentBrowserBin,
+		PersistentAccountIDs:   cfg.Browser.PersistentAccountIDs,
 		AutoResidentAccountIDs: autoResidentIDs,
 		PersistResident: func(accountID int64, resident bool) error {
 			ids := make([]int64, 0, len(autoResidentIDs)+1)
@@ -153,8 +154,13 @@ func run(configPath string) error {
 		}
 	}()
 	challengeSolver, err := solver.New(solver.Options{
-		Browser: browserManager,
-		Vision:  vision, Store: store, Resolve: solver.StoreResolver(store), Persist: solver.StorePersister(store), SaveScreenshots: os.Getenv("ACH_BROWSER_SAVE_SCREENSHOTS") == "true",
+		Browser:         browserManager,
+		Vision:          vision,
+		Store:           store,
+		Resolve:         solver.StoreResolver(store),
+		Persist:         solver.StorePersister(store),
+		Timeout:         cfg.Solver.Timeout,
+		SaveScreenshots: cfg.Evidence.SaveScreenshots,
 	})
 	if err != nil {
 		return fmt.Errorf("initialize challenge solver: %w", err)
@@ -271,19 +277,4 @@ func formatNotificationReward(raw string) string {
 		return trimmed
 	}
 	return "$" + trimmed
-}
-
-func envBoolDefault(key string, fallback bool) bool {
-	raw, ok := os.LookupEnv(key)
-	if !ok || strings.TrimSpace(raw) == "" {
-		return fallback
-	}
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "1", "true", "yes", "on":
-		return true
-	case "0", "false", "no", "off":
-		return false
-	default:
-		return fallback
-	}
 }

@@ -11,7 +11,6 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/5iFish/auto-checkin-hub/internal/browser"
 	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
+	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/llm"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
@@ -81,16 +81,15 @@ type Options struct {
 }
 
 const (
-	defaultTimeout               = 5 * time.Minute
 	defaultTurnstileWaitSteps    = 12
 	defaultChallengeWaitTimeout  = 75 * time.Second
 	challengeWaitIncrement       = 2 * time.Second
 	browserActionSettleChecks    = 3
 	postLoginWaitChecks          = 5
-	maxConsecutiveVLMFailures       = 3
-	maxConsecutiveUnverifiedDone    = 3
-	maxConsecutiveStaticRetries     = 2
-	maxServerErrorReloads           = 2
+	maxConsecutiveVLMFailures    = 3
+	maxConsecutiveUnverifiedDone = 3
+	maxConsecutiveStaticRetries  = 2
+	maxServerErrorReloads        = 2
 	proxyProbeTimeout            = 10 * time.Second
 )
 
@@ -245,16 +244,10 @@ func ErrorSummary(err error) string {
 }
 
 func defaultSolverTimeout() time.Duration {
-	raw := strings.TrimSpace(os.Getenv("ACH_SOLVER_TIMEOUT"))
-	if raw != "" {
-		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
-			return d
-		}
-		if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
-			return time.Duration(secs) * time.Second
-		}
+	if d := config.SolverEnvironment().Timeout; d > 0 {
+		return d
 	}
-	return defaultTimeout
+	return config.Default().Solver.Timeout
 }
 
 type Solver struct{ options Options }

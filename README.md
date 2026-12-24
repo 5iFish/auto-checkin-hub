@@ -12,7 +12,7 @@
 3. **NewAPI / Sub2API Provider**：优先 HTTP，自动刷新 Token、查询余额/订阅/模型/健康度，执行 API 或登录签到。
 4. **ChallengeSolver**：HTTP 返回挑战后，使用可信账号 ID 从 Vault 恢复授权配置。WAF 或 Turnstile 交互验证全部由视觉模型完成，视觉模型无法完成时才会人工确认。普通登录流程仍可使用本地登录和 TOTP。页面观察、待交互、业务确认分别记录，页面可见或 HTTP 200 不代表签到成功。
 5. **Vault CAS → Provider 重试**：保存 HTTP 轮换态并重新加载版本后继续签到；并发修改不会被旧结果覆盖。浏览器签到只依据站点网络或 DOM 业务结果确认成功或已签，缺少业务确认时保留待确认状态。OAuth code 在浏览器回调请求发出前截获，由 Provider 兑换，避免二次消费。
-6. **通知 / 审计**：批次结束发送成功/已签/失败与奖励明细，重试耗尽发告警；轨迹加密截图默认关闭，启动及每天清理 7 天前记录。
+6. **通知 / 审计**：批次结束发送成功/已签/失败与奖励明细，重试耗尽发告警；轨迹加密截图默认关闭，启动及每天清理，默认保留 7 天内最新 300 条记录。
 
 `internal/` 按 `account`、`engine`、`provider`、`solver`、`browser`、`llm`、`notify`、`storage`、`auth`、`web` 分层。测试使用本地 Mock HTTP/浏览器，不会自动调用真实第三方站点或付费模型。
 
@@ -128,7 +128,7 @@ OAuth 只支持同一标签页授权流程；硬件密钥、新窗口、多步�
 
 「大模型 VLM」配置 OpenAI-compatible `base_url`、`model`、`api_key`、优先级（越小越优先）和开关。每次交互读取最新配置，无需重启。视觉自检发送两张随机顺序红蓝合成图验证端点是否真正读图；失败会明确返回，不宣称所有模型都支持视觉。
 
-密码、Cookie、TOTP 只用于本地填写；模型收到脱敏截图和元素几何，不能输入秘密字段。外部 VLM 仍属于数据出站：仅对信任且授权的网站启用。页面把秘密画到 canvas/图片时，DOM 遮罩不能保证完整覆盖。`ACH_BROWSER_SAVE_SCREENSHOTS=true` 才将脱敏截图加密落库；默认只保存结构化动作、坐标、模型、耗时和结果，不保存模型自由文本。
+密码、Cookie、TOTP 只用于本地填写；模型收到脱敏截图和元素几何，不能输入秘密字段。外部 VLM 仍属于数据出站：仅对信任且授权的网站启用。页面把秘密画到 canvas/图片时，DOM 遮罩不能保证完整覆盖。可在过检审计页开启加密保存脱敏截图，启动默认值由 `evidence.save_screenshots` 或 `ACH_BROWSER_SAVE_SCREENSHOTS` 指定。默认只保存结构化动作、坐标、模型、耗时和结果，不保存模型自由文本。
 
 ### 代理池
 
@@ -162,10 +162,17 @@ OAuth 只支持同一标签页授权流程；硬件密钥、新窗口、多步�
 | `schedule.checkin_at` | `ACH_SCHEDULE_CHECKIN_AT` | `09:00` |
 | `schedule.jitter_minutes` | `ACH_SCHEDULE_JITTER_MINUTES` | `10` |
 | `schedule.timezone` | `ACH_SCHEDULE_TIMEZONE` | `Asia/Shanghai` |
-| 浏览器（仅环境变量） | `ACH_BROWSER_BIN` / `ACH_BROWSER_CDP_URL` | 自动探测本机浏览器 |
-| 本地有头模式（仅环境变量） | `ACH_BROWSER_HEADFUL` | `false` |
-| 持久浏览器账号 ID（可选高级覆盖） | `ACH_BROWSER_PERSISTENT_ACCOUNT_IDS` | 默认空；遇到需人工处理的安全验证时自动常驻 |
-| 截图保存（仅环境变量） | `ACH_BROWSER_SAVE_SCREENSHOTS` | `false` |
+| `browser.bin` / `browser.cdp_url` | `ACH_BROWSER_BIN` / `ACH_BROWSER_CDP_URL` | 自动探测本机浏览器 |
+| `browser.agent_browser_bin` | `ACH_AGENT_BROWSER_BIN` | 从 PATH 查找 `agent-browser` |
+| `browser.headful` / `browser.stealth` | `ACH_BROWSER_HEADFUL` / `ACH_BROWSER_STEALTH` | `false` / `true` |
+| `browser.persistent_account_ids`（兼容顶层 `persistent_browser_account_ids`） | `ACH_BROWSER_PERSISTENT_ACCOUNT_IDS` | 空，遇到需人工处理的安全验证时自动常驻 |
+| `solver.timeout` / `solver.vlm_timeout` | `ACH_SOLVER_TIMEOUT` / `ACH_VLM_TIMEOUT` | `5m` / `90s`，环境变量也支持整数秒 |
+| `solver.vlm_max_tokens` | `ACH_VLM_MAX_TOKENS` | `2048`，范围 64–16384 |
+| `evidence.save_screenshots` | `ACH_BROWSER_SAVE_SCREENSHOTS` | `false`，以控制台已保存的偏好为准 |
+| `evidence.challenge_trace_retention_days` | `ACH_EVIDENCE_CHALLENGE_TRACE_RETENTION_DAYS` | `7` |
+| `evidence.challenge_trace_max_rows` | `ACH_EVIDENCE_CHALLENGE_TRACE_MAX_ROWS` | `300` |
+
+服务启动时和此后每 24 小时清理一次过检审计记录及其加密截图。先删除超过保留天数的记录，再按时间保留所有账号合计最新的指定条数。两次清理之间可能暂时超过上限。
 
 控制台排程保存到 SQLite 并更新账号排程；既有持久账号排程优先于启动环境默认值。主密钥支持 32 字节原始值、64 位 hex 或 Base64；不要在已有数据库上更换，否则密文不可解密。
 

@@ -8,7 +8,6 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
-	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -174,7 +173,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 	return s.auth.Middleware(next)
 }
 func (s *Server) agentBrowserDiagnostic(ctx context.Context) agentbrowser.Diagnostic {
-	bin := strings.TrimSpace(os.Getenv(agentbrowser.EnvBinary))
+	bin := strings.TrimSpace(s.config.Browser.AgentBrowserBin)
 	s.diagMu.Lock()
 	if !s.diagCachedAt.IsZero() && s.diagCachedBin == bin && time.Since(s.diagCachedAt) < 30*time.Second {
 		cached := s.diagCached
@@ -313,7 +312,7 @@ type dashboardPreferences struct {
 }
 
 func (s *Server) screenshotsEnabled(ctx context.Context) bool {
-	p := dashboardPreferences{RetainRedactedScreenshots: os.Getenv("ACH_BROWSER_SAVE_SCREENSHOTS") == "true"}
+	p := dashboardPreferences{RetainRedactedScreenshots: s.config.Evidence.SaveScreenshots}
 	if s.store != nil {
 		if exists, err := s.store.GetSetting(ctx, preferencesKey, &p); err == nil && exists {
 			return p.RetainRedactedScreenshots
@@ -330,7 +329,7 @@ func (p dashboardPreferences) validate() bool {
 	}
 }
 func (s *Server) getPreferences(w http.ResponseWriter, r *http.Request) {
-	p := dashboardPreferences{RetainRedactedScreenshots: os.Getenv("ACH_BROWSER_SAVE_SCREENSHOTS") == "true", AutoRefreshSeconds: 0}
+	p := dashboardPreferences{RetainRedactedScreenshots: s.config.Evidence.SaveScreenshots}
 	if s.store != nil {
 		if _, err := s.store.GetSetting(r.Context(), preferencesKey, &p); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to read preferences")
@@ -363,11 +362,11 @@ func (s *Server) systemInfo(w http.ResponseWriter, r *http.Request) {
 		caps[string(site)] = p.Capabilities()
 	}
 	sort.Strings(types)
-	sharedCDP := os.Getenv("ACH_BROWSER_CDP_URL") != ""
+	sharedCDP := s.config.Browser.CDPURL != ""
 	status := "未找到本地浏览器；请安装 Chromium 或配置 ACH_BROWSER_BIN"
 	if sharedCDP {
 		status = "外部共享 CDP 已配置（仅限非 agent-browser 确定性操作；页面签到需每任务专用本地 Chromium）"
-	} else if bin := os.Getenv("ACH_BROWSER_BIN"); bin != "" {
+	} else if bin := s.config.Browser.Binary; bin != "" {
 		if _, err := exec.LookPath(bin); err == nil {
 			status = "本地专用 Chromium 已配置"
 		} else {
@@ -382,6 +381,10 @@ func (s *Server) systemInfo(w http.ResponseWriter, r *http.Request) {
 		"providers":     types,
 		"capabilities":  caps,
 		"agent_browser": diag,
+		"evidence": map[string]int{
+			"challenge_trace_retention_days": s.config.Evidence.ChallengeTraceRetentionDays,
+			"challenge_trace_max_rows":       s.config.Evidence.ChallengeTraceMaxRows,
+		},
 		"browser": map[string]any{
 			"status":              status,
 			"engine":              diag.Engine,
