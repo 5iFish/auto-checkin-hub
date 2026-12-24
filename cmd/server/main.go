@@ -213,7 +213,7 @@ func run(configPath string) error {
 	}()
 	go func() {
 		cleanup := func() {
-			if count, err := store.CleanupChallengeTraces(ctx, time.Now().UTC()); err != nil {
+			if count, err := store.CleanupChallengeTracesWithLimits(ctx, time.Now().UTC(), cfg.Evidence.ChallengeTraceRetentionDays, cfg.Evidence.ChallengeTraceMaxRows); err != nil {
 				log.Printf("cleanup challenge audit traces: %v", err)
 			} else if count > 0 {
 				log.Printf("removed %d expired challenge audit traces", count)

@@ -19,6 +19,7 @@ type Config struct {
 	MasterKey                   string         `yaml:"master_key,omitempty"`
 	Auth                        AuthConfig     `yaml:"auth"`
 	Schedule                    ScheduleConfig `yaml:"schedule"`
+	Evidence                    EvidenceConfig `yaml:"evidence"`
 	PersistentBrowserAccountIDs []int64        `yaml:"persistent_browser_account_ids,omitempty"`
 }
 
@@ -37,11 +38,17 @@ type ScheduleConfig struct {
 	Timezone      string `yaml:"timezone"`
 }
 
+type EvidenceConfig struct {
+	ChallengeTraceRetentionDays int `yaml:"challenge_trace_retention_days"`
+	ChallengeTraceMaxRows       int `yaml:"challenge_trace_max_rows"`
+}
+
 func Default() Config {
 	return Config{
 		Server:   ServerConfig{Addr: "127.0.0.1:8080"},
 		DataDir:  "./data",
 		Schedule: ScheduleConfig{CheckInAt: "09:00", JitterMinutes: 10, Timezone: "Asia/Shanghai"},
+		Evidence: EvidenceConfig{ChallengeTraceRetentionDays: 7, ChallengeTraceMaxRows: 300},
 	}
 }
 
@@ -95,6 +102,20 @@ func (c *Config) applyEnvironment(lookup func(string) (string, bool)) error {
 		}
 		c.Schedule.JitterMinutes = minutes
 	}
+	if value, ok := lookup("ACH_EVIDENCE_CHALLENGE_TRACE_RETENTION_DAYS"); ok {
+		days, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("ACH_EVIDENCE_CHALLENGE_TRACE_RETENTION_DAYS must be an integer: %w", err)
+		}
+		c.Evidence.ChallengeTraceRetentionDays = days
+	}
+	if value, ok := lookup("ACH_EVIDENCE_CHALLENGE_TRACE_MAX_ROWS"); ok {
+		rows, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("ACH_EVIDENCE_CHALLENGE_TRACE_MAX_ROWS must be an integer: %w", err)
+		}
+		c.Evidence.ChallengeTraceMaxRows = rows
+	}
 	if value, ok := lookup("ACH_BROWSER_PERSISTENT_ACCOUNT_IDS"); ok {
 		c.PersistentBrowserAccountIDs = nil
 		for _, raw := range strings.Split(value, ",") {
@@ -131,6 +152,12 @@ func (c Config) Validate() error {
 	}
 	if c.Schedule.JitterMinutes < 0 || c.Schedule.JitterMinutes > 1440 {
 		return errors.New("schedule.jitter_minutes must be between 0 and 1440")
+	}
+	if c.Evidence.ChallengeTraceRetentionDays < 1 || c.Evidence.ChallengeTraceRetentionDays > 3650 {
+		return errors.New("evidence.challenge_trace_retention_days must be between 1 and 3650")
+	}
+	if c.Evidence.ChallengeTraceMaxRows < 1 || c.Evidence.ChallengeTraceMaxRows > 1000000 {
+		return errors.New("evidence.challenge_trace_max_rows must be between 1 and 1000000")
 	}
 	if _, err := time.LoadLocation(c.Schedule.Timezone); err != nil {
 		return fmt.Errorf("invalid schedule.timezone: %w", err)

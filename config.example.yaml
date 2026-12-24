@@ -18,6 +18,11 @@ schedule:
   jitter_minutes: 10
   timezone: Asia/Shanghai
 
+evidence:
+  # Automatic daily cleanup of challenge traces (including encrypted evidence).
+  challenge_trace_retention_days: 7
+  challenge_trace_max_rows: 300
+
 # Optional advanced override; blocked sessions are promoted automatically.
 
 # 浏览器使用环境变量，不在此 YAML 添加未知字段：

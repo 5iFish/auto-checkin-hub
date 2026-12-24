@@ -279,6 +279,25 @@ func TestChallengeTraceEncryptedEvidenceQueryAndRetention(t *testing.T) {
 	}
 }
 
+func TestChallengeTraceCleanupEnforcesRowCap(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	now := time.Date(2026, time.January, 10, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 5; i++ {
+		if _, err := store.SaveChallengeTrace(ctx, ChallengeTrace{ChallengeType: "waf", Status: "step", CreatedAt: now.Add(time.Duration(i) * time.Minute)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deleted, err := store.CleanupChallengeTracesWithLimits(ctx, now.Add(time.Hour), 7, 2)
+	if err != nil || deleted != 3 {
+		t.Fatalf("cleanup deleted=%d err=%v; want 3 rows", deleted, err)
+	}
+	traces, err := store.ListChallengeTraces(ctx, 0, time.Time{}, 10)
+	if err != nil || len(traces) != 2 || traces[0].CreatedAt != now.Add(4*time.Minute) {
+		t.Fatalf("unexpected capped traces: %#v, err=%v", traces, err)
+	}
+}
+
 func TestAccountProxyBindingIsAuthoritative(t *testing.T) {
 	ctx := context.Background()
 	store := newTestStore(t)

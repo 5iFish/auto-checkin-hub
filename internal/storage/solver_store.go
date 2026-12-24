@@ -12,10 +12,7 @@ import (
 	"time"
 )
 
-const (
-	challengeTraceRetention = 7 * 24 * time.Hour
-	proxyFailureThreshold   = 3
-)
+const proxyFailureThreshold = 3
 
 type LLMProvider struct {
 	ID           int64          `json:"id,omitempty"`
@@ -676,10 +673,34 @@ func (s *Store) GetChallengeTraceEvidence(ctx context.Context, id int64) ([]byte
 }
 
 func (s *Store) CleanupChallengeTraces(ctx context.Context, now time.Time) (int64, error) {
+	return s.CleanupChallengeTracesWithLimits(ctx, now, 7, 300)
+}
+
+// CleanupChallengeTracesWithLimits removes traces older than retentionDays and then
+// keeps only the newest maxRows records. Non-positive limits use safe defaults.
+func (s *Store) CleanupChallengeTracesWithLimits(ctx context.Context, now time.Time, retentionDays, maxRows int) (int64, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	return s.PruneChallengeTracesBefore(ctx, now.UTC().Add(-challengeTraceRetention))
+	if retentionDays <= 0 {
+		retentionDays = 7
+	}
+	if maxRows <= 0 {
+		maxRows = 300
+	}
+	deleted, err := s.PruneChallengeTracesBefore(ctx, now.UTC().Add(-time.Duration(retentionDays)*24*time.Hour))
+	if err != nil {
+		return 0, err
+	}
+	result, err := s.db.ExecContext(ctx, `DELETE FROM challenge_traces WHERE id NOT IN (SELECT id FROM challenge_traces ORDER BY julianday(created_at) DESC, id DESC LIMIT ?)`, maxRows)
+	if err != nil {
+		return deleted, fmt.Errorf("cap challenge traces: %w", err)
+	}
+	capped, err := result.RowsAffected()
+	if err != nil {
+		return deleted, fmt.Errorf("count capped challenge traces: %w", err)
+	}
+	return deleted + capped, nil
 }
 
 func (s *Store) PruneChallengeTracesBefore(ctx context.Context, before time.Time) (int64, error) {
