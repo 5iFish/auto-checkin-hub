@@ -120,7 +120,7 @@ func TestUsageSummaryAPIEndpointsAuthCacheAndRefresh(t *testing.T) {
 		}
 	}
 
-	createBody := []byte(fmt.Sprintf(`{"name":"demo-newapi","site_type":"newapi","base_url":%q,"enabled":true,"auth_mode":"token","checkin_mode":"api","checkin_at":"09:00","jitter_minutes":0,"timezone":"Asia/Shanghai","credentials":{"pat":"secret-pat","user_id":"42"}}`, newAPISite.URL))
+	createBody := []byte(fmt.Sprintf(`{"name":"demo-newapi","site_type":"newapi","base_url":%q,"enabled":true,"auth_mode":"token","checkin_mode":"api","checkin_at":"09:00","jitter_minutes":0,"timezone":"Asia/Shanghai","secrets":{"access_token":"secret-pat"},"config":{"user_id":"42"}}`, newAPISite.URL))
 	if res := doRequest(handler, http.MethodPost, "/api/v1/accounts", login.Token, createBody); res.Code != http.StatusCreated {
 		t.Fatalf("create account failed: %d %s", res.Code, res.Body.String())
 	}

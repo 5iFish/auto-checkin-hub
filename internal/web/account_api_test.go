@@ -13,6 +13,7 @@ import (
 
 	"github.com/5iFish/auto-checkin-hub/internal/account"
 	"github.com/5iFish/auto-checkin-hub/internal/auth"
+	"github.com/5iFish/auto-checkin-hub/internal/browser"
 	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/engine"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
@@ -77,7 +78,7 @@ func TestAccountCRUDCheckinProbeAndRefreshAPI(t *testing.T) {
 	if err := json.Unmarshal(tokenResponse.Body.Bytes(), &login); err != nil {
 		t.Fatal(err)
 	}
-	createBody := []byte(fmt.Sprintf(`{"name":"primary","site_type":"newapi","base_url":%q,"enabled":true,"auth_mode":"token","checkin_mode":"api","checkin_at":"09:30","jitter_minutes":0,"timezone":"Asia/Shanghai","credentials":{"pat":"secret-pat","user_id":"42"}}`, site.URL))
+	createBody := []byte(fmt.Sprintf(`{"name":"primary","site_type":"newapi","base_url":%q,"enabled":true,"auth_mode":"token","checkin_mode":"api","checkin_at":"09:30","jitter_minutes":0,"timezone":"Asia/Shanghai","secrets":{"access_token":"secret-pat"},"config":{"user_id":"42"}}`, site.URL))
 	created := doRequest(handler, http.MethodPost, "/api/v1/accounts", login.Token, createBody)
 	if created.Code != http.StatusCreated {
 		t.Fatalf("create account: %d %s", created.Code, created.Body.String())
@@ -145,5 +146,132 @@ func TestAccountCRUDCheckinProbeAndRefreshAPI(t *testing.T) {
 	deleted := doRequest(handler, http.MethodDelete, fmt.Sprintf("/api/v1/accounts/%d", id), login.Token, nil)
 	if deleted.Code != http.StatusNoContent {
 		t.Fatalf("delete account: %d %s", deleted.Code, deleted.Body.String())
+	}
+}
+
+type stubBrowserSessions struct {
+	resetIDs []int64
+}
+
+func (s *stubBrowserSessions) PersistentStatuses() []browser.PersistentStatus { return nil }
+func (s *stubBrowserSessions) ResetPersistent(accountID int64) error {
+	s.resetIDs = append(s.resetIDs, accountID)
+	return nil
+}
+func (s *stubBrowserSessions) PersistentConfigured(int64) bool { return true }
+func (s *stubBrowserSessions) AcquirePersistentTakeover(int64) (browser.Takeover, error) {
+	return nil, fmt.Errorf("not implemented")
+}
+
+func TestPhase2CapabilitiesMatrixTripartiteDTOAndBrowserSessionReset(t *testing.T) {
+	ctx := context.Background()
+	vault, err := storage.NewVault(bytes.Repeat([]byte{8}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(t.TempDir(), vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	cfg := config.Default()
+	authenticator, err := auth.New(auth.Config{AdminToken: "phase2-token", SessionKey: vault.DeriveKey("session-signing")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := provider.NewRegistry(newapi.New(nil))
+	service := account.NewService(store, registry, nil, nil, cfg.Schedule)
+	bm := &stubBrowserSessions{}
+	handler := NewWithBrowserSessions(cfg, store, authenticator, registry.All(), service, bm)
+
+	// 1. Capabilities endpoint returns authoritative matrix.
+	capsResp := doRequest(handler, http.MethodGet, "/api/v1/system/capabilities", "phase2-token", nil)
+	if capsResp.Code != http.StatusOK || !strings.Contains(capsResp.Body.String(), `"default_page_path":"/console"`) || !strings.Contains(capsResp.Body.String(), `"default_page_path":"/dashboard"`) {
+		t.Fatalf("unexpected capabilities response: %d %s", capsResp.Code, capsResp.Body.String())
+	}
+
+	// 2. Reject invalid capability matrix combination (newapi + token + login).
+	invalidCombo := []byte(`{
+		"name":"bad-combo",
+		"site_type":"newapi",
+		"base_url":"https://bad.example.test",
+		"enabled":true,
+		"auth_mode":"token",
+		"checkin_mode":"login",
+		"secrets":{"access_token":"tok"}
+	}`)
+	if res := doRequest(handler, http.MethodPost, "/api/v1/accounts", "phase2-token", invalidCombo); res.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid newapi+token+login combination, got %d %s", res.Code, res.Body.String())
+	}
+
+	// 3. Create valid account with tripartite secrets + config and verify configured_secrets & runtime_summary.
+	createBody := []byte(`{
+		"name":"tripartite",
+		"site_type":"newapi",
+		"base_url":"https://tri.example.test",
+		"enabled":true,
+		"auth_mode":"token",
+		"checkin_mode":"browser_action",
+		"secrets":{"access_token":"super-secret-value"},
+		"config":{
+			"user_id":"42",
+			"checkin":{"page_path":"/welfare"},
+			"verification":{"auto_verify":true,"success_selector":".done"},
+			"login_selectors":{"username":"#u","submit":"#s"}
+		}
+	}`)
+	created := doRequest(handler, http.MethodPost, "/api/v1/accounts", "phase2-token", createBody)
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create tripartite account failed: %d %s", created.Code, created.Body.String())
+	}
+	if strings.Contains(created.Body.String(), "super-secret-value") {
+		t.Fatalf("create response leaked plaintext secret: %s", created.Body.String())
+	}
+	var summary account.Summary
+	if err := json.Unmarshal(created.Body.Bytes(), &summary); err != nil {
+		t.Fatal(err)
+	}
+	if !summary.ConfiguredSecrets["access_token"] || summary.Config.UserID != "42" || !summary.Config.Verification.AutoVerify || summary.Config.LoginSelectors.Submit != "#s" {
+		t.Fatalf("unexpected tripartite summary: %+v", summary)
+	}
+
+	// Seed runtime state (ResidentState + BrowserCookies + non-browser UpstreamUserID).
+	if err := store.UpdateAccountRuntimeState(ctx, summary.ID, func(st *storage.AccountRuntimeState) {
+		st.ResidentState = json.RawMessage(`{"cookies":[{"name":"sid","value":"res","domain":"tri.example.test","path":"/"}]}`)
+		st.BrowserCookies = []provider.ChallengeCookie{{Name: "cf_clearance", Value: "cf1", Domain: ".tri.example.test", Path: "/"}}
+		st.UpstreamUserID = "9001"
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify runtime_summary reports browser session presence without leaking values.
+	listed := doRequest(handler, http.MethodGet, "/api/v1/accounts", "phase2-token", nil)
+	if listed.Code != http.StatusOK || !strings.Contains(listed.Body.String(), `"has_resident_state":true`) || !strings.Contains(listed.Body.String(), `"has_browser_cookies":true`) || !strings.Contains(listed.Body.String(), `"upstream_user_id":"9001"`) || strings.Contains(listed.Body.String(), "cf1") {
+		t.Fatalf("unexpected runtime_summary in list: %d %s", listed.Code, listed.Body.String())
+	}
+
+	// 4. DELETE /api/v1/browser/sessions/{id} clears ResidentState + BrowserCookies while preserving secrets & config.
+	reset := doRequest(handler, http.MethodDelete, fmt.Sprintf("/api/v1/browser/sessions/%d", summary.ID), "phase2-token", nil)
+	if reset.Code != http.StatusNoContent || len(bm.resetIDs) != 1 || bm.resetIDs[0] != summary.ID {
+		t.Fatalf("browser session reset failed: code=%d body=%s resetIDs=%v", reset.Code, reset.Body.String(), bm.resetIDs)
+	}
+	rt, _, err := store.GetAccountRuntimeState(ctx, summary.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rt.ResidentState) != 0 || len(rt.BrowserCookies) != 0 {
+		t.Fatalf("browser runtime state was not cleared: %+v", rt)
+	}
+	if rt.UpstreamUserID != "9001" {
+		t.Fatalf("non-browser runtime state was lost: %+v", rt)
+	}
+	sec, err := store.GetCredential(ctx, summary.ID, "access_token")
+	if err != nil || string(sec.Value) != "super-secret-value" {
+		t.Fatalf("auth_secrets lost after browser session reset: err=%v val=%q", err, string(sec.Value))
+	}
+	acctAfter, err := store.GetAccount(ctx, summary.ID)
+	if err != nil || acctAfter.Config.UserID != "42" || !acctAfter.Config.Verification.AutoVerify {
+		t.Fatalf("account_config lost after browser session reset: err=%v cfg=%+v", err, acctAfter.Config)
 	}
 }

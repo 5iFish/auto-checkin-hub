@@ -218,31 +218,65 @@ test("top navigation consolidates system configuration into three tabs", () => {
   assert.doesNotMatch(adminJS, /automation-panel|notify-panel/);
 });
 
-test("SPA settings restore, save and clear fields according to the selected mode", () => {
-  const browser = ["browser_token_storage_key", "browser_session_token_storage_key", "browser_user_storage_key", "browser_user_json_storage_key", "challenge_success_selector"];
-  const page = ["checkin_response_url", "checkin_response_success_key", "checkin_success_selector", "checkin_already_selector"];
-  const keys = [...browser, ...page];
-  const elements = Object.fromEntries(keys.map(key => [key, makeNode("input")]));
-  elements.auth_mode = { value: "token" };
-  elements.site_type = { value: "newapi" };
-  elements.checkin_mode = { value: "browser_action" };
-  const account = Object.fromEntries(keys.map(key => [key, `value-${key}`]));
-  const ctx = {
-    accountForm: { elements }, editingAccount: account,
-    FormData: class { get(key) { return elements[key]?.value; } },
-  };
-  const helpers = appJS.slice(appJS.indexOf("const browserFields ="), appJS.indexOf("function updateCheckInModeFields"));
-  vm.runInNewContext(helpers, ctx);
-  for (const key of keys) elements[key].value = ctx.advancedValue(account, key);
-  assert.deepEqual({ ...ctx.credentialsFromForm() }, account);
-  for (const key of keys) elements[key].value = "";
-  assert.deepEqual([...ctx.clearedPageCheckInFields()], keys);
-  elements.checkin_mode.value = "api";
-  assert.deepEqual([...ctx.clearedPageCheckInFields()], browser);
-  for (const key of keys) elements[key].value = account[key];
-  assert.deepEqual(Object.keys(ctx.credentialsFromForm()), browser);
-  account.checkin_selector_inherited = true;
-  assert.equal(ctx.advancedValue(account, "checkin_success_selector"), "");
+test("SPA settings restore, save and clear fields cleanly via structured config without legacy clear patches", () => {
+  const AccountEditor = require("./static/account-editor.js");
+  assert.doesNotMatch(appJS, /clear_page_checkin_fields|checkin_selector_inherited/);
+  const payload = AccountEditor.buildAccountPayload({
+    name: "demo",
+    site_type: "newapi",
+    base_url: "https://site.test",
+    enabled: true,
+    auth_mode: "token",
+    checkin_mode: "browser_action",
+    checkin_at: "09:00",
+    jitter_minutes: "10",
+    timezone: "Asia/Shanghai",
+    proxy_id: "0",
+    access_token: "secret-tok",
+    user_id: "42",
+    checkin_page_path: "/welfare",
+    verification_auto_verify: true,
+    verification_response_url: "/api/claim",
+    verification_response_success_key: "ok",
+    verification_success_selector: ".done",
+    verification_already_selector: ".already",
+    verification_challenge_success_selector: ".verified",
+    spa_local_token_key: "auth_token",
+    spa_session_token_key: "gy_tok",
+    spa_user_id_key: "uid",
+    spa_user_json_key: "auth_user",
+    login_username_selector: "#user",
+    login_password_selector: "#pass",
+    login_otp_selector: "#otp",
+    login_submit_selector: "#go",
+  });
+  assert.deepEqual(payload.secrets, { access_token: "secret-tok" });
+  assert.equal(payload.config.user_id, "42");
+  assert.equal(payload.config.checkin.page_path, "/welfare");
+  assert.equal(payload.config.verification.auto_verify, true);
+  assert.equal(payload.config.verification.response_url, "/api/claim");
+  assert.equal(payload.config.verification.success_selector, ".done");
+  assert.equal(payload.config.browser_spa.local_token_key, "auth_token");
+  assert.equal(payload.config.login_selectors.submit, "#go");
+  assert.equal("clear_page_checkin_fields" in payload, false);
+
+  const cleared = AccountEditor.buildAccountPayload({
+    name: "demo",
+    site_type: "newapi",
+    base_url: "https://site.test",
+    enabled: true,
+    auth_mode: "token",
+    checkin_mode: "api",
+    checkin_at: "09:00",
+    jitter_minutes: "10",
+    timezone: "Asia/Shanghai",
+    proxy_id: "0",
+    verification_auto_verify: false,
+  });
+  assert.deepEqual(cleared.secrets, {});
+  assert.equal(cleared.config.verification.auto_verify, false);
+  assert.equal(cleared.config.verification.response_url, "");
+  assert.equal(cleared.config.browser_spa.local_token_key, "");
 });
 
 test("account card grid is isolated from shared single-column resource lists", () => {

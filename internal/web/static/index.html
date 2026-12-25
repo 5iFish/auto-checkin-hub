@@ -8,6 +8,7 @@
   <link rel="icon" type="image/svg+xml" href="/brand-mark.svg">
   <link rel="stylesheet" href="/app.css">
   <script src="/account-format.js" defer></script>
+  <script src="/account-editor.js" defer></script>
   <script src="/dialogs.js" defer></script>
   <script src="/app.js" defer></script>
   <script src="/admin.js" defer></script>
@@ -147,8 +148,11 @@
       </div>
       <input name="id" type="hidden">
       <div class="dialog-body" id="account-dialog-body">
-        <section class="editor-section" aria-labelledby="account-site-heading">
-          <h3 id="account-site-heading">站点信息</h3>
+        <section class="editor-section" aria-labelledby="account-basic-heading">
+          <div class="dialog-section-heading">
+            <h3 id="account-basic-heading">基本信息与排程</h3>
+            <label class="checkbox-field"><input name="enabled" type="checkbox" checked><span>启用自动签到</span></label>
+          </div>
           <div class="editor-grid">
             <label class="field"><span>账号名称</span><input name="name" autofocus placeholder="用于区分不同账号" maxlength="100" required></label>
             <label class="field"><span>站点类型</span><select name="site_type"><option value="newapi">NewAPI</option><option value="sub2api">Sub2API（新 / 老版）</option></select></label>
@@ -157,6 +161,9 @@
               <button class="button button-secondary" id="probe-site" type="button">探测站点能力</button>
             </div>
             <p id="probe-message" class="form-message field-wide" role="status"></p>
+            <label class="field"><span>每日签到时间</span><input name="checkin_at" type="time" required></label>
+            <label class="field"><span>随机延迟上限（分钟）</span><input name="jitter_minutes" type="number" min="0" max="1440" required></label>
+            <label class="field"><span>IANA 时区</span><input name="timezone" type="text" placeholder="Asia/Shanghai" required></label>
             <details class="advanced-panel field-wide" id="site-options">
               <summary>专属代理</summary>
               <div class="editor-grid">
@@ -165,67 +172,76 @@
             </details>
           </div>
         </section>
+
         <section class="editor-section" aria-labelledby="account-auth-heading">
-          <h3 id="account-auth-heading">身份认证</h3>
+          <h3 id="account-auth-heading">认证方式与密钥</h3>
           <div class="editor-grid">
             <label class="field"><span>认证方式</span><select name="auth_mode"><option value="token">PAT / 访问令牌</option><option value="password">站点账号密码</option><option value="cookie">站点 Cookie</option><option value="oauth">第三方 OAuth 会话</option></select></label>
-            <label class="field auth-field" data-auth="token"><span>访问令牌 / PAT</span><input name="access_token" type="password" autocomplete="new-password"></label>
-            <label class="field auth-field" data-auth="token"><span>New-Api-User ID（可选）</span><input name="user_id" inputmode="numeric" pattern="[0-9]*"></label>
-            <label class="field auth-field" data-auth="password"><span>站点邮箱 / 用户名</span><input name="username" autocomplete="username"></label>
-            <label class="field auth-field" data-auth="password"><span>站点密码</span><input name="password" type="password" autocomplete="new-password"></label>
-            <label class="field auth-field" data-auth="cookie"><span>站点 Cookie</span><input name="cookie" type="password" autocomplete="new-password"></label>
-            <label class="field auth-field" data-auth="cookie"><span>new_api_refresh（可选）</span><input name="refresh_cookie" type="password" autocomplete="new-password"></label>
-            <label class="field auth-field" data-auth="oauth"><span>OAuth 服务商</span><select name="oauth_provider"><option value="github">GitHub</option><option value="linuxdo">LinuxDO</option></select></label>
-            <label class="field auth-field" data-auth="oauth"><span>第三方账号 / 邮箱</span><input name="oauth_username" autocomplete="username" placeholder="不填 Cookie 时必填"></label>
-            <label class="field auth-field" data-auth="oauth"><span>第三方密码</span><input name="oauth_password" type="password" autocomplete="new-password"></label>
-            <label class="field auth-field" data-auth="oauth"><span>第三方 2FA TOTP 密钥（可选）</span><input name="oauth_totp_secret" type="password" autocomplete="new-password"></label>
-            <label class="field auth-field field-wide" data-auth="oauth"><span>第三方 OAuth Cookie（可替代账号和密码）</span><input name="oauth_cookie" type="password" autocomplete="new-password"></label>
-            <label class="field sub2api-field" hidden><span>Refresh Token（可替代访问令牌）</span><input name="refresh_token" type="password" autocomplete="new-password"></label>
-            <details class="advanced-panel field-wide sub2api-field" hidden>
-              <summary>双重验证与自定义 API</summary>
-              <div class="editor-grid">
-                <label class="field sub2api-field"><span>TOTP 密钥（可选，用于自动 2FA）</span><input name="totp_secret" type="password" autocomplete="new-password"></label>
-                <label class="field sub2api-field"><span>2FA TOTP 码（可选，仅本次有效）</span><input name="totp_code" inputmode="numeric" pattern="[0-9]{6}" autocomplete="off"></label>
-                <label class="field sub2api-field"><span>自定义签到 API 路径（可选）</span><input name="checkin_path" placeholder="/api/v1/user/checkin"></label>
-              </div>
-            </details>
+            <label class="field user-id-field"><span>站点用户 ID（New-Api-User / SPA 注入，可选）</span><input name="user_id" inputmode="numeric" placeholder="可选，留空由站点接口自动识别"></label>
+
+            <label class="field secret-field" data-secret="access_token"><span>访问令牌 / PAT</span><input name="access_token" type="password" autocomplete="new-password"></label>
+            <label class="field secret-field" data-secret="refresh_token" hidden><span>Refresh Token（可替代访问令牌）</span><input name="refresh_token" type="password" autocomplete="new-password"></label>
+
+            <label class="field secret-field" data-secret="username" hidden><span>站点邮箱 / 用户名</span><input name="username" autocomplete="username"></label>
+            <label class="field secret-field" data-secret="password" hidden><span>站点密码</span><input name="password" type="password" autocomplete="new-password"></label>
+            <label class="field secret-field" data-secret="totp_secret" hidden><span>站点 2FA TOTP 密钥（可选）</span><input name="totp_secret" type="password" autocomplete="new-password"></label>
+
+            <label class="field secret-field" data-secret="cookie" hidden><span>站点 Cookie</span><input name="cookie" type="password" autocomplete="new-password"></label>
+            <label class="field secret-field" data-secret="refresh_cookie" hidden><span>new_api_refresh（可选；cookie 登录签到必填）</span><input name="refresh_cookie" type="password" autocomplete="new-password"></label>
+
+            <label class="field oauth-config-field" hidden><span>OAuth 服务商</span><select name="oauth_provider"><option value="github">GitHub</option><option value="linuxdo">LinuxDO</option></select></label>
+            <label class="field secret-field" data-secret="oauth_username" hidden><span>第三方账号 / 邮箱</span><input name="oauth_username" autocomplete="username" placeholder="不填 Cookie 时必填"></label>
+            <label class="field secret-field" data-secret="oauth_password" hidden><span>第三方密码</span><input name="oauth_password" type="password" autocomplete="new-password"></label>
+            <label class="field secret-field" data-secret="oauth_totp_secret" hidden><span>第三方 2FA TOTP 密钥（可选）</span><input name="oauth_totp_secret" type="password" autocomplete="new-password"></label>
+            <label class="field secret-field field-wide" data-secret="oauth_cookie" hidden><span>第三方 OAuth Cookie（可替代账号和密码）</span><input name="oauth_cookie" type="password" autocomplete="new-password"></label>
           </div>
-          <p class="security-note">凭证使用 AES-256-GCM 加密保存。编辑时留空保留原凭证。</p>
+          <p class="security-note">密钥使用 AES-256-GCM 加密保存，永不明文回显。编辑时留空保留原密钥，已配置项将在占位符中标注。</p>
         </section>
-        <section class="editor-section" aria-labelledby="account-plan-heading">
-          <div class="dialog-section-heading">
-            <h3 id="account-plan-heading">签到计划</h3>
-            <label class="checkbox-field"><input name="enabled" type="checkbox" checked><span>启用自动签到</span></label>
-          </div>
+
+        <section class="editor-section" aria-labelledby="account-checkin-heading">
+          <h3 id="account-checkin-heading">签到与过检配置</h3>
           <div class="editor-grid">
             <label class="field"><span>签到模式</span><select name="checkin_mode"><option value="api">标准接口签到</option><option value="login">登录即签到</option><option value="browser_action">页面签到（AI 自动识别）</option></select></label>
-            <label class="field"><span>每日签到时间</span><input name="checkin_at" type="time" required></label>
+            <label class="field custom-api-path-field" hidden><span>自定义签到 API 路径（可选）</span><input name="checkin_api_path" placeholder="/api/v1/user/checkin"></label>
             <label class="field field-wide page-checkin-field" hidden>
               <span>签到页面路径</span>
               <input name="checkin_page_path" placeholder="/console">
-              <small class="field-hint">填写站内路径，如 /console。大模型将识别并点击签到，结合响应、页面状态和额度增量判断结果。</small>
+              <small class="field-hint">填写站内路径（NewAPI 默认 /console，Sub2API 默认 /dashboard）。大模型将识别并点击签到，结合网络响应、DOM 状态与额度增量判定结果。</small>
             </label>
-            <label class="field"><span>随机延迟上限（分钟）</span><input name="jitter_minutes" type="number" min="0" max="1440" required></label>
-            <label class="field"><span>IANA 时区</span><input name="timezone" type="text" placeholder="Asia/Shanghai" required></label>
-            <details id="page-checkin-advanced" class="advanced-panel field-wide">
-              <summary>页面/SPA 适配（高级）</summary>
-              <div class="editor-grid advanced-grid">
-                <p class="field-hint field-wide">以下设置均可留空。浏览器存储只填写键名，请勿填入令牌或用户数据。</p>
-                <label class="field"><span>localStorage Token 键</span><input name="browser_token_storage_key" placeholder="例如 auth_token"></label>
-                <label class="field"><span>sessionStorage Token 键</span><input name="browser_session_token_storage_key" placeholder="例如 gy_tok"></label>
-                <label class="field"><span>用户 ID 存储键</span><input name="browser_user_storage_key" placeholder="例如 user_id"></label>
-                <label class="field"><span>用户 JSON 存储键</span><input name="browser_user_json_storage_key" placeholder="例如 auth_user"></label>
-                <label class="field field-wide"><span>过检成功选择器</span><input name="challenge_success_selector" placeholder="例如 [data-user-profile]"></label>
-              </div>
-              <div class="editor-grid advanced-grid page-checkin-field" hidden>
-                <h4 class="field-wide">页面签到结果判定</h4>
-                <label class="field"><span>成功响应 URL 或站内路径</span><input name="checkin_response_url" placeholder="/api/user/checkin"></label>
-                <label class="field"><span>成功响应 JSON 字段</span><input name="checkin_response_success_key" placeholder="success"></label>
-                <label class="field"><span>成功状态 CSS 选择器</span><input name="checkin_success_selector" placeholder="例如 [data-checked-in='true']"></label>
-                <label class="field"><span>已签到状态 CSS 选择器</span><input name="checkin_already_selector" placeholder="例如 .checked-in-badge"></label>
-              </div>
-            </details>
+            <label class="checkbox-field field-wide"><input name="verification_auto_verify" type="checkbox"><span>允许自动过检（遇到 WAF / Turnstile 挑战时启用视觉模型自动交互，关闭则转人工验证）</span></label>
           </div>
+        </section>
+
+        <section class="editor-section" aria-labelledby="account-advanced-heading">
+          <h3 id="account-advanced-heading">高级浏览器与选择器配置</h3>
+          <details id="account-advanced-config" class="advanced-panel">
+            <summary>页面验证、SPA 存储键与登录选择器（可选，明文读写，清空即删除）</summary>
+            <div class="editor-grid advanced-grid">
+              <h4 class="field-wide">过检与页面签到结果判定</h4>
+              <label class="field"><span>成功响应 URL 或站内路径</span><input name="verification_response_url" placeholder="/api/user/checkin"></label>
+              <label class="field"><span>成功响应 JSON 字段</span><input name="verification_response_success_key" placeholder="success"></label>
+              <label class="field"><span>签到成功 CSS 选择器</span><input name="verification_success_selector" placeholder="例如 [data-checked-in='true']"></label>
+              <label class="field"><span>今日已签 CSS 选择器</span><input name="verification_already_selector" placeholder="例如 .checked-in-badge"></label>
+              <label class="field"><span>挑战元素 CSS 选择器</span><input name="verification_challenge_selector" placeholder="例如 .cf-turnstile"></label>
+              <label class="field"><span>过检成功 CSS 选择器</span><input name="verification_challenge_success_selector" placeholder="例如 [data-user-profile]"></label>
+              <label class="field field-wide"><span>挑战 Token 输入选择器</span><input name="verification_challenge_token_selector" placeholder="默认 input[name=&quot;cf-turnstile-response&quot;]"></label>
+            </div>
+            <div class="editor-grid advanced-grid">
+              <h4 class="field-wide">SPA 浏览器存储键名注入</h4>
+              <p class="field-hint field-wide">仅填写 localStorage / sessionStorage 键名，请勿填入真实令牌或用户数据。</p>
+              <label class="field"><span>localStorage Token 键</span><input name="spa_local_token_key" placeholder="例如 auth_token"></label>
+              <label class="field"><span>sessionStorage Token 键</span><input name="spa_session_token_key" placeholder="例如 gy_tok"></label>
+              <label class="field"><span>用户 ID 存储键</span><input name="spa_user_id_key" placeholder="例如 user_id"></label>
+              <label class="field"><span>用户 JSON 存储键</span><input name="spa_user_json_key" placeholder="例如 auth_user"></label>
+            </div>
+            <div class="editor-grid advanced-grid">
+              <h4 class="field-wide">站点登录表单选择器</h4>
+              <label class="field"><span>用户名输入框选择器</span><input name="login_username_selector" placeholder="例如 input[name='username']"></label>
+              <label class="field"><span>密码输入框选择器</span><input name="login_password_selector" placeholder="例如 input[type='password']"></label>
+              <label class="field"><span>OTP 验证码输入框选择器</span><input name="login_otp_selector" placeholder="例如 input[name='otp']"></label>
+              <label class="field"><span>登录提交按钮选择器</span><input name="login_submit_selector" placeholder="例如 button[type='submit']"></label>
+            </div>
+          </details>
         </section>
       </div>
       <div class="dialog-footer">

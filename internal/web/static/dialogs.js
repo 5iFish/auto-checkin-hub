@@ -115,18 +115,19 @@ const consoleDialogs = (() => {
   }
 
   function saveError(form, message) {
-    const fields = {
-      timezone: '请输入有效的 IANA 时区，例如 Asia/Shanghai',
-      checkin_page_path: '请填写以 / 开头的站内路径',
-      checkin_response_url: '请使用与站点同源的地址或站内路径',
-      checkin_response_success_key: '字段名不能包含空格，请检查长度',
-      checkin_path: '请填写有效的站内路径',
-      proxy_id: '请选择有效的代理',
-    };
-    const key = Object.keys(fields).find(name => message.includes(name));
-    const input = key && form.elements.namedItem(key);
+    const fieldRules = [
+      { match: 'timezone', name: 'timezone', hint: '请输入有效的 IANA 时区，例如 Asia/Shanghai' },
+      { match: 'config.user_id', name: 'user_id', hint: '请填写有效的站点用户 ID（NewAPI 需为正整数）' },
+      { match: 'config.checkin.page_path', name: 'checkin_page_path', hint: '请填写以 / 开头的站内路径' },
+      { match: 'config.checkin.api_path', name: 'checkin_api_path', hint: '请填写有效的站内 API 路径' },
+      { match: 'config.verification.response_url', name: 'verification_response_url', hint: '请使用与站点同源的地址或站内路径' },
+      { match: 'config.verification.response_success_key', name: 'verification_response_success_key', hint: '字段名不能包含空格，请检查长度' },
+      { match: 'proxy_id', name: 'proxy_id', hint: '请选择有效的代理' },
+    ];
+    const rule = fieldRules.find(item => message.includes(item.match));
+    const input = rule && form.elements.namedItem(rule.name);
     if (input && !input.closest('[hidden]')) {
-      fieldError(input, fields[key]);
+      fieldError(input, rule.hint);
       reveal(input);
       return;
     }

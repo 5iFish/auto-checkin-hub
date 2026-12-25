@@ -12,6 +12,7 @@
   const accountForm = document.querySelector("#account-form");
   const historyDialog = document.querySelector("#history-dialog");
   let schedule = { checkin_at: "09:00", jitter_minutes: 10, timezone: "Asia/Shanghai" };
+  let accountCapabilities = typeof AccountEditor !== "undefined" ? AccountEditor.DEFAULT_ACCOUNT_CAPABILITIES : { sites: {} };
   let proxies = [];
   let editingAccount = null;
   let statsWindow = "7d";
@@ -1612,6 +1613,9 @@
       const [settings, system, preferences, evidencePreferences] = await Promise.all([api("/api/v1/settings"), api("/api/v1/system/info"), api("/api/v1/preferences"), api("/api/v1/evidence-preferences")]);
       if (epoch !== authEpoch || token !== sessionToken()) return;
       schedule = settings;
+      if (system?.account_capabilities?.sites) {
+        accountCapabilities = system.account_capabilities;
+      }
       refreshIntervalSeconds = applyRefreshIntervalControl(Number(preferences.auto_refresh_seconds || 0));
       resetDashboardRefreshTimer();
       const auditToggle = document.querySelector("#retain-audit-screenshots");
@@ -1676,58 +1680,94 @@
     return api("/api/v1/evidence-preferences", { method: "PUT", body: JSON.stringify({ retain_redacted_screenshots: document.querySelector("#retain-audit-screenshots").checked, ...patch }) });
   }
 
-  function defaultPageCheckInPath(siteType) {
-    return siteType === "sub2api" ? "/dashboard" : "/console";
+  const secretBasePlaceholders = {
+    access_token: "",
+    refresh_token: "",
+    username: "",
+    password: "",
+    totp_secret: "",
+    cookie: "",
+    refresh_cookie: "",
+    oauth_username: "不填 Cookie 时必填",
+    oauth_password: "",
+    oauth_totp_secret: "",
+    oauth_cookie: "",
+  };
+
+  function collectAccountFormFields() {
+    const f = accountForm.elements;
+    return {
+      name: f.name.value,
+      site_type: f.site_type.value,
+      base_url: f.base_url.value,
+      enabled: f.enabled.checked,
+      auth_mode: f.auth_mode.value,
+      checkin_mode: f.checkin_mode.value,
+      checkin_at: f.checkin_at.value,
+      jitter_minutes: f.jitter_minutes.value,
+      timezone: f.timezone.value,
+      proxy_id: f.proxy_id.value,
+      user_id: f.user_id.value,
+      oauth_provider: f.oauth_provider.value,
+      access_token: f.access_token.value,
+      refresh_token: f.refresh_token.value,
+      username: f.username.value,
+      password: f.password.value,
+      totp_secret: f.totp_secret.value,
+      cookie: f.cookie.value,
+      refresh_cookie: f.refresh_cookie.value,
+      oauth_username: f.oauth_username.value,
+      oauth_password: f.oauth_password.value,
+      oauth_totp_secret: f.oauth_totp_secret.value,
+      oauth_cookie: f.oauth_cookie.value,
+      checkin_api_path: f.checkin_api_path.value,
+      checkin_page_path: f.checkin_page_path.value,
+      verification_auto_verify: f.verification_auto_verify.checked,
+      verification_response_url: f.verification_response_url.value,
+      verification_response_success_key: f.verification_response_success_key.value,
+      verification_success_selector: f.verification_success_selector.value,
+      verification_already_selector: f.verification_already_selector.value,
+      verification_challenge_selector: f.verification_challenge_selector.value,
+      verification_challenge_success_selector: f.verification_challenge_success_selector.value,
+      verification_challenge_token_selector: f.verification_challenge_token_selector.value,
+      spa_local_token_key: f.spa_local_token_key.value,
+      spa_session_token_key: f.spa_session_token_key.value,
+      spa_user_id_key: f.spa_user_id_key.value,
+      spa_user_json_key: f.spa_user_json_key.value,
+      login_username_selector: f.login_username_selector.value,
+      login_password_selector: f.login_password_selector.value,
+      login_otp_selector: f.login_otp_selector.value,
+      login_submit_selector: f.login_submit_selector.value,
+    };
   }
 
-  const browserFields = ["browser_token_storage_key", "browser_session_token_storage_key", "browser_user_storage_key", "browser_user_json_storage_key", "challenge_success_selector"];
-  const checkInFields = ["checkin_response_url", "checkin_response_success_key", "checkin_success_selector", "checkin_already_selector"];
-
-  function advancedFields() {
-    return accountForm.elements.checkin_mode.value === "browser_action" ? [...browserFields, ...checkInFields] : browserFields;
-  }
-
-  function advancedValue(account, key) {
-    if (key === "checkin_success_selector" && account?.checkin_selector_inherited) return "";
-    return account?.[key] || "";
-  }
-
-  function credentialsFromForm() {
-    const mode = accountForm.elements.auth_mode.value;
-    const checkInMode = accountForm.elements.checkin_mode.value;
-    const values = new FormData(accountForm);
-    const credentials = {};
-    const add = (key) => { const value = String(values.get(key) || "").trim(); if (value) credentials[key] = value; };
-    if (mode === "token") { add("access_token"); add("user_id"); }
-    if (mode === "password") { add("username"); add("password"); }
-    if (mode === "cookie") { add("cookie"); add("refresh_cookie"); }
-    if (mode === "oauth") {
-      add("oauth_provider");
-      add("oauth_username");
-      add("oauth_password");
-      add("oauth_totp_secret");
-      add("oauth_cookie");
+  function syncCheckInModeOptions() {
+    const f = accountForm.elements;
+    const siteType = f.site_type.value;
+    const authMode = f.auth_mode.value;
+    const allowed = AccountEditor.allowedCheckInModes(accountCapabilities, siteType, authMode);
+    for (const option of Array.from(f.checkin_mode.options || [])) {
+      option.disabled = !allowed.includes(option.value);
     }
-    if (accountForm.elements.site_type.value === "sub2api") {
-      for (const key of ["refresh_token", "totp_secret", "totp_code", "checkin_path"]) add(key);
+    const resolved = AccountEditor.resolveCheckInMode(accountCapabilities, siteType, authMode, f.checkin_mode.value);
+    if (f.checkin_mode.value !== resolved) {
+      f.checkin_mode.value = resolved;
     }
-    if (checkInMode === "browser_action") add("checkin_page_path");
-    advancedFields().forEach(add);
-    return credentials;
-  }
-
-  function clearedPageCheckInFields() {
-    if (!editingAccount) return [];
-    const values = new FormData(accountForm);
-    return advancedFields().filter((key) => advancedValue(editingAccount, key) && !String(values.get(key) || "").trim());
   }
 
   function updateCheckInModeFields() {
-    const isPage = accountForm.elements.checkin_mode.value === "browser_action";
-    const siteType = accountForm.elements.site_type.value;
-    const defaultPath = defaultPageCheckInPath(siteType);
+    syncCheckInModeOptions();
+    const f = accountForm.elements;
+    const siteType = f.site_type.value;
+    const siteCap = AccountEditor.getSiteCapabilities(accountCapabilities, siteType);
+    const checkInMode = f.checkin_mode.value;
+    const isPage = checkInMode === "browser_action";
+    const defaultPath = AccountEditor.defaultPagePath(accountCapabilities, siteType);
     accountForm.querySelectorAll(".page-checkin-field").forEach((node) => { node.hidden = !isPage; });
-    const pathInput = accountForm.elements.checkin_page_path;
+    accountForm.querySelectorAll(".custom-api-path-field").forEach((node) => {
+      node.hidden = !(siteCap.supports_custom_api_path && checkInMode === "api");
+    });
+    const pathInput = f.checkin_page_path;
     if (pathInput) {
       pathInput.placeholder = defaultPath;
       pathInput.required = isPage;
@@ -1739,26 +1779,55 @@
   }
 
   function updateAuthFields() {
-    const fields = accountForm.elements;
-    const mode = fields.auth_mode.value;
+    const f = accountForm.elements;
+    const siteType = f.site_type.value;
+    const mode = f.auth_mode.value;
+    const siteCap = AccountEditor.getSiteCapabilities(accountCapabilities, siteType);
+    const authSpec = AccountEditor.getAuthModeCapabilities(accountCapabilities, siteType, mode);
+    const visibleSecrets = new Set(authSpec.secret_fields || []);
+    const configured = editingAccount?.configured_secrets || {};
     const newAuth = !editingAccount;
-    const sub = fields.site_type.value === "sub2api";
-    accountForm.querySelectorAll(".auth-field").forEach(field => { field.hidden = field.dataset.auth !== mode; });
-    fields.access_token.required = newAuth && mode === "token" && !(sub && fields.refresh_token.value.trim());
-    fields.username.required = fields.password.required = newAuth && mode === "password";
-    fields.cookie.required = newAuth && mode === "cookie" && !fields.refresh_cookie.value.trim();
-    fields.oauth_username.required = fields.oauth_password.required = newAuth && mode === "oauth" && !fields.oauth_cookie.value.trim();
-    for (const input of accountForm.querySelectorAll(".auth-field [aria-invalid]")) {
-      if (input.closest("[hidden]") || !input.required && !input.value) consoleDialogs.clearError(input);
+
+    accountForm.querySelectorAll(".secret-field").forEach((field) => {
+      const key = field.dataset.secret;
+      field.hidden = !visibleSecrets.has(key);
+      const input = f[key];
+      if (input) {
+        input.placeholder = AccountEditor.secretPlaceholder(key, configured, secretBasePlaceholders[key] || "");
+      }
+    });
+    accountForm.querySelectorAll(".oauth-config-field").forEach((field) => {
+      field.hidden = mode !== "oauth";
+    });
+    const showUserID = AccountEditor.shouldShowUserID(accountCapabilities, siteType, {
+      user_id_key: f.spa_user_id_key?.value,
+      user_json_key: f.spa_user_json_key?.value,
+    });
+    accountForm.querySelectorAll(".user-id-field").forEach((field) => { field.hidden = !showUserID; });
+    if (f.user_id) {
+      if (siteCap.supports_user_id) {
+        f.user_id.setAttribute("pattern", "[0-9]*");
+      } else {
+        f.user_id.removeAttribute("pattern");
+      }
     }
+
+    syncCheckInModeOptions();
+    const checkInMode = f.checkin_mode.value;
+    f.access_token.required = newAuth && mode === "token" && !(siteCap.supports_refresh_token && f.refresh_token.value.trim());
+    f.username.required = f.password.required = newAuth && mode === "password";
+    f.cookie.required = newAuth && mode === "cookie" && !(visibleSecrets.has("refresh_cookie") && f.refresh_cookie.value.trim());
+    f.refresh_cookie.required = newAuth && siteType === "newapi" && mode === "cookie" && checkInMode === "login";
+    f.oauth_username.required = f.oauth_password.required = newAuth && mode === "oauth" && !f.oauth_cookie.value.trim();
+
+    for (const input of accountForm.querySelectorAll(".secret-field [aria-invalid], .user-id-field [aria-invalid]")) {
+      if (input.closest("[hidden]") || (!input.required && !input.value)) consoleDialogs.clearError(input);
+    }
+    updateCheckInModeFields();
   }
 
   function updateSiteFields() {
-    const sub2api = accountForm.elements.site_type.value === "sub2api";
-    accountForm.querySelectorAll(".sub2api-field").forEach((field) => { field.hidden = !sub2api; });
-    accountForm.elements.checkin_mode.querySelector('[value="browser_action"]').disabled = false;
     updateAuthFields();
-    updateCheckInModeFields();
   }
 
   function populateProxyOptions(selected) {
@@ -1783,34 +1852,51 @@
   function showAccountEditor(account = null) {
     editingAccount = account;
     accountForm.reset();
-    accountForm.elements.id.value = account?.id || "";
-    accountForm.elements.name.value = account?.name || "";
-    accountForm.elements.site_type.value = account?.site_type || "newapi";
-    accountForm.elements.base_url.value = account?.base_url || "";
-    accountForm.elements.auth_mode.value = account?.auth_mode || "token";
-    accountForm.elements.checkin_mode.value = account?.checkin_mode || "api";
-    accountForm.elements.checkin_at.value = account?.checkin_at || schedule.checkin_at;
-    accountForm.elements.jitter_minutes.value = account?.jitter_minutes ?? schedule.jitter_minutes;
-    accountForm.elements.timezone.value = account?.timezone || schedule.timezone;
-    accountForm.elements.enabled.checked = account?.enabled ?? true;
-    accountForm.elements.oauth_provider.value = account?.oauth_provider || "github";
-    const pagePathInput = accountForm.elements.checkin_page_path;
-    if (pagePathInput) {
-      pagePathInput.value = account?.checkin_page_path || "";
-      pagePathInput.dataset.autoDefault = account?.checkin_page_path ? "false" : "true";
+    const f = accountForm.elements;
+    const cfg = AccountEditor.normalizeAccountConfig(account?.config);
+    f.id.value = account?.id || "";
+    f.name.value = account?.name || "";
+    f.site_type.value = account?.site_type || "newapi";
+    f.base_url.value = account?.base_url || "";
+    f.auth_mode.value = account?.auth_mode || "token";
+    f.checkin_mode.value = account?.checkin_mode || "api";
+    f.checkin_at.value = account?.checkin_at || schedule.checkin_at;
+    f.jitter_minutes.value = account?.jitter_minutes ?? schedule.jitter_minutes;
+    f.timezone.value = account?.timezone || schedule.timezone;
+    f.enabled.checked = account?.enabled ?? true;
+
+    f.user_id.value = cfg.user_id;
+    f.oauth_provider.value = cfg.oauth_provider || "github";
+    f.checkin_api_path.value = cfg.checkin.api_path;
+    if (f.checkin_page_path) {
+      f.checkin_page_path.value = cfg.checkin.page_path;
+      f.checkin_page_path.dataset.autoDefault = cfg.checkin.page_path ? "false" : "true";
     }
-    for (const key of [...browserFields, ...checkInFields]) {
-      if (accountForm.elements[key]) accountForm.elements[key].value = advancedValue(account, key);
-    }
-    const advDetails = document.querySelector("#page-checkin-advanced");
-    if (advDetails) advDetails.open = advancedFields().some((key) => advancedValue(account, key));
+    f.verification_auto_verify.checked = cfg.verification.auto_verify;
+    f.verification_response_url.value = cfg.verification.response_url;
+    f.verification_response_success_key.value = cfg.verification.response_success_key;
+    f.verification_success_selector.value = cfg.verification.success_selector;
+    f.verification_already_selector.value = cfg.verification.already_selector;
+    f.verification_challenge_selector.value = cfg.verification.challenge_selector;
+    f.verification_challenge_success_selector.value = cfg.verification.challenge_success_selector;
+    f.verification_challenge_token_selector.value = cfg.verification.challenge_token_selector;
+    f.spa_local_token_key.value = cfg.browser_spa.local_token_key;
+    f.spa_session_token_key.value = cfg.browser_spa.session_token_key;
+    f.spa_user_id_key.value = cfg.browser_spa.user_id_key;
+    f.spa_user_json_key.value = cfg.browser_spa.user_json_key;
+    f.login_username_selector.value = cfg.login_selectors.username;
+    f.login_password_selector.value = cfg.login_selectors.password;
+    f.login_otp_selector.value = cfg.login_selectors.otp;
+    f.login_submit_selector.value = cfg.login_selectors.submit;
+
+    const advDetails = document.querySelector("#account-advanced-config");
+    if (advDetails) advDetails.open = AccountEditor.hasAdvancedAccountConfig(cfg);
     document.querySelector("#account-editor-title").textContent = account ? "编辑签到账号" : "添加签到账号";
     document.querySelector("#account-form-message").textContent = "";
     document.querySelector("#probe-message").textContent = "";
     populateProxyOptions(account?.proxy_id || 0);
     updateSiteFields();
     accountForm.querySelector('#site-options').open = Boolean(account?.proxy_id);
-    accountForm.querySelector('details.sub2api-field').open = false;
     consoleDialogs.open(accountDialog);
   }
 
@@ -1971,27 +2057,20 @@
   });
 
   accountForm.elements.site_type.addEventListener("change", updateSiteFields);
-  accountForm.elements.checkin_mode.addEventListener("change", updateCheckInModeFields);
+  accountForm.elements.checkin_mode.addEventListener("change", () => {
+    updateAuthFields();
+  });
   accountForm.elements.checkin_page_path?.addEventListener("input", (event) => {
     event.target.dataset.autoDefault = "false";
   });
   accountForm.elements.auth_mode.addEventListener("change", updateAuthFields);
-  for (const key of ["refresh_token", "refresh_cookie", "oauth_cookie"]) {
-    accountForm.elements[key].addEventListener("input", updateAuthFields);
+  for (const key of ["refresh_token", "refresh_cookie", "oauth_cookie", "spa_user_id_key", "spa_user_json_key"]) {
+    accountForm.elements[key]?.addEventListener("input", updateAuthFields);
   }
   accountForm.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const values = new FormData(accountForm);
-    const id = values.get("id");
-    const payload = {
-      name: values.get("name"), site_type: values.get("site_type"), base_url: values.get("base_url"),
-      enabled: accountForm.elements.enabled.checked, auth_mode: values.get("auth_mode"), checkin_mode: values.get("checkin_mode"),
-      checkin_at: values.get("checkin_at"), jitter_minutes: Number(values.get("jitter_minutes")), timezone: values.get("timezone"),
-      proxy_id: Number(values.get("proxy_id") || 0),
-      credentials: credentialsFromForm(),
-    };
-    const cleared = clearedPageCheckInFields();
-    if (id && cleared.length) payload.clear_page_checkin_fields = cleared;
+    const id = accountForm.elements.id.value;
+    const payload = AccountEditor.buildAccountPayload(collectAccountFormFields(), accountCapabilities);
     const epoch = authEpoch;
     const token = sessionToken();
     const current = consoleDialogs.busy(accountForm, true);

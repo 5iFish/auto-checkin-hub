@@ -129,6 +129,7 @@ func newWithBrowserSessions(cfg config.Config, store *storage.Store, authenticat
 	mux.Handle("GET /api/v1/evidence-preferences", s.requireAuth(http.HandlerFunc(s.getEvidencePreferences)))
 	mux.Handle("PUT /api/v1/evidence-preferences", s.requireAuth(http.HandlerFunc(s.putEvidencePreferences)))
 	mux.Handle("GET /api/v1/system/info", s.requireAuth(http.HandlerFunc(s.systemInfo)))
+	mux.Handle("GET /api/v1/system/capabilities", s.requireAuth(http.HandlerFunc(s.systemCapabilities)))
 	mux.Handle("GET /api/v1/browser/sessions", s.requireAuth(http.HandlerFunc(s.browserSessionStatus)))
 	mux.Handle("DELETE /api/v1/browser/sessions/{id}", s.requireAuth(http.HandlerFunc(s.resetBrowserSession)))
 	mux.Handle("POST /api/v1/browser/sessions/{id}/ticket", s.requireAuth(http.HandlerFunc(s.createBrowserTakeoverTicket)))
@@ -170,7 +171,7 @@ func newWithBrowserSessions(cfg config.Config, store *storage.Store, authenticat
 func (s *Server) apiFallback(w http.ResponseWriter, r *http.Request) {
 	allowed := ""
 	switch r.URL.Path {
-	case "/api/v1/health", "/api/v1/settings", "/api/v1/system/info", "/api/v1/accounts", "/api/v1/jobs", "/api/v1/usage/summary":
+	case "/api/v1/health", "/api/v1/settings", "/api/v1/system/info", "/api/v1/system/capabilities", "/api/v1/accounts", "/api/v1/jobs", "/api/v1/usage/summary":
 		allowed = http.MethodGet
 	case "/api/v1/auth/login", "/api/v1/checkin/run-all", "/api/v1/providers/probe", "/api/v1/usage/summary/refresh":
 		allowed = http.MethodPost
@@ -305,6 +306,12 @@ func (s *Server) resetBrowserSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "persistent browser reset failed")
 		return
 	}
+	if s.store != nil {
+		if err := s.store.ClearAccountBrowserRuntimeState(r.Context(), id); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to clear browser runtime state")
+			return
+		}
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -438,10 +445,11 @@ func (s *Server) systemInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	diag := s.agentBrowserDiagnostic(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":       s.version,
-		"providers":     types,
-		"capabilities":  caps,
-		"agent_browser": diag,
+		"version":              s.version,
+		"providers":            types,
+		"capabilities":         caps,
+		"account_capabilities": account.Capabilities(),
+		"agent_browser":        diag,
 		"evidence": map[string]int{
 			"challenge_trace_retention_days": s.config.Evidence.ChallengeTraceRetentionDays,
 			"challenge_trace_max_rows":       s.config.Evidence.ChallengeTraceMaxRows,
@@ -452,6 +460,10 @@ func (s *Server) systemInfo(w http.ResponseWriter, r *http.Request) {
 			"screenshots_enabled": s.screenshotsEnabled(r.Context()),
 		},
 	})
+}
+
+func (s *Server) systemCapabilities(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, account.Capabilities())
 }
 func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
 	if s.accounts == nil {

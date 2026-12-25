@@ -79,7 +79,7 @@ func TestPageCheckInAccountAPIAndDiagnostics(t *testing.T) {
 		t.Fatal("missing configured screenshot default")
 	}
 
-	// 2. Create NewAPI page check-in account with ONLY checkin_page_path (minimal config).
+	// 2. Create NewAPI page check-in account with ONLY config.checkin.page_path (minimal config).
 	createBody := []byte(fmt.Sprintf(`{
 		"name":"page-newapi",
 		"site_type":"newapi",
@@ -90,7 +90,8 @@ func TestPageCheckInAccountAPIAndDiagnostics(t *testing.T) {
 		"checkin_at":"09:00",
 		"jitter_minutes":5,
 		"timezone":"Asia/Shanghai",
-		"credentials":{"access_token":"secret-token","checkin_page_path":"/welfare"}
+		"secrets":{"access_token":"secret-token"},
+		"config":{"checkin":{"page_path":"/welfare"}}
 	}`, site.URL))
 	created := doRequest(handler, http.MethodPost, "/api/v1/accounts", login.Token, createBody)
 	if created.Code != http.StatusCreated {
@@ -99,13 +100,13 @@ func TestPageCheckInAccountAPIAndDiagnostics(t *testing.T) {
 	var acc struct{ ID int64 }
 	_ = json.Unmarshal(created.Body.Bytes(), &acc)
 
-	// 3. List accounts returns non-secret checkin_page_path while omitting secrets.
+	// 3. List accounts returns structured config.checkin.page_path and configured_secrets while omitting secrets.
 	listed := doRequest(handler, http.MethodGet, "/api/v1/accounts", login.Token, nil)
-	if listed.Code != http.StatusOK || !strings.Contains(listed.Body.String(), `"/welfare"`) || strings.Contains(listed.Body.String(), "secret-token") {
+	if listed.Code != http.StatusOK || !strings.Contains(listed.Body.String(), `"/welfare"`) || !strings.Contains(listed.Body.String(), `"access_token":true`) || strings.Contains(listed.Body.String(), "secret-token") {
 		t.Fatalf("unexpected account list: %d %s", listed.Code, listed.Body.String())
 	}
 
-	// 4. Update with optional advanced fields, then clear them without losing secret token or custom path.
+	// 4. Update with optional advanced fields, then clear them directly via config without losing secret token or custom path.
 	updateBody := []byte(fmt.Sprintf(`{
 		"name":"page-newapi",
 		"site_type":"newapi",
@@ -116,16 +117,22 @@ func TestPageCheckInAccountAPIAndDiagnostics(t *testing.T) {
 		"checkin_at":"09:00",
 		"jitter_minutes":5,
 		"timezone":"Asia/Shanghai",
-		"credentials":{
-			"checkin_response_url":"/api/welfare/claim",
-			"checkin_response_success_key":"ok",
-			"challenge_success_selector":".verified",
-			"checkin_success_selector":".done",
-			"checkin_already_selector":".already",
-			"browser_token_storage_key":"auth_token",
-			"browser_session_token_storage_key":"gy_tok",
-			"browser_user_storage_key":"user_id",
-			"browser_user_json_storage_key":"auth_user"
+		"config":{
+			"checkin":{"page_path":"/welfare"},
+			"verification":{
+				"auto_verify":true,
+				"response_url":"/api/welfare/claim",
+				"response_success_key":"ok",
+				"challenge_success_selector":".verified",
+				"success_selector":".done",
+				"already_selector":".already"
+			},
+			"browser_spa":{
+				"local_token_key":"auth_token",
+				"session_token_key":"gy_tok",
+				"user_id_key":"user_id",
+				"user_json_key":"auth_user"
+			}
 		}
 	}`, site.URL))
 	updated := doRequest(handler, http.MethodPut, fmt.Sprintf("/api/v1/accounts/%d", acc.ID), login.Token, updateBody)
@@ -133,7 +140,7 @@ func TestPageCheckInAccountAPIAndDiagnostics(t *testing.T) {
 		t.Fatalf("update with advanced fields failed: %d %s", updated.Code, updated.Body.String())
 	}
 	listed2 := doRequest(handler, http.MethodGet, "/api/v1/accounts", login.Token, nil)
-	for _, want := range []string{`"/welfare"`, `"/api/welfare/claim"`, `"ok"`, `"challenge_success_selector":".verified"`, `".done"`, `".already"`, `"auth_token"`, `"gy_tok"`, `"user_id"`, `"auth_user"`} {
+	for _, want := range []string{`"/welfare"`, `"auto_verify":true`, `"/api/welfare/claim"`, `"ok"`, `"challenge_success_selector":".verified"`, `"success_selector":".done"`, `".already"`, `"auth_token"`, `"gy_tok"`, `"user_id"`, `"auth_user"`} {
 		if !strings.Contains(listed2.Body.String(), want) {
 			t.Fatalf("expected %s in account summary: %s", want, listed2.Body.String())
 		}
@@ -149,18 +156,25 @@ func TestPageCheckInAccountAPIAndDiagnostics(t *testing.T) {
 		"checkin_at":"09:00",
 		"jitter_minutes":5,
 		"timezone":"Asia/Shanghai",
-		"clear_page_checkin_fields":["challenge_success_selector","checkin_response_url","checkin_already_selector","browser_token_storage_key","browser_session_token_storage_key","browser_user_storage_key","browser_user_json_storage_key"]
+		"config":{
+			"checkin":{"page_path":"/welfare"},
+			"verification":{
+				"auto_verify":false,
+				"success_selector":".done"
+			},
+			"browser_spa":{}
+		}
 	}`, site.URL))
 	cleared := doRequest(handler, http.MethodPut, fmt.Sprintf("/api/v1/accounts/%d", acc.ID), login.Token, clearBody)
 	if cleared.Code != http.StatusOK {
 		t.Fatalf("clear optional fields failed: %d %s", cleared.Code, cleared.Body.String())
 	}
 	listed3 := doRequest(handler, http.MethodGet, "/api/v1/accounts", login.Token, nil)
-	if strings.Contains(listed3.Body.String(), "/api/welfare/claim") || strings.Contains(listed3.Body.String(), ".already") || strings.Contains(listed3.Body.String(), `"browser_token_storage_key"`) || strings.Contains(listed3.Body.String(), `"browser_session_token_storage_key"`) || strings.Contains(listed3.Body.String(), `"browser_user_storage_key"`) || strings.Contains(listed3.Body.String(), `"browser_user_json_storage_key"`) || !strings.Contains(listed3.Body.String(), `"/welfare"`) {
+	if strings.Contains(listed3.Body.String(), "/api/welfare/claim") || strings.Contains(listed3.Body.String(), ".already") || strings.Contains(listed3.Body.String(), `"local_token_key"`) || strings.Contains(listed3.Body.String(), `"session_token_key"`) || strings.Contains(listed3.Body.String(), `"user_id_key"`) || strings.Contains(listed3.Body.String(), `"user_json_key"`) || !strings.Contains(listed3.Body.String(), `"/welfare"`) {
 		t.Fatalf("expected cleared fields removed while keeping /welfare: %s", listed3.Body.String())
 	}
-	if strings.Contains(listed3.Body.String(), ".verified") || !strings.Contains(listed3.Body.String(), `"checkin_success_selector":".done"`) {
-		t.Fatal("clearing the challenge selector must preserve the explicit check-in selector")
+	if strings.Contains(listed3.Body.String(), ".verified") || strings.Contains(listed3.Body.String(), `"auto_verify":true`) || !strings.Contains(listed3.Body.String(), `"success_selector":".done"`) {
+		t.Fatalf("clearing challenge selector and auto_verify must preserve explicit check-in selector: %s", listed3.Body.String())
 	}
 	// Secret token must still be preserved!
 	tok, err := store.GetCredential(context.Background(), acc.ID, "access_token")

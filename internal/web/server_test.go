@@ -166,7 +166,7 @@ func TestScheduleSettingsDefaultPreservesIndividualAccountsAndExplicitApplyOverw
 	custom, err := service.Create(context.Background(), account.Input{
 		Name: "custom-acct", SiteType: provider.SiteNewAPI, BaseURL: "https://custom.example",
 		AuthMode: "token", CheckInMode: "api", CheckInAt: "11:45", JitterMinutes: 3, Timezone: "UTC",
-		Credentials: map[string]string{"access_token": "tok"},
+		Secrets: map[string]string{"access_token": "tok"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -189,7 +189,7 @@ func TestScheduleSettingsDefaultPreservesIndividualAccountsAndExplicitApplyOverw
 	inherited, err := service.Create(context.Background(), account.Input{
 		Name: "inherited-acct", SiteType: provider.SiteNewAPI, BaseURL: "https://inherited.example",
 		AuthMode: "token", CheckInMode: "api",
-		Credentials: map[string]string{"access_token": "tok"},
+		Secrets: map[string]string{"access_token": "tok"},
 	})
 	if err != nil {
 		t.Fatal(err)

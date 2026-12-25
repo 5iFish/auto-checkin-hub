@@ -44,21 +44,38 @@ func TestAccountFormExposesBrowserStorageInjectionKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, details, ok := strings.Cut(string(indexHTML), `<details id="page-checkin-advanced"`)
+	html := string(indexHTML)
+	for _, section := range []string{
+		`id="account-basic-heading"`,
+		`id="account-auth-heading"`,
+		`id="account-checkin-heading"`,
+		`id="account-advanced-heading"`,
+	} {
+		if !strings.Contains(html, section) {
+			t.Fatalf("account dialog missing section %s", section)
+		}
+	}
+	if !strings.Contains(html, `name="verification_auto_verify"`) {
+		t.Fatal("missing explicit verification_auto_verify checkbox")
+	}
+	_, details, ok := strings.Cut(html, `<details id="account-advanced-config"`)
 	if !ok {
-		t.Fatal("missing SPA settings panel")
+		t.Fatal("missing advanced config panel")
 	}
 	panel, _, ok := strings.Cut(details, "</details>")
-	if !ok || !strings.Contains(panel, "页面/SPA 适配（高级）") {
-		t.Fatal("missing SPA panel summary")
+	if !ok || !strings.Contains(panel, "页面验证、SPA 存储键与登录选择器") {
+		t.Fatal("missing advanced config panel summary")
 	}
 	for _, key := range []string{
-		"browser_token_storage_key", "browser_session_token_storage_key", "browser_user_storage_key", "browser_user_json_storage_key",
-		"challenge_success_selector", "checkin_response_url", "checkin_response_success_key", "checkin_success_selector", "checkin_already_selector",
+		"verification_response_url", "verification_response_success_key",
+		"verification_success_selector", "verification_already_selector", "verification_challenge_selector",
+		"verification_challenge_success_selector", "verification_challenge_token_selector",
+		"spa_local_token_key", "spa_session_token_key", "spa_user_id_key", "spa_user_json_key",
+		"login_username_selector", "login_password_selector", "login_otp_selector", "login_submit_selector",
 	} {
 		field := `name="` + key + `"`
-		if strings.Count(string(indexHTML), field) != 1 || !strings.Contains(panel, field) {
-			t.Fatalf("expected one %s inside the SPA settings panel", field)
+		if strings.Count(html, field) != 1 || !strings.Contains(panel, field) {
+			t.Fatalf("expected one %s inside the advanced config panel", field)
 		}
 	}
 }
@@ -84,6 +101,7 @@ const vm = require("vm");
 const assert = require("assert");
 
 const accountFormatSrc = fs.readFileSync(process.env.ACCOUNT_FORMAT_JS_PATH, "utf8");
+const accountEditorSrc = fs.readFileSync(require("path").join(require("path").dirname(process.env.APP_JS_PATH), "account-editor.js"), "utf8");
 const dialogsSrc = fs.readFileSync(require("path").join(require("path").dirname(process.env.APP_JS_PATH), "dialogs.js"), "utf8");
 const src = fs.readFileSync(process.env.APP_JS_PATH, "utf8");
 
@@ -265,6 +283,7 @@ async function runScenario(name, fetchHandler, options = {}) {
   ctx.clearInterval = ctx.window.clearInterval;
 
   vm.runInNewContext(accountFormatSrc, ctx);
+  vm.runInNewContext(accountEditorSrc, ctx);
   vm.runInNewContext(dialogsSrc, ctx);
   vm.runInNewContext(src, ctx);
   const flushMicrotasks = async () => {
@@ -800,7 +819,7 @@ func TestFrontendJSUnitTests(t *testing.T) {
 	if err != nil {
 		t.Skip("node not installed")
 	}
-	cmd := exec.Command(nodeBin, "--test", "account-format.test.js", "admin-proxy.test.js", "dialogs.test.js")
+	cmd := exec.Command(nodeBin, "--test", "account-format.test.js", "account-editor.test.js", "admin-proxy.test.js", "dialogs.test.js")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("node --test failed: %v\noutput:\n%s", err, string(out))
