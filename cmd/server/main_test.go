@@ -1,10 +1,41 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"testing"
 
 	"github.com/5iFish/auto-checkin-hub/internal/config"
+	"github.com/5iFish/auto-checkin-hub/internal/storage"
 )
+
+func TestResolveEffectiveSchedulePrefersDatabaseOverConfig(t *testing.T) {
+	vault, err := storage.NewVault(bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(t.TempDir(), vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	fallback := config.ScheduleConfig{CheckInAt: "09:00", JitterMinutes: 10, Timezone: "Asia/Shanghai"}
+	got, err := resolveEffectiveSchedule(context.Background(), store, fallback)
+	if err != nil || got != fallback {
+		t.Fatalf("expected fallback schedule when DB unset: got=%+v err=%v", got, err)
+	}
+
+	// Simulate persisted DB schedule (and legacy capitalized keys from pre-tag writes).
+	saved := config.ScheduleConfig{CheckInAt: "07:15", JitterMinutes: 25, Timezone: "UTC"}
+	if err := store.SetSetting(context.Background(), "schedule", saved); err != nil {
+		t.Fatal(err)
+	}
+	got, err = resolveEffectiveSchedule(context.Background(), store, fallback)
+	if err != nil || got != saved {
+		t.Fatalf("expected DB schedule to take precedence over config: got=%+v want=%+v err=%v", got, saved, err)
+	}
+}
 
 func TestEnvBoolDefaultStealth(t *testing.T) {
 	for value, want := range map[string]bool{"": true, "false": false, "0": false, "true": true, "off": false, " YES ": true} {

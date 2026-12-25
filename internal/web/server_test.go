@@ -9,8 +9,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/5iFish/auto-checkin-hub/internal/account"
 	"github.com/5iFish/auto-checkin-hub/internal/auth"
 	"github.com/5iFish/auto-checkin-hub/internal/config"
+	"github.com/5iFish/auto-checkin-hub/internal/engine"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
 )
@@ -134,6 +136,79 @@ func TestLoginSettingsAndSystemInfo(t *testing.T) {
 	info := doRequest(handler, http.MethodGet, "/api/v1/system/info", loginResponse.Token, nil)
 	if info.Code != http.StatusOK || !strings.Contains(info.Body.String(), `"newapi"`) {
 		t.Fatalf("provider registry missing from system info: %d %s", info.Code, info.Body.String())
+	}
+}
+
+func TestScheduleSettingsDefaultPreservesIndividualAccountsAndExplicitApplyOverwrites(t *testing.T) {
+	vault, err := storage.NewVault(bytes.Repeat([]byte{9}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(t.TempDir(), vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	cfg := config.Default()
+	authenticator, err := auth.New(auth.Config{AdminToken: "sched-token", SessionKey: vault.DeriveKey("session-signing")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := provider.NewRegistry(testProvider{})
+	runner := engine.NewRunner(store, registry, engine.RunnerOptions{})
+	defer runner.Close()
+	scheduler := engine.NewScheduler(store, runner, cfg.Schedule, engine.SchedulerOptions{})
+	service := account.NewService(store, registry, runner, scheduler, cfg.Schedule)
+	handler := NewWithAccounts(cfg, store, authenticator, registry.All(), service)
+
+	// Create an account with a custom individual schedule.
+	custom, err := service.Create(context.Background(), account.Input{
+		Name: "custom-acct", SiteType: provider.SiteNewAPI, BaseURL: "https://custom.example",
+		AuthMode: "token", CheckInMode: "api", CheckInAt: "11:45", JitterMinutes: 3, Timezone: "UTC",
+		Credentials: map[string]string{"access_token": "tok"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Default PUT /api/v1/settings (without apply_to_all_accounts) updates global default only.
+	res := doRequest(handler, http.MethodPut, "/api/v1/settings", "sched-token", []byte(`{"checkin_at":"08:00","jitter_minutes":20,"timezone":"Asia/Tokyo"}`))
+	if res.Code != http.StatusOK {
+		t.Fatalf("PUT settings failed: %d %s", res.Code, res.Body.String())
+	}
+	afterDefault, err := store.GetAccount(context.Background(), custom.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterDefault.CheckInAt != "11:45" || afterDefault.JitterMinutes != 3 || afterDefault.Timezone != "UTC" {
+		t.Fatalf("default settings update unexpectedly overwrote individual account schedule: %+v", afterDefault)
+	}
+
+	// Newly created accounts without explicit schedule inherit the new global default.
+	inherited, err := service.Create(context.Background(), account.Input{
+		Name: "inherited-acct", SiteType: provider.SiteNewAPI, BaseURL: "https://inherited.example",
+		AuthMode: "token", CheckInMode: "api",
+		Credentials: map[string]string{"access_token": "tok"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inherited.CheckInAt != "08:00" || inherited.JitterMinutes != 20 || inherited.Timezone != "Asia/Tokyo" {
+		t.Fatalf("new account did not inherit updated global default schedule: %+v", inherited)
+	}
+
+	// Explicit apply_to_all_accounts=true overwrites all existing accounts.
+	resApply := doRequest(handler, http.MethodPut, "/api/v1/settings", "sched-token", []byte(`{"checkin_at":"07:30","jitter_minutes":15,"timezone":"Asia/Shanghai","apply_to_all_accounts":true}`))
+	if resApply.Code != http.StatusOK {
+		t.Fatalf("PUT settings with apply_to_all_accounts=true failed: %d %s", resApply.Code, resApply.Body.String())
+	}
+	afterApply, err := store.GetAccount(context.Background(), custom.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterApply.CheckInAt != "07:30" || afterApply.JitterMinutes != 15 || afterApply.Timezone != "Asia/Shanghai" {
+		t.Fatalf("explicit apply_to_all_accounts=true did not overwrite individual account schedule: %+v", afterApply)
 	}
 }
 

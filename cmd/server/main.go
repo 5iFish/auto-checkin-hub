@@ -198,8 +198,12 @@ func run(configPath string) error {
 		},
 	})
 	defer runner.Close()
-	scheduler := engine.NewScheduler(store, runner, cfg.Schedule, engine.SchedulerOptions{})
-	accounts := account.NewService(store, registry, runner, scheduler, cfg.Schedule)
+	effectiveSchedule, err := resolveEffectiveSchedule(context.Background(), store, cfg.Schedule)
+	if err != nil {
+		return err
+	}
+	scheduler := engine.NewScheduler(store, runner, effectiveSchedule, engine.SchedulerOptions{})
+	accounts := account.NewService(store, registry, runner, scheduler, effectiveSchedule)
 	accounts.SetChallengeSolver(challengeSolver)
 	server := &http.Server{
 		Addr:              cfg.Server.Addr,
@@ -268,6 +272,30 @@ func run(configPath string) error {
 		log.Printf("HTTP server stopped gracefully")
 		return nil
 	}
+}
+
+func resolveEffectiveSchedule(ctx context.Context, store *storage.Store, fallback config.ScheduleConfig) (config.ScheduleConfig, error) {
+	if store == nil {
+		return fallback, nil
+	}
+	var saved config.ScheduleConfig
+	found, err := store.GetSetting(ctx, "schedule", &saved)
+	if err != nil {
+		return config.ScheduleConfig{}, fmt.Errorf("load saved schedule: %w", err)
+	}
+	if !found {
+		return fallback, nil
+	}
+	if _, err := time.Parse("15:04", saved.CheckInAt); err != nil {
+		return config.ScheduleConfig{}, fmt.Errorf("invalid saved schedule.checkin_at: %w", err)
+	}
+	if saved.JitterMinutes < 0 || saved.JitterMinutes > 1440 {
+		return config.ScheduleConfig{}, errors.New("invalid saved schedule.jitter_minutes")
+	}
+	if _, err := time.LoadLocation(saved.Timezone); err != nil {
+		return config.ScheduleConfig{}, fmt.Errorf("invalid saved schedule.timezone: %w", err)
+	}
+	return saved, nil
 }
 
 func formatNotificationReward(raw string) string {

@@ -53,6 +53,7 @@
             <label class="field"><span>每日签到时间</span><input name="checkin_at" type="time" value="09:00" required></label>
             <label class="field"><span>随机延迟（分钟）</span><input name="jitter_minutes" type="number" min="0" max="1440" value="10" required></label>
             <label class="field"><span>时区</span><input name="timezone" type="text" value="Asia/Shanghai" placeholder="Asia/Shanghai" required></label>
+            <label class="checkbox-field field-wide"><input name="apply_to_all_accounts" type="checkbox"><span>同时覆盖所有现有账号的排程（默认仅更新全局默认排程与新建账号）</span></label>
             <div class="form-footer"><p id="settings-message" class="form-message" role="status" aria-live="polite"></p><button class="button button-primary" type="submit">保存排程 <span aria-hidden="true">→</span></button></div>
           </form>
         </article>

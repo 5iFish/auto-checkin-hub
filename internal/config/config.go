@@ -37,9 +37,9 @@ type AuthConfig struct {
 }
 
 type ScheduleConfig struct {
-	CheckInAt     string `yaml:"checkin_at"`
-	JitterMinutes int    `yaml:"jitter_minutes"`
-	Timezone      string `yaml:"timezone"`
+	CheckInAt     string `yaml:"checkin_at" json:"checkin_at"`
+	JitterMinutes int    `yaml:"jitter_minutes" json:"jitter_minutes"`
+	Timezone      string `yaml:"timezone" json:"timezone"`
 }
 
 type BrowserConfig struct {

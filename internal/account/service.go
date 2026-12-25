@@ -76,7 +76,7 @@ type Service struct {
 }
 
 func NewService(store *storage.Store, registry *provider.Registry, runner *engine.Runner, scheduler *engine.Scheduler, defaults ...config.ScheduleConfig) *Service {
-	value := config.ScheduleConfig{CheckInAt: "09:00", JitterMinutes: 10, Timezone: "Asia/Shanghai"}
+	value := config.Default().Schedule
 	if len(defaults) > 0 {
 		value = defaults[0]
 	}
@@ -436,7 +436,7 @@ func defaultPageCheckInPath(site provider.SiteType) string {
 	return "/console"
 }
 
-func (s *Service) ApplySchedule(ctx context.Context, schedule config.ScheduleConfig) error {
+func (s *Service) ApplySchedule(ctx context.Context, schedule config.ScheduleConfig, applyToAllAccounts bool) error {
 	s.mu.Lock()
 	s.defaultSchedule = schedule
 	s.mu.Unlock()
@@ -445,6 +445,9 @@ func (s *Service) ApplySchedule(ctx context.Context, schedule config.ScheduleCon
 	}
 	if err := s.store.SetSetting(ctx, "schedule", schedule); err != nil {
 		return err
+	}
+	if !applyToAllAccounts {
+		return nil
 	}
 	if err := s.store.SetAllAccountSchedule(ctx, schedule.CheckInAt, schedule.JitterMinutes, schedule.Timezone); err != nil {
 		return err

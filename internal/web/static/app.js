@@ -1946,16 +1946,18 @@
     const token = sessionToken();
     settingsMessage.textContent = "正在保存…";
     const values = new FormData(settingsForm);
+    const applyToAll = Boolean(settingsForm.elements.apply_to_all_accounts?.checked);
     const buttonEl = settingsForm.querySelector("button[type=submit]");
     buttonEl.disabled = true;
     try {
-      schedule = await api("/api/v1/settings", { method: "PUT", body: JSON.stringify({ checkin_at: values.get("checkin_at"), jitter_minutes: Number(values.get("jitter_minutes")), timezone: values.get("timezone") }) });
+      schedule = await api("/api/v1/settings", { method: "PUT", body: JSON.stringify({ checkin_at: values.get("checkin_at"), jitter_minutes: Number(values.get("jitter_minutes")), timezone: values.get("timezone"), apply_to_all_accounts: applyToAll }) });
       if (epoch !== authEpoch || token !== sessionToken()) return;
       settingsForm.elements.checkin_at.value = schedule.checkin_at;
       settingsForm.elements.jitter_minutes.value = schedule.jitter_minutes;
       settingsForm.elements.timezone.value = schedule.timezone;
-      settingsMessage.textContent = "排程已保存并应用到账号。";
-      await loadAccounts();
+      if (settingsForm.elements.apply_to_all_accounts) settingsForm.elements.apply_to_all_accounts.checked = false;
+      settingsMessage.textContent = applyToAll ? "排程已保存，并已覆盖所有现有账号排程。" : "全局默认排程已保存（已保留现有账号的独立排程）。";
+      if (applyToAll) await loadAccounts();
     } catch (error) {
       if (setAuthError(error, epoch, token)) return;
       if (epoch !== authEpoch || token !== sessionToken()) return;

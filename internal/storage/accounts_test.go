@@ -97,4 +97,11 @@ func TestCredentialCASBatchIsAtomic(t *testing.T) {
 		encoded, _ := json.Marshal(values)
 		t.Fatalf("failed transaction was not atomic: %s", encoded)
 	}
+	created, err := store.GetAccount(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.CheckInAt != "09:00" || created.JitterMinutes != 10 || created.Timezone != "Asia/Shanghai" {
+		t.Fatalf("CreateAccount default schedule mismatch: %+v", created)
+	}
 }

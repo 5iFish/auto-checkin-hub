@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/5iFish/auto-checkin-hub/internal/config"
 )
 
 var ErrAccountNotFound = errors.New("account not found")
@@ -56,12 +58,14 @@ func proxyIDValue(id int64) any {
 }
 
 func (s *Store) CreateAccount(ctx context.Context, name, siteType, baseURL string) (int64, error) {
-	return s.CreateAccountWithOptions(ctx, AccountInput{Name: name, SiteType: siteType, BaseURL: baseURL, Enabled: true, AuthMode: "token", CheckInMode: "api", CheckInAt: "09:00", Timezone: "Asia/Shanghai"})
+	def := config.Default().Schedule
+	return s.CreateAccountWithOptions(ctx, AccountInput{Name: name, SiteType: siteType, BaseURL: baseURL, Enabled: true, AuthMode: "token", CheckInMode: "api", CheckInAt: def.CheckInAt, JitterMinutes: def.JitterMinutes, Timezone: def.Timezone})
 }
 
 func (s *Store) CreateAccountWithOptions(ctx context.Context, in AccountInput) (int64, error) {
+	def := config.Default().Schedule
 	result, err := s.db.ExecContext(ctx, `INSERT INTO accounts(name,site_type,base_url,enabled,auth_mode,checkin_mode,checkin_at,jitter_minutes,timezone,proxy_id)
-		VALUES(?,?,?,?,?,?,?,?,?,?)`, in.Name, in.SiteType, in.BaseURL, in.Enabled, defaultValue(in.AuthMode, "token"), defaultValue(in.CheckInMode, "api"), defaultValue(in.CheckInAt, "09:00"), in.JitterMinutes, defaultValue(in.Timezone, "Asia/Shanghai"), proxyIDValue(in.ProxyID))
+		VALUES(?,?,?,?,?,?,?,?,?,?)`, in.Name, in.SiteType, in.BaseURL, in.Enabled, defaultValue(in.AuthMode, "token"), defaultValue(in.CheckInMode, "api"), defaultValue(in.CheckInAt, def.CheckInAt), in.JitterMinutes, defaultValue(in.Timezone, def.Timezone), proxyIDValue(in.ProxyID))
 	if err != nil {
 		return 0, fmt.Errorf("create account: %w", err)
 	}

@@ -38,6 +38,13 @@ type scheduleSettings struct {
 	JitterMinutes int    `json:"jitter_minutes"`
 	Timezone      string `json:"timezone"`
 }
+
+type updateScheduleRequest struct {
+	CheckInAt          string `json:"checkin_at"`
+	JitterMinutes      int    `json:"jitter_minutes"`
+	Timezone           string `json:"timezone"`
+	ApplyToAllAccounts bool   `json:"apply_to_all_accounts,omitempty"`
+}
 type Server struct {
 	config          config.Config
 	store           *storage.Store
@@ -279,11 +286,12 @@ func (s *Server) resetBrowserSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
-	var settings scheduleSettings
-	if err := decodeJSON(w, r, &settings); err != nil {
+	var req updateScheduleRequest
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid settings request")
 		return
 	}
+	settings := scheduleSettings{CheckInAt: req.CheckInAt, JitterMinutes: req.JitterMinutes, Timezone: req.Timezone}
 	if err := settings.validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -297,7 +305,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to save settings")
 			return
 		}
-	} else if err := s.accounts.ApplySchedule(r.Context(), config.ScheduleConfig{CheckInAt: settings.CheckInAt, JitterMinutes: settings.JitterMinutes, Timezone: settings.Timezone}); err != nil {
+	} else if err := s.accounts.ApplySchedule(r.Context(), config.ScheduleConfig{CheckInAt: settings.CheckInAt, JitterMinutes: settings.JitterMinutes, Timezone: settings.Timezone}, req.ApplyToAllAccounts); err != nil {
 		writeError(w, http.StatusInternalServerError, "schedule saved but accounts could not be rescheduled")
 		return
 	}
