@@ -521,6 +521,76 @@ func TestActionBoundary(t *testing.T) {
 	}
 }
 
+func TestSolveDetailedRespectsConfiguredTraceRetentionLimits(t *testing.T) {
+	store, id := testStore(t)
+	now := time.Date(2026, time.January, 31, 12, 0, 0, 0, time.UTC)
+
+	// Seed one trace older than 30 days (should be pruned), one 10 days old (must survive),
+	// and 305 recent traces (beyond the legacy hardcoded 300-row cap, must all survive).
+	if _, err := store.SaveChallengeTrace(context.Background(), storage.ChallengeTrace{
+		AccountID: id, ChallengeType: "waf", Status: "expired_over_30d", CreatedAt: now.Add(-31 * 24 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tenDaysOldID, err := store.SaveChallengeTrace(context.Background(), storage.ChallengeTrace{
+		AccountID: id, ChallengeType: "waf", Status: "keep_10d_old", CreatedAt: now.Add(-10 * 24 * time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var firstRecentID int64
+	for i := 0; i < 305; i++ {
+		traceID, err := store.SaveChallengeTrace(context.Background(), storage.ChallengeTrace{
+			AccountID: id, ChallengeType: "waf", Status: "recent_seed", CreatedAt: now.Add(-time.Duration(305-i) * time.Minute),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			firstRecentID = traceID
+		}
+	}
+
+	session := &fakeSession{state: browser.State{URL: "https://site.test/", PageObserved: true, DocumentStatus: http.StatusUnauthorized}}
+	factory := &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}
+	s := makeSolver(t, factory, nil, store, baseAccess(id, "waf"), func(o *Options) {
+		o.ChallengeTraceRetentionDays = 30
+		o.ChallengeTraceMaxRows = 1000
+		o.Now = func() time.Time { return now }
+	})
+	if _, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeWAF, URL: "https://site.test"}); err != nil {
+		t.Fatalf("SolveDetailed failed: %v", err)
+	}
+
+	traces, err := store.ListChallengeTraces(context.Background(), id, time.Time{}, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hasExpired, hasTenDaysOld, hasFirstRecent bool
+	for _, tr := range traces {
+		switch {
+		case tr.Status == "expired_over_30d":
+			hasExpired = true
+		case tr.ID == tenDaysOldID:
+			hasTenDaysOld = true
+		case tr.ID == firstRecentID:
+			hasFirstRecent = true
+		}
+	}
+	if hasExpired {
+		t.Fatal("trace older than 30 days should have been pruned")
+	}
+	if !hasTenDaysOld {
+		t.Fatal("10-day-old trace was mistakenly deleted by SolveDetailed")
+	}
+	if !hasFirstRecent {
+		t.Fatal("trace beyond 300 rows was mistakenly deleted by SolveDetailed")
+	}
+	if len(traces) < 306 {
+		t.Fatalf("expected at least 306 surviving traces, got %d", len(traces))
+	}
+}
+
 func ExampleNew() {
 	_, err := New(Options{})
 	fmt.Println(err != nil)

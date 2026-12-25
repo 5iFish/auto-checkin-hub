@@ -74,10 +74,12 @@ type Options struct {
 	TurnstilePassiveChecks int
 	PollInterval           time.Duration
 	Timeout                time.Duration
-	MaxProxyAttempts       int
-	SaveScreenshots        bool
-	Now                    func() time.Time
-	Sleep                  func(context.Context, time.Duration) error
+	MaxProxyAttempts            int
+	SaveScreenshots             bool
+	ChallengeTraceRetentionDays int
+	ChallengeTraceMaxRows       int
+	Now                         func() time.Time
+	Sleep                       func(context.Context, time.Duration) error
 }
 
 const (
@@ -297,6 +299,12 @@ func New(options Options) (*Solver, error) {
 	if options.MaxProxyAttempts < 1 || options.MaxProxyAttempts > 5 {
 		return nil, errors.New("MaxProxyAttempts 必须在 1 到 5 之间")
 	}
+	if options.ChallengeTraceRetentionDays <= 0 {
+		options.ChallengeTraceRetentionDays = config.Default().Evidence.ChallengeTraceRetentionDays
+	}
+	if options.ChallengeTraceMaxRows <= 0 {
+		options.ChallengeTraceMaxRows = config.Default().Evidence.ChallengeTraceMaxRows
+	}
 	if options.Now == nil {
 		options.Now = time.Now
 	}
@@ -349,7 +357,7 @@ func (s *Solver) SolveDetailed(ctx context.Context, request provider.ChallengeRe
 		return Result{}, err
 	}
 	if s.options.Store != nil {
-		if _, err := s.options.Store.CleanupChallengeTraces(ctx, s.options.Now()); err != nil {
+		if _, err := s.options.Store.CleanupChallengeTracesWithLimits(ctx, s.options.Now(), s.options.ChallengeTraceRetentionDays, s.options.ChallengeTraceMaxRows); err != nil {
 			return Result{}, fmt.Errorf("清理审计记录失败: %w", err)
 		}
 	}

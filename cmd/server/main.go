@@ -154,13 +154,15 @@ func run(configPath string) error {
 		}
 	}()
 	challengeSolver, err := solver.New(solver.Options{
-		Browser:         browserManager,
-		Vision:          vision,
-		Store:           store,
-		Resolve:         solver.StoreResolver(store),
-		Persist:         solver.StorePersister(store),
-		Timeout:         cfg.Solver.Timeout,
-		SaveScreenshots: cfg.Evidence.SaveScreenshots,
+		Browser:                     browserManager,
+		Vision:                      vision,
+		Store:                       store,
+		Resolve:                     solver.StoreResolver(store),
+		Persist:                     solver.StorePersister(store),
+		Timeout:                     cfg.Solver.Timeout,
+		SaveScreenshots:             cfg.Evidence.SaveScreenshots,
+		ChallengeTraceRetentionDays: cfg.Evidence.ChallengeTraceRetentionDays,
+		ChallengeTraceMaxRows:       cfg.Evidence.ChallengeTraceMaxRows,
 	})
 	if err != nil {
 		return fmt.Errorf("initialize challenge solver: %w", err)
