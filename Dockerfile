@@ -44,6 +44,6 @@ RUN set -eux; \
     /usr/local/bin/agent-browser --version
 RUN apk add --no-cache xvfb xvfb-run
 ENV ACH_BROWSER_BIN=/usr/bin/chromium \
-    ACH_AGENT_BROWSER_BIN=/usr/local/bin/agent-browser
+    ACH_BROWSER_AGENT_BIN=/usr/local/bin/agent-browser
 USER 10001:10001
 COPY --from=build /out/auto-checkin-hub /app/auto-checkin-hub

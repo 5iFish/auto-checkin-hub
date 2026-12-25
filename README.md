@@ -18,7 +18,7 @@
 
 ## 快速开始：单二进制
 
-需要 Go **1.27.5+**。运行不需要 CGO；真实浏览器可使用本机 Chrome/Chromium/Edge，或外部 CDP。
+需要 Go **1.27.5+**。运行不需要 CGO；真实浏览器使用本机 Chrome/Chromium/Edge。
 
 ```sh
 cp config.example.yaml config.yaml
@@ -45,7 +45,7 @@ go build -o auto-checkin-hub.exe ./cmd/server
 `Dockerfile` 提供双目标：
 
 - **full（默认）**：Alpine + 静态 Go 二进制 + Chromium + 中文字体 + agent-browser + Xvfb；UID/GID `10001` 非 root。
-- **lite**：同一静态二进制，不带浏览器；适合 HTTP 签到或 `ACH_BROWSER_CDP_URL`。不要依赖自动下载浏览器。
+- **lite**：同一静态二进制，不带浏览器；适合纯 HTTP 签到部署。不要依赖自动下载浏览器。
 
 ```sh
 # Linux 挂载目录须允许容器 UID 10001 写入；不需要 chmod 777。
@@ -59,21 +59,17 @@ docker compose logs --tail=100 hub
 
 默认仅发布到宿主机回环 `127.0.0.1:8080`，挂载 `./data:/app/data`，启用 init、512 MiB shared memory、健康检查和自动重启。公网访问必须放在 HTTPS 反向代理及访问控制之后。
 
-本地 Chromium 默认无头运行。要在 Linux 上启用有头模式，在 Compose 的 `.env` 设置 `ACH_IMAGE_TARGET=full`、`ACH_BROWSER_HEADFUL=true`，留空 `ACH_BROWSER_CDP_URL`，然后执行 `docker compose up -d --build hub`。Rod 通过 `xvfb-run -a` 启动 Chromium，不需要宿主机显示器。远程 CDP 的显示模式由远端控制。
+本地 Chromium 默认无头运行。要在 Linux 上启用有头模式，在 Compose 的 `.env` 设置 `ACH_IMAGE_TARGET=full`、`ACH_BROWSER_HEADFUL=true`，然后执行 `docker compose up -d --build hub`。Rod 通过 `xvfb-run -a` 启动 Chromium，不需要宿主机显示器。
 
 同一进程的定时与手动签到共用一个浏览器名额。`browser_action` 任务排队后开始计时，API 和登录签到可以并行，遇到需要浏览器的验证时才排队。获得名额后会保留到该任务结束，包含重试。
 
 ```sh
 # 单独构建两个目标
- docker build --target lite -t auto-checkin-hub:lite .
- docker build --target full -t auto-checkin-hub:full .
-# Compose 使用 lite + 远端隔离 Chromium
-export ACH_IMAGE_TARGET=lite
-export ACH_BROWSER_CDP_URL='http://browser-host:9222'
-docker compose up -d --build
+docker build --target lite -t auto-checkin-hub:lite .
+docker build --target full -t auto-checkin-hub:full .
 ```
 
-Chromium 沙箱默认开启。宿主机须支持非特权 user namespace；若平台限制了沙箱，使用部署在支持沙箱主机的外部 CDP，而不是把服务改成 root 或开放 privileged。CDP 能控制浏览器，必须处于可信私网；不要公开调试端口。单实例运行，不能让多个进程共享同一 SQLite/Profile 数据目录。
+Chromium 沙箱默认开启。宿主机须支持非特权 user namespace，不要把服务改成 root 或开放 privileged。单实例运行，不能让多个进程共享同一 SQLite/Profile 数据目录。不再支持远程共享 CDP（配置非空 `ACH_BROWSER_CDP_URL` / `browser.cdp_url` 会在启动校验阶段直接 fail-fast 报错）。
 
 ## 账号配置
 
@@ -107,7 +103,7 @@ Chromium 沙箱默认开启。宿主机须支持非特权 user namespace；若�
 
 ### 浏览器会话与登录配置
 
-`ACH_BROWSER_BIN` 指定浏览器路径；`ACH_BROWSER_CDP_URL` 支持 HTTP discovery 或 WebSocket。Profile 位于 `data_dir/profiles/<账号身份哈希>`，每账号隔离；远端 CDP 使用独立 BrowserContext，带域 Cookie 由 Vault 恢复，不接管远端默认 Profile。
+`ACH_BROWSER_BIN` 指定本地浏览器路径。Profile 位于 `data_dir/profiles/<账号身份哈希>`，每账号隔离，带域 Cookie 由 Vault 恢复。
 
 本地 Chromium Profile 在此目录持续保存浏览器管理的 Cookie、localStorage、IndexedDB 与站点状态；请持久化并限制 `data_dir`，不要在账号间复制 Profile。关闭本地浏览器时会等待 Chromium 退出并释放 Profile 锁，再释放该账号的会话名额；正常容器重启后同一账号会复用原 Profile。浏览器保留 Chromium 原生 UA、Client Hints、平台、语言、时区及图形/音频实现，不按每次签到生成随机指纹；自动化标记仅通过移除 `enable-automation` 默认开关并禁用 `AutomationControlled` Blink feature 处理。站点仍可因 Cookie 到期、出口 IP 或其自身策略要求重新验证。
 
@@ -126,13 +122,13 @@ OAuth 只支持同一标签页授权流程；硬件密钥、新窗口、多步�
 
 ### 视觉模型
 
-「大模型 VLM」配置 OpenAI-compatible `base_url`、`model`、`api_key`、优先级（越小越优先）和开关。每次交互读取最新配置，无需重启。视觉自检发送两张随机顺序红蓝合成图验证端点是否真正读图；失败会明确返回，不宣称所有模型都支持视觉。
+「视觉模型」配置单一启用的 OpenAI-compatible `base_url`、`model`、`api_key` 和开关。每次交互读取最新配置，无需重启。视觉自检发送两张随机顺序红蓝合成图验证端点是否真正读图；失败会明确返回，不宣称所有模型都支持视觉。
 
-密码、Cookie、TOTP 只用于本地填写；模型收到脱敏截图和元素几何，不能输入秘密字段。外部 VLM 仍属于数据出站：仅对信任且授权的网站启用。页面把秘密画到 canvas/图片时，DOM 遮罩不能保证完整覆盖。可在过检审计页开启加密保存脱敏截图，启动默认值由 `evidence.save_screenshots` 或 `ACH_BROWSER_SAVE_SCREENSHOTS` 指定。默认只保存结构化动作、坐标、模型、耗时和结果，不保存模型自由文本。
+密码、Cookie、TOTP 只用于本地填写；模型收到脱敏截图和元素几何，不能输入秘密字段。外部 VLM 仍属于数据出站：仅对信任且授权的网站启用。页面把秘密画到 canvas/图片时，DOM 遮罩不能保证完整覆盖。可在「系统设置 → 审计与证据」开启加密保存脱敏截图（独立保存于 `evidence_preferences`），启动默认值由 `evidence.save_screenshots` 或 `ACH_EVIDENCE_SAVE_SCREENSHOTS`（兼容旧名 `ACH_BROWSER_SAVE_SCREENSHOTS`）指定。默认只保存结构化动作、坐标、模型、耗时和结果，不保存模型自由文本。
 
 ### 代理池
 
-支持 HTTP(S) / SOCKS5，均支持无密码与用户名密码认证；用户名密码拆分加密，列表不回显密码。代理不会全局自动生效：仅在账号编辑页为目标公益站显式绑定专属代理（`proxy_id`）后才对该账号生效，未绑定代理的账号一律直连，不受其他代理启用或健康状态影响。已绑定代理的账号在站点探测、余额/用量/模型刷新、签到、纯 HTTP OAuth 回放与浏览器过检时全部强制走该代理，代理停用、缺失或不健康时报错而不会静默直连。历史数据中非零 `account_id` 的单账号绑定仍向后兼容，`account_id=0` 仅表示未绑定而非全局代理。连续 3 次连接失败标记不健康，编辑保存可重置健康。远端 CDP 的认证 SOCKS5 需要在浏览器主机部署桥接。
+支持 HTTP(S) / SOCKS5，均支持无密码与用户名密码认证；用户名密码拆分加密，列表不回显密码。代理不会全局自动生效：仅在账号编辑页为目标公益站显式绑定专属代理（`accounts.proxy_id`）后才对该账号生效，未绑定代理的账号一律直连，不受其他代理启用或健康状态影响。已绑定代理的账号在站点探测、余额/用量/模型刷新、签到、纯 HTTP OAuth 回放与浏览器过检时全部强制走该代理，代理停用、缺失或不健康时报错而不会静默直连。升级时自动幂等将历史 `proxies.auth_ciphertext.account_id` 迁移至 `accounts.proxy_id`（不覆盖已有绑定）。连续 3 次连接失败标记不健康，编辑保存可重置健康。
 
 ### 通知渠道
 
@@ -162,19 +158,20 @@ OAuth 只支持同一标签页授权流程；硬件密钥、新窗口、多步�
 | `schedule.checkin_at` | `ACH_SCHEDULE_CHECKIN_AT` | `09:00` |
 | `schedule.jitter_minutes` | `ACH_SCHEDULE_JITTER_MINUTES` | `10` |
 | `schedule.timezone` | `ACH_SCHEDULE_TIMEZONE` | `Asia/Shanghai` |
-| `browser.bin` / `browser.cdp_url` | `ACH_BROWSER_BIN` / `ACH_BROWSER_CDP_URL` | 自动探测本机浏览器 |
-| `browser.agent_browser_bin` | `ACH_AGENT_BROWSER_BIN` | 从 PATH 查找 `agent-browser` |
+| `browser.bin` | `ACH_BROWSER_BIN` | 自动探测本机浏览器 |
+| `browser.agent_browser_bin` | `ACH_BROWSER_AGENT_BIN`（兼容旧名 `ACH_AGENT_BROWSER_BIN`） | 从 PATH 查找 `agent-browser` |
 | `browser.headful` / `browser.stealth` | `ACH_BROWSER_HEADFUL` / `ACH_BROWSER_STEALTH` | `false` / `true` |
-| `browser.persistent_account_ids`（兼容顶层 `persistent_browser_account_ids`） | `ACH_BROWSER_PERSISTENT_ACCOUNT_IDS` | 空，遇到需人工处理的安全验证时自动常驻 |
-| `solver.timeout` / `solver.vlm_timeout` | `ACH_SOLVER_TIMEOUT` / `ACH_VLM_TIMEOUT` | `5m` / `90s`，环境变量也支持整数秒 |
-| `solver.vlm_max_tokens` | `ACH_VLM_MAX_TOKENS` | `2048`，范围 64–16384 |
-| `evidence.save_screenshots` | `ACH_BROWSER_SAVE_SCREENSHOTS` | `false`，以控制台已保存的偏好为准 |
+| `solver.timeout` / `solver.vlm_timeout` | `ACH_SOLVER_TIMEOUT` / `ACH_SOLVER_VLM_TIMEOUT`（兼容旧名 `ACH_VLM_TIMEOUT`） | `5m` / `90s`，环境变量也支持整数秒 |
+| `solver.vlm_max_tokens` | `ACH_SOLVER_VLM_MAX_TOKENS`（兼容旧名 `ACH_VLM_MAX_TOKENS`） | `2048`，范围 64–16384 |
+| `evidence.save_screenshots` | `ACH_EVIDENCE_SAVE_SCREENSHOTS`（兼容旧名 `ACH_BROWSER_SAVE_SCREENSHOTS`） | `false`，以控制台 `evidence_preferences` 为准 |
 | `evidence.challenge_trace_retention_days` | `ACH_EVIDENCE_CHALLENGE_TRACE_RETENTION_DAYS` | `7` |
 | `evidence.challenge_trace_max_rows` | `ACH_EVIDENCE_CHALLENGE_TRACE_MAX_ROWS` | `300` |
 
-服务启动时和此后每 24 小时清理一次过检审计记录及其加密截图。先删除超过保留天数的记录，再按时间保留所有账号合计最新的指定条数。两次清理之间可能暂时超过上限。
+> 说明：所有布尔/整数/时长环境变量统一严格校验，非法值将在启动阶段直接 fail-fast 报错；`ACH_BROWSER_CDP_URL` / `browser.cdp_url` 已废弃，配置非空值将 fail-fast 报错；静态常驻账号配置（`ACH_BROWSER_PERSISTENT_ACCOUNT_IDS` / `browser.persistent_account_ids`）已废弃，启动时打印弃用日志并忽略，常驻仅由登录/验证阻塞自动提升。
 
-控制台排程保存到 SQLite 并更新账号排程；既有持久账号排程优先于启动环境默认值。主密钥支持 32 字节原始值、64 位 hex 或 Base64；不要在已有数据库上更换，否则密文不可解密。
+服务启动时、每次求解结束后以及每 24 小时均按配置的 `challenge_trace_retention_days` 与 `challenge_trace_max_rows` 清理过检审计记录及其加密截图。先删除超过保留天数的记录，再按时间保留所有账号合计最新的指定条数。
+
+排程优先级：环境变量与 `config.yaml` 仅作为首次启动的初始默认值；控制台保存后以 SQLite `settings["schedule"]` 为运行时唯一真源（重启自动沿用）。保存全局排程默认只更新全局默认排程与后续新建账号，仅在显式勾选「同时覆盖所有现有账号的排程」（`apply_to_all_accounts: true`）时才批量覆写已有账号排程。主密钥支持 32 字节原始值、64 位 hex 或 Base64；不要在已有数据库上更换，否则密文不可解密。
 
 普通浏览器任务按需共用一个 Chromium 进程，每个账号任务创建独立 BrowserContext，并通过该 context 的代理绑定隔离直连/代理账号；最后一个普通任务关闭时进程退出。自动签到/登录在 WAF、Cloudflare/Turnstile、TOTP 或登录阻塞且自动处理失败时，会保留并自动常驻到达阻塞页的同一个 BrowserContext/page，并将其 Chromium 进程从普通池摘出、关闭同进程的其他任务 context；后续普通任务启动新池。自动常驻标记保存于 SQLite，服务重启后下次任务会按账号隔离 Profile 创建专属浏览器。常驻会话不设 idle timeout，但全局最多保留 1 个常驻 Chromium；打开另一个常驻账号时，会按最近使用时间淘汰最久未使用的空闲实例，淘汰前保存加密会话状态并保留账号 Profile（由共享池提升的临时 Profile 会移回账号稳定路径），下次需要时按需重开并恢复登录态；正在签到或人工接管中的实例不会被淘汰，若唯一名额被占用则本次打开失败并等待后续重试。除上述全局容量淘汰外，常驻会话仅在显式重置、浏览器进程失效、代理/来源配置变化或服务/容器重启时关闭或替换。管理员可通过 `GET /api/v1/browser/sessions` 查看 resident/alive/active 与最近确认的登录/挑战状态，通过 `DELETE /api/v1/browser/sessions/{id}` 重置空闲会话，并在账号出现登录/验证阻塞时用 `POST /api/v1/browser/sessions/{id}/ticket` 获取 30 秒有效的一次性票据，再连接 `GET /api/v1/browser/sessions/{id}/stream?ticket=...` 进行同源 WebSocket 页面接管。断线重连会重新申请票据；服务端只在连续确认同源、已加载且无登录/挑战表单的应用页面后释放接管租约并恢复签到，接管票据/流的时限不会使 resident 浏览器过期。
 
@@ -184,7 +181,9 @@ OAuth 只支持同一标签页授权流程；硬件密钥、新窗口、多步�
 | --- | --- | --- |
 | GET | `/health` | 健康探针，无敏感信息 |
 | POST | `/auth/login` | 管理员凭据换取 12h Session |
-| GET / PUT | `/settings` | 排程 |
+| GET / PUT | `/settings` | 全局默认排程（可选 `apply_to_all_accounts: true` 批量覆盖现有账号） |
+| GET / PUT | `/preferences` | 仪表盘后台自动同步间隔（`auto_refresh_seconds`） |
+| GET / PUT | `/evidence-preferences` | 脱敏过程截图保留开关（`retain_redacted_screenshots`） |
 | GET | `/browser/sessions` | 持久浏览器状态 |
 | DELETE | `/browser/sessions/{id}` | 重置空闲持久浏览器 |
 | POST | `/browser/sessions/{id}/ticket` | 创建短时一次性人工接管票据 |
@@ -202,7 +201,7 @@ OAuth 只支持同一标签页授权流程；硬件密钥、新窗口、多步�
 
 列表不返回密钥明文。`config` 采用字段白名单；账户凭据不回传。HTTP 配置端点只能由可信管理员使用，它们会访问管理员配置的网络目标；不适合作为多租户公共代理。
 
-控制台「后台自动同步」按保存的 `dashboard_preferences.auto_refresh_seconds` 在服务进程中运行，`0` 关闭，可选 15 分钟、30 分钟、1 小时、2 小时（900、1800、3600、7200 秒）；设置会在约 1 秒内生效，不依赖浏览器页面，启动时会立即运行首轮同步。每轮顺序刷新所有启用账号的资料、用量、请求健康/记录和模型，不执行签到或启动浏览器。跨账号统计缓存错峰更新：24 小时窗口每 `max(15 分钟, 已配置同步间隔)` 更新，7 天窗口每 6 小时更新，30 天窗口每天更新。NewAPI 汇总按每页 100 条读取请求记录，窗口分页上限分别为 20、60、100 页，因此 30 天汇总不会跟随短间隔反复全量扫描；Sub2API 优先读取聚合仪表盘接口。NewAPI 的单账号健康统计仍按既有实现每轮最多读取 50 页 30 天记录与 20 页近 24 小时错误记录；高流量账号使用很短同步间隔时，上游请求量会相应较高。页面自动计时器只读取账号和统计缓存，手动「刷新数据」与「刷新统计」仍立即请求上游。
+控制台「后台自动同步」按保存的 `dashboard_preferences.auto_refresh_seconds` 在服务进程中运行，`0` 关闭，可选 15 分钟、30 分钟、1 小时、2 小时（900、1800、3600、7200 秒）；设置修改通过事件通道实时生效（无每秒轮询 SQLite），不依赖浏览器页面，启动时会立即运行首轮同步。每轮顺序刷新所有启用账号的资料、用量、请求健康/记录和模型，不执行签到或启动浏览器。跨账号统计缓存错峰更新：24 小时窗口每 `max(15 分钟, 已配置同步间隔)` 更新，7 天窗口每 6 小时更新，30 天窗口每天更新。NewAPI 汇总按每页 100 条读取请求记录，窗口分页上限分别为 20、60、100 页，因此 30 天汇总不会跟随短间隔反复全量扫描；Sub2API 优先读取聚合仪表盘接口。NewAPI 的单账号健康统计仍按既有实现每轮最多读取 50 页 30 天记录与 20 页近 24 小时错误记录；高流量账号使用很短同步间隔时，上游请求量会相应较高。页面自动计时器只读取账号和统计缓存，手动「刷新数据」与「刷新统计」仍立即请求上游。
 
 ## 安全与运维
 
