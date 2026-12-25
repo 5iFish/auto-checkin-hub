@@ -370,11 +370,8 @@ func (s *Server) systemInfo(w http.ResponseWriter, r *http.Request) {
 		caps[string(site)] = p.Capabilities()
 	}
 	sort.Strings(types)
-	sharedCDP := s.config.Browser.CDPURL != ""
 	status := "未找到本地浏览器；请安装 Chromium 或配置 ACH_BROWSER_BIN"
-	if sharedCDP {
-		status = "外部共享 CDP 已配置（仅限非 agent-browser 确定性操作；页面签到需每任务专用本地 Chromium）"
-	} else if bin := s.config.Browser.Binary; bin != "" {
+	if bin := s.config.Browser.Binary; bin != "" {
 		if _, err := exec.LookPath(bin); err == nil {
 			status = "本地专用 Chromium 已配置"
 		} else {
@@ -396,7 +393,6 @@ func (s *Server) systemInfo(w http.ResponseWriter, r *http.Request) {
 		"browser": map[string]any{
 			"status":              status,
 			"engine":              diag.Engine,
-			"shared_cdp":          sharedCDP,
 			"screenshots_enabled": s.screenshotsEnabled(r.Context()),
 		},
 	})

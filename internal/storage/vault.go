@@ -76,17 +76,11 @@ func (v *Vault) Decrypt(ciphertext, associatedData []byte) ([]byte, error) {
 	return plaintext, nil
 }
 
-// LoadOrCreateVault prefers ACH_MASTER_KEY, then a supplied config key, then dataDir/master.key.
+// LoadOrCreateVault prefers a supplied config key (injected by the application from config),
+// then falls back to dataDir/master.key.
 // Keys may be 32 raw bytes, 64 hexadecimal characters, or base64/base64url encoded bytes.
 func LoadOrCreateVault(dataDir, configuredKey string) (*Vault, error) {
-	if envKey, ok := os.LookupEnv("ACH_MASTER_KEY"); ok && envKey != "" {
-		key, err := decodeMasterKey(envKey)
-		if err != nil {
-			return nil, fmt.Errorf("decode ACH_MASTER_KEY: %w", err)
-		}
-		return NewVault(key)
-	}
-	if configuredKey != "" {
+	if strings.TrimSpace(configuredKey) != "" {
 		key, err := decodeMasterKey(configuredKey)
 		if err != nil {
 			return nil, fmt.Errorf("decode configured master_key: %w", err)

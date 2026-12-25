@@ -3,7 +3,6 @@ package config
 import (
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -46,7 +45,7 @@ func TestLoadRejectsUnknownFieldsAndInvalidValues(t *testing.T) {
 		"tokens":    "solver:\n  vlm_max_tokens: 16385\n",
 		"retention": "evidence:\n  challenge_trace_retention_days: 0\n",
 		"rows":      "evidence:\n  challenge_trace_max_rows: -1\n",
-		"browser":   "browser:\n  persistent_account_ids: [1, 1]\n",
+		"cdp_url":   "browser:\n  cdp_url: http://localhost:9222\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")
@@ -73,16 +72,13 @@ func TestLoadRejectsInvalidIntegerEnvironmentOverride(t *testing.T) {
 	}
 }
 
-func TestRuntimeSectionsAndLegacyEnvironment(t *testing.T) {
+func TestRuntimeSectionsCanonicalAndLegacyAliases(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(path, []byte(`persistent_browser_account_ids: [42]
-browser:
+	if err := os.WriteFile(path, []byte(`browser:
   bin: /local/browser
   agent_browser_bin: /local/agent
-  cdp_url: http://localhost:9000
   headful: true
   stealth: false
-  persistent_account_ids: [3, 4]
 solver:
   timeout: 4m
   vlm_timeout: 1m
@@ -105,33 +101,135 @@ evidence:
 	}
 	cfg := load()
 	b := cfg.Browser
-	if b.Binary != "/local/browser" || b.AgentBrowserBin != "/local/agent" || b.CDPURL != "http://localhost:9000" || !b.Headful || b.Stealth || !slices.Equal(b.PersistentAccountIDs, []int64{3, 4}) {
+	if b.Binary != "/local/browser" || b.AgentBrowserBin != "/local/agent" || !b.Headful || b.Stealth {
 		t.Fatalf("unexpected YAML browser settings: %+v", b)
 	}
 	if cfg.Solver != (SolverConfig{Timeout: 4 * time.Minute, VLMTimeout: time.Minute, VLMMaxTokens: 4096}) || cfg.Evidence != (EvidenceConfig{SaveScreenshots: true, ChallengeTraceRetentionDays: 3, ChallengeTraceMaxRows: 50}) {
 		t.Fatalf("unexpected YAML limits: %+v %+v", cfg.Solver, cfg.Evidence)
 	}
+
+	// Legacy alias env vars remain supported for backward compatibility, with strict bool/duration parsing.
 	env = map[string]string{
-		"ACH_BROWSER_BIN": "/env/chrome", "ACH_AGENT_BROWSER_BIN": "agent", "ACH_BROWSER_CDP_URL": "",
-		"ACH_BROWSER_HEADFUL": "off", "ACH_BROWSER_STEALTH": "1", "ACH_BROWSER_PERSISTENT_ACCOUNT_IDS": "8, 9",
+		"ACH_BROWSER_BIN": "/env/chrome", "ACH_AGENT_BROWSER_BIN": "legacy-agent",
+		"ACH_BROWSER_HEADFUL": "off", "ACH_BROWSER_STEALTH": "1",
 		"ACH_SOLVER_TIMEOUT": "360", "ACH_VLM_TIMEOUT": " 110s ", "ACH_VLM_MAX_TOKENS": "3072",
 		"ACH_BROWSER_SAVE_SCREENSHOTS": "1", "ACH_EVIDENCE_CHALLENGE_TRACE_RETENTION_DAYS": "14", "ACH_EVIDENCE_CHALLENGE_TRACE_MAX_ROWS": "500",
 	}
 	cfg = load()
 	b = cfg.Browser
-	if b.Binary != "/env/chrome" || b.AgentBrowserBin != "agent" || b.CDPURL != "" || b.Headful || !b.Stealth || !slices.Equal(b.PersistentAccountIDs, []int64{8, 9}) || !slices.Equal(cfg.PersistentBrowserAccountIDs, b.PersistentAccountIDs) {
-		t.Fatalf("browser overrides: %+v", b)
+	if b.Binary != "/env/chrome" || b.AgentBrowserBin != "legacy-agent" || b.Headful || !b.Stealth {
+		t.Fatalf("legacy alias browser overrides: %+v", b)
 	}
-	if cfg.Solver != (SolverConfig{Timeout: 6 * time.Minute, VLMTimeout: 110 * time.Second, VLMMaxTokens: 3072}) || cfg.Evidence != (EvidenceConfig{ChallengeTraceRetentionDays: 14, ChallengeTraceMaxRows: 500}) {
-		t.Fatalf("limit overrides: %+v %+v", cfg.Solver, cfg.Evidence)
+	if cfg.Solver != (SolverConfig{Timeout: 6 * time.Minute, VLMTimeout: 110 * time.Second, VLMMaxTokens: 3072}) || cfg.Evidence != (EvidenceConfig{SaveScreenshots: true, ChallengeTraceRetentionDays: 14, ChallengeTraceMaxRows: 500}) {
+		t.Fatalf("legacy alias limit overrides: %+v %+v", cfg.Solver, cfg.Evidence)
 	}
-	if err := os.WriteFile(path, []byte("persistent_browser_account_ids: [42]\n"), 0600); err != nil {
+
+	// Canonical env vars take precedence over legacy aliases when both are set.
+	env = map[string]string{
+		"ACH_BROWSER_AGENT_BIN":         "canonical-agent",
+		"ACH_AGENT_BROWSER_BIN":         "legacy-agent",
+		"ACH_SOLVER_VLM_TIMEOUT":        "45s",
+		"ACH_VLM_TIMEOUT":               "110s",
+		"ACH_SOLVER_VLM_MAX_TOKENS":     "4096",
+		"ACH_VLM_MAX_TOKENS":            "3072",
+		"ACH_EVIDENCE_SAVE_SCREENSHOTS": "false",
+		"ACH_BROWSER_SAVE_SCREENSHOTS":  "true",
+	}
+	cfg = load()
+	if cfg.Browser.AgentBrowserBin != "canonical-agent" || cfg.Solver.VLMTimeout != 45*time.Second || cfg.Solver.VLMMaxTokens != 4096 || cfg.Evidence.SaveScreenshots {
+		t.Fatalf("canonical env vars did not override legacy aliases: browser=%+v solver=%+v evidence=%+v", cfg.Browser, cfg.Solver, cfg.Evidence)
+	}
+}
+
+func TestBooleanEnvironmentParsingAndFailFast(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"1", true}, {"true", true}, {"TRUE", true}, {"Yes", true}, {"on", true},
+		{"0", false}, {"false", false}, {"FALSE", false}, {"No", false}, {"off", false},
+	} {
+		cfg, err := LoadWithEnvironment("", func(key string) (string, bool) {
+			if key == "ACH_EVIDENCE_SAVE_SCREENSHOTS" {
+				return tc.raw, true
+			}
+			return "", false
+		})
+		if err != nil {
+			t.Fatalf("raw=%q returned unexpected error: %v", tc.raw, err)
+		}
+		if cfg.Evidence.SaveScreenshots != tc.want {
+			t.Fatalf("raw=%q got %v, want %v", tc.raw, cfg.Evidence.SaveScreenshots, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		key string
+		val string
+	}{
+		{"ACH_EVIDENCE_SAVE_SCREENSHOTS", "maybe"},
+		{"ACH_BROWSER_SAVE_SCREENSHOTS", "invalid"},
+		{"ACH_BROWSER_HEADFUL", "yep"},
+		{"ACH_BROWSER_STEALTH", "nope"},
+		{"ACH_SOLVER_TIMEOUT", "bad"},
+		{"ACH_SOLVER_VLM_TIMEOUT", "0"},
+		{"ACH_VLM_TIMEOUT", "-5s"},
+		{"ACH_SOLVER_VLM_MAX_TOKENS", "63"},
+		{"ACH_VLM_MAX_TOKENS", "abc"},
+		{"ACH_EVIDENCE_CHALLENGE_TRACE_RETENTION_DAYS", "0"},
+		{"ACH_EVIDENCE_CHALLENGE_TRACE_MAX_ROWS", "-1"},
+	} {
+		t.Run(tc.key+"="+tc.val, func(t *testing.T) {
+			_, err := LoadWithEnvironment("", func(key string) (string, bool) {
+				if key == tc.key {
+					return tc.val, true
+				}
+				return "", false
+			})
+			if err == nil {
+				t.Fatalf("expected %s=%q to fail fast", tc.key, tc.val)
+			}
+		})
+	}
+}
+
+func TestDeprecatedCDPURLFailsFastAndPersistentAccountsAreIgnored(t *testing.T) {
+	// Non-empty ACH_BROWSER_CDP_URL must fail fast.
+	if _, err := LoadWithEnvironment("", func(key string) (string, bool) {
+		if key == "ACH_BROWSER_CDP_URL" {
+			return "http://127.0.0.1:9222", true
+		}
+		return "", false
+	}); err == nil || !strings.Contains(err.Error(), "cdp_url") {
+		t.Fatalf("expected fail-fast error for ACH_BROWSER_CDP_URL, got %v", err)
+	}
+
+	// Empty ACH_BROWSER_CDP_URL is tolerated (e.g. from legacy .env or compose defaults).
+	if _, err := LoadWithEnvironment("", func(key string) (string, bool) {
+		if key == "ACH_BROWSER_CDP_URL" {
+			return "   ", true
+		}
+		return "", false
+	}); err != nil {
+		t.Fatalf("empty ACH_BROWSER_CDP_URL should be tolerated, got %v", err)
+	}
+
+	// Static persistent account config in YAML or env is deprecated and ignored without error.
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("persistent_browser_account_ids: [42]\nbrowser:\n  persistent_account_ids: [3, 4]\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	env = map[string]string{"ACH_SOLVER_TIMEOUT": "bad", "ACH_VLM_TIMEOUT": "0", "ACH_VLM_MAX_TOKENS": "63"}
-	cfg = load()
-	if !slices.Equal(cfg.Browser.PersistentAccountIDs, []int64{42}) || cfg.Solver != Default().Solver {
-		t.Fatal("legacy YAML or invalid environment fallback changed")
+	cfg, err := LoadWithEnvironment(path, func(key string) (string, bool) {
+		if key == "ACH_BROWSER_PERSISTENT_ACCOUNT_IDS" {
+			return "8,10", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatalf("deprecated persistent account config should warn and ignore, got error: %v", err)
+	}
+	if len(cfg.Browser.PersistentAccountIDs) != 0 || len(cfg.PersistentBrowserAccountIDs) != 0 {
+		t.Fatalf("deprecated persistent account IDs must be cleared, got browser=%v top=%v", cfg.Browser.PersistentAccountIDs, cfg.PersistentBrowserAccountIDs)
 	}
 }
 
@@ -142,28 +240,5 @@ func TestExampleConfigDefaults(t *testing.T) {
 	}
 	if !cfg.Browser.Stealth || cfg.Browser.Headful || cfg.Solver != Default().Solver || cfg.Evidence != (EvidenceConfig{ChallengeTraceRetentionDays: 7, ChallengeTraceMaxRows: 300}) {
 		t.Fatal("example does not match runtime defaults")
-	}
-}
-
-func TestPersistentBrowserAccountsAreExplicitAndValidated(t *testing.T) {
-	cfg, err := LoadWithEnvironment("", func(key string) (string, bool) {
-		if key == "ACH_BROWSER_PERSISTENT_ACCOUNT_IDS" {
-			return "8,10", true
-		}
-		return "", false
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(cfg.PersistentBrowserAccountIDs) != 2 || cfg.PersistentBrowserAccountIDs[0] != 8 || cfg.PersistentBrowserAccountIDs[1] != 10 {
-		t.Fatalf("unexpected persistent account IDs: %v", cfg.PersistentBrowserAccountIDs)
-	}
-	if _, err := LoadWithEnvironment("", func(key string) (string, bool) {
-		if key == "ACH_BROWSER_PERSISTENT_ACCOUNT_IDS" {
-			return "8,8", true
-		}
-		return "", false
-	}); err == nil {
-		t.Fatal("duplicate persistent account ID was accepted")
 	}
 }

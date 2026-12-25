@@ -193,12 +193,6 @@ type Options struct {
 	HTTPClient *http.Client
 }
 
-// OptionsFromEnv reads ACH_VLM_TIMEOUT and ACH_VLM_MAX_TOKENS with safe bounds.
-func OptionsFromEnv() Options {
-	env := config.SolverEnvironment()
-	return Options{Timeout: env.VLMTimeout, MaxTokens: env.VLMMaxTokens}
-}
-
 type Client struct {
 	providers []Provider
 	timeout   time.Duration
@@ -209,15 +203,6 @@ type Client struct {
 func NewClient(providers []Provider, options Options) (*Client, error) {
 	if len(providers) == 0 {
 		return nil, errors.New("at least one VLM provider is required")
-	}
-	if options.Timeout <= 0 || options.MaxTokens <= 0 {
-		env := OptionsFromEnv()
-		if options.Timeout <= 0 {
-			options.Timeout = env.Timeout
-		}
-		if options.MaxTokens <= 0 {
-			options.MaxTokens = env.MaxTokens
-		}
 	}
 	if options.Timeout <= 0 {
 		options.Timeout = config.Default().Solver.VLMTimeout

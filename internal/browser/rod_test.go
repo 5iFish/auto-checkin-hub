@@ -60,7 +60,6 @@ func TestHeadfulChromiumUnderXVFB(t *testing.T) {
 		t.Skip("requires Chromium")
 	}
 	t.Setenv("DISPLAY", "")
-	t.Setenv("ACH_BROWSER_CDP_URL", "")
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	manager := NewManager(Config{DataDir: t.TempDir(), Binary: bin, Headful: true})

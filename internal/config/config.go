@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"strconv"
@@ -23,7 +24,8 @@ type Config struct {
 	Solver    SolverConfig   `yaml:"solver"`
 	Evidence  EvidenceConfig `yaml:"evidence"`
 
-	// Legacy alias for browser.persistent_account_ids.
+	// Deprecated and ignored: static persistent browser account IDs are no longer active.
+	// Kept only so existing YAML files do not fail KnownFields decoding.
 	PersistentBrowserAccountIDs []int64 `yaml:"persistent_browser_account_ids,omitempty"`
 }
 
@@ -43,11 +45,13 @@ type ScheduleConfig struct {
 }
 
 type BrowserConfig struct {
-	Binary               string  `yaml:"bin"`
-	AgentBrowserBin      string  `yaml:"agent_browser_bin"`
-	CDPURL               string  `yaml:"cdp_url"`
-	Headful              bool    `yaml:"headful"`
-	Stealth              bool    `yaml:"stealth"`
+	Binary          string `yaml:"bin"`
+	AgentBrowserBin string `yaml:"agent_browser_bin"`
+	// Deprecated and rejected when non-empty: remote shared CDP is no longer supported.
+	CDPURL  string `yaml:"cdp_url,omitempty"`
+	Headful bool   `yaml:"headful"`
+	Stealth bool   `yaml:"stealth"`
+	// Deprecated and ignored: resident sessions are promoted automatically on auth/WAF blocks.
 	PersistentAccountIDs []int64 `yaml:"persistent_account_ids,omitempty"`
 }
 
@@ -101,17 +105,66 @@ func LoadWithEnvironment(path string, lookup func(string) (string, bool)) (Confi
 			}
 		}
 	}
-	if cfg.Browser.PersistentAccountIDs == nil {
-		cfg.Browser.PersistentAccountIDs = cfg.PersistentBrowserAccountIDs
+	if len(cfg.Browser.PersistentAccountIDs) > 0 || len(cfg.PersistentBrowserAccountIDs) > 0 {
+		log.Printf("config deprecation warning: browser.persistent_account_ids / persistent_browser_account_ids is deprecated and ignored; resident browser sessions are promoted automatically when blocked")
+		cfg.Browser.PersistentAccountIDs = nil
+		cfg.PersistentBrowserAccountIDs = nil
 	}
 	if err := cfg.applyEnvironment(lookup); err != nil {
 		return Config{}, err
 	}
-	cfg.PersistentBrowserAccountIDs = cfg.Browser.PersistentAccountIDs
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+func lookupEnvWithAlias(lookup func(string) (string, bool), canonical, legacy string) (value, key string, ok bool) {
+	legacyVal, hasLegacy := lookup(legacy)
+	if hasLegacy && strings.TrimSpace(legacyVal) != "" {
+		log.Printf("config deprecation warning: %s is deprecated; use %s instead", legacy, canonical)
+	}
+	if val, hasCanonical := lookup(canonical); hasCanonical && strings.TrimSpace(val) != "" {
+		return val, canonical, true
+	}
+	if hasLegacy && strings.TrimSpace(legacyVal) != "" {
+		return legacyVal, legacy, true
+	}
+	return "", "", false
+}
+
+func parseBoolEnv(key, raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%s must be a boolean (true/false/1/0/yes/no/on/off), got %q", key, raw)
+	}
+}
+
+func parseIntEnv(key, raw string) (int, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer: %w", key, err)
+	}
+	return n, nil
+}
+
+func parseDurationEnv(key, raw string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if _, err := strconv.Atoi(trimmed); err == nil {
+		trimmed += "s"
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a valid duration or whole seconds: %w", key, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("%s must be a positive duration", key)
+	}
+	return d, nil
 }
 
 func (c *Config) applyEnvironment(lookup func(string) (string, bool)) error {
@@ -128,27 +181,66 @@ func (c *Config) applyEnvironment(lookup func(string) (string, bool)) error {
 	setString("ACH_SCHEDULE_CHECKIN_AT", &c.Schedule.CheckInAt)
 	setString("ACH_SCHEDULE_TIMEZONE", &c.Schedule.Timezone)
 	setString("ACH_BROWSER_BIN", &c.Browser.Binary)
-	setString("ACH_BROWSER_CDP_URL", &c.Browser.CDPURL)
-	setString("ACH_AGENT_BROWSER_BIN", &c.Browser.AgentBrowserBin)
-	setBool := func(key string, dst *bool) {
+	if value, ok := lookup("ACH_BROWSER_CDP_URL"); ok {
+		c.Browser.CDPURL = value
+	}
+	if value, _, ok := lookupEnvWithAlias(lookup, "ACH_BROWSER_AGENT_BIN", "ACH_AGENT_BROWSER_BIN"); ok {
+		c.Browser.AgentBrowserBin = value
+	} else if _, hasCanonical := lookup("ACH_BROWSER_AGENT_BIN"); hasCanonical {
+		c.Browser.AgentBrowserBin = ""
+	}
+	if value, ok := lookup("ACH_BROWSER_PERSISTENT_ACCOUNT_IDS"); ok && strings.TrimSpace(value) != "" {
+		log.Printf("config deprecation warning: ACH_BROWSER_PERSISTENT_ACCOUNT_IDS is deprecated and ignored; resident browser sessions are promoted automatically when blocked")
+	}
+
+	setBool := func(key string, dst *bool) error {
 		value, ok := lookup(key)
-		if !ok {
-			return
+		if !ok || strings.TrimSpace(value) == "" {
+			return nil
 		}
-		switch strings.ToLower(strings.TrimSpace(value)) {
-		case "1", "true", "yes", "on":
-			*dst = true
-		case "0", "false", "no", "off":
-			*dst = false
+		parsed, err := parseBoolEnv(key, value)
+		if err != nil {
+			return err
 		}
+		*dst = parsed
+		return nil
 	}
-	setBool("ACH_BROWSER_HEADFUL", &c.Browser.Headful)
-	setBool("ACH_BROWSER_STEALTH", &c.Browser.Stealth)
-	// Saving evidence has always required an explicit, literal true.
-	if v, ok := lookup("ACH_BROWSER_SAVE_SCREENSHOTS"); ok {
-		c.Evidence.SaveScreenshots = v == "true"
+	if err := setBool("ACH_BROWSER_HEADFUL", &c.Browser.Headful); err != nil {
+		return err
 	}
-	c.Solver.applyEnvironment(lookup)
+	if err := setBool("ACH_BROWSER_STEALTH", &c.Browser.Stealth); err != nil {
+		return err
+	}
+	if raw, key, ok := lookupEnvWithAlias(lookup, "ACH_EVIDENCE_SAVE_SCREENSHOTS", "ACH_BROWSER_SAVE_SCREENSHOTS"); ok {
+		parsed, err := parseBoolEnv(key, raw)
+		if err != nil {
+			return err
+		}
+		c.Evidence.SaveScreenshots = parsed
+	}
+
+	if raw, ok := lookup("ACH_SOLVER_TIMEOUT"); ok && strings.TrimSpace(raw) != "" {
+		d, err := parseDurationEnv("ACH_SOLVER_TIMEOUT", raw)
+		if err != nil {
+			return err
+		}
+		c.Solver.Timeout = d
+	}
+	if raw, key, ok := lookupEnvWithAlias(lookup, "ACH_SOLVER_VLM_TIMEOUT", "ACH_VLM_TIMEOUT"); ok {
+		d, err := parseDurationEnv(key, raw)
+		if err != nil {
+			return err
+		}
+		c.Solver.VLMTimeout = d
+	}
+	if raw, key, ok := lookupEnvWithAlias(lookup, "ACH_SOLVER_VLM_MAX_TOKENS", "ACH_VLM_MAX_TOKENS"); ok {
+		n, err := parseIntEnv(key, raw)
+		if err != nil {
+			return err
+		}
+		c.Solver.VLMMaxTokens = n
+	}
+
 	for _, setting := range []struct {
 		key string
 		dst *int
@@ -157,59 +249,15 @@ func (c *Config) applyEnvironment(lookup func(string) (string, bool)) error {
 		{"ACH_EVIDENCE_CHALLENGE_TRACE_RETENTION_DAYS", &c.Evidence.ChallengeTraceRetentionDays},
 		{"ACH_EVIDENCE_CHALLENGE_TRACE_MAX_ROWS", &c.Evidence.ChallengeTraceMaxRows},
 	} {
-		if raw, ok := lookup(setting.key); ok {
-			n, err := strconv.Atoi(raw)
+		if raw, ok := lookup(setting.key); ok && strings.TrimSpace(raw) != "" {
+			n, err := parseIntEnv(setting.key, raw)
 			if err != nil {
-				return fmt.Errorf("%s must be an integer: %w", setting.key, err)
+				return err
 			}
 			*setting.dst = n
 		}
 	}
-	if value, ok := lookup("ACH_BROWSER_PERSISTENT_ACCOUNT_IDS"); ok {
-		c.Browser.PersistentAccountIDs = nil
-		for _, raw := range strings.Split(value, ",") {
-			if strings.TrimSpace(raw) == "" {
-				continue
-			}
-			id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-			if err != nil {
-				return fmt.Errorf("ACH_BROWSER_PERSISTENT_ACCOUNT_IDS must be comma-separated positive integers: %w", err)
-			}
-			c.Browser.PersistentAccountIDs = append(c.Browser.PersistentAccountIDs, id)
-		}
-	}
 	return nil
-}
-
-// SolverEnvironment preserves the standalone solver and LLM constructors' env overrides.
-func SolverEnvironment() SolverConfig {
-	var s SolverConfig
-	s.applyEnvironment(os.LookupEnv)
-	return s
-}
-
-func (s *SolverConfig) applyEnvironment(lookup func(string) (string, bool)) {
-	// Legacy timeouts accept Go durations or whole seconds. Invalid overrides are ignored.
-	setDuration := func(key string, dst *time.Duration) {
-		raw, ok := lookup(key)
-		if !ok {
-			return
-		}
-		raw = strings.TrimSpace(raw)
-		if _, err := strconv.Atoi(raw); err == nil {
-			raw += "s"
-		}
-		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
-			*dst = d
-		}
-	}
-	setDuration("ACH_SOLVER_TIMEOUT", &s.Timeout)
-	setDuration("ACH_VLM_TIMEOUT", &s.VLMTimeout)
-	if raw, ok := lookup("ACH_VLM_MAX_TOKENS"); ok {
-		if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n >= MinVLMMaxTokens && n <= MaxVLMMaxTokens {
-			s.VLMMaxTokens = n
-		}
-	}
 }
 
 func (c Config) Validate() error {
@@ -226,6 +274,9 @@ func (c Config) Validate() error {
 	}
 	if strings.TrimSpace(c.DataDir) == "" {
 		return errors.New("data_dir is required")
+	}
+	if strings.TrimSpace(c.Browser.CDPURL) != "" {
+		return errors.New("browser.cdp_url (ACH_BROWSER_CDP_URL) is no longer supported; remove it and use local Chromium")
 	}
 	if _, err := time.Parse("15:04", c.Schedule.CheckInAt); err != nil {
 		return fmt.Errorf("schedule.checkin_at must use HH:MM: %w", err)
@@ -247,17 +298,6 @@ func (c Config) Validate() error {
 	}
 	if c.Solver.VLMMaxTokens < MinVLMMaxTokens || c.Solver.VLMMaxTokens > MaxVLMMaxTokens {
 		return fmt.Errorf("solver.vlm_max_tokens must be between %d and %d", MinVLMMaxTokens, MaxVLMMaxTokens)
-	}
-	ids := c.Browser.PersistentAccountIDs
-	if ids == nil {
-		ids = c.PersistentBrowserAccountIDs
-	}
-	seen := map[int64]bool{}
-	for _, id := range ids {
-		if id <= 0 || seen[id] {
-			return errors.New("persistent_browser_account_ids must contain unique positive account IDs")
-		}
-		seen[id] = true
 	}
 	return nil
 }

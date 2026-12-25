@@ -40,7 +40,7 @@ func persistentTestOptions(accountID int64) OpenOptions {
 }
 
 func TestPersistentLeaseReusesSessionWithoutClosingIt(t *testing.T) {
-	manager := NewManager(Config{DataDir: t.TempDir(), PersistentAccountIDs: []int64{8}})
+	manager := NewManager(Config{DataDir: t.TempDir(), AutoResidentAccountIDs: []int64{8}})
 	options := OpenOptions{AccountID: 8, ProfileKey: "account:8", AllowedOrigins: []string{"https://site.test"}}
 	path, err := ProfilePath(manager.config.DataDir, options.ProfileKey)
 	if err != nil {
@@ -73,7 +73,7 @@ func TestPersistentLeaseReusesSessionWithoutClosingIt(t *testing.T) {
 }
 
 func TestPersistentSessionRejectsConcurrentLeaseAndSupportsReset(t *testing.T) {
-	manager := NewManager(Config{DataDir: t.TempDir(), PersistentAccountIDs: []int64{8}})
+	manager := NewManager(Config{DataDir: t.TempDir(), AutoResidentAccountIDs: []int64{8}})
 	options := OpenOptions{AccountID: 8, ProfileKey: "account:8", AllowedOrigins: []string{"https://site.test"}}
 	path, err := ProfilePath(manager.config.DataDir, options.ProfileKey)
 	if err != nil {
@@ -100,7 +100,7 @@ func TestPersistentSessionRejectsConcurrentLeaseAndSupportsReset(t *testing.T) {
 }
 
 func TestLoginRequiredAndChallengePersistentSessionIsReused(t *testing.T) {
-	manager := NewManager(Config{DataDir: t.TempDir(), Binary: "missing-chromium", PersistentAccountIDs: []int64{8}})
+	manager := NewManager(Config{DataDir: t.TempDir(), Binary: "missing-chromium", AutoResidentAccountIDs: []int64{8}})
 	options := OpenOptions{AccountID: 8, ProfileKey: "account:8", AllowedOrigins: []string{"https://site.test"}}
 	path, err := ProfilePath(manager.config.DataDir, options.ProfileKey)
 	if err != nil {
@@ -128,7 +128,7 @@ func TestLoginRequiredAndChallengePersistentSessionIsReused(t *testing.T) {
 }
 
 func TestDeadPersistentSessionIsRebuilt(t *testing.T) {
-	manager := NewManager(Config{DataDir: t.TempDir(), PersistentAccountIDs: []int64{8}})
+	manager := NewManager(Config{DataDir: t.TempDir(), AutoResidentAccountIDs: []int64{8}})
 	options := OpenOptions{AccountID: 8, ProfileKey: "account:8", AllowedOrigins: []string{"https://site.test"}}
 	path, err := ProfilePath(manager.config.DataDir, options.ProfileKey)
 	if err != nil {
@@ -151,7 +151,7 @@ func TestDeadPersistentSessionIsRebuilt(t *testing.T) {
 }
 
 func TestPersistentStatusDoesNotReportDeadSessionAsResident(t *testing.T) {
-	manager := NewManager(Config{DataDir: t.TempDir(), PersistentAccountIDs: []int64{8}})
+	manager := NewManager(Config{DataDir: t.TempDir(), AutoResidentAccountIDs: []int64{8}})
 	options := OpenOptions{AccountID: 8, ProfileKey: "account:8"}
 	path, err := ProfilePath(manager.config.DataDir, options.ProfileKey)
 	if err != nil {
@@ -165,7 +165,7 @@ func TestPersistentStatusDoesNotReportDeadSessionAsResident(t *testing.T) {
 }
 
 func TestPersistentSessionIsOptIn(t *testing.T) {
-	manager := NewManager(Config{PersistentAccountIDs: []int64{8, 10}})
+	manager := NewManager(Config{AutoResidentAccountIDs: []int64{8, 10}})
 	if !manager.persistentEnabled(8) || !manager.persistentEnabled(10) {
 		t.Fatal("configured accounts are not persistent")
 	}
@@ -287,7 +287,7 @@ func TestResetClearsPersistedAutoResidentMarker(t *testing.T) {
 }
 
 func TestResidentBrowserLimitEvictsLeastRecentlyUsedIdleSession(t *testing.T) {
-	manager := NewManager(Config{DataDir: t.TempDir(), PersistentAccountIDs: []int64{8, 10}})
+	manager := NewManager(Config{DataDir: t.TempDir(), AutoResidentAccountIDs: []int64{8, 10}})
 	if manager.maxResidents != 1 {
 		t.Fatalf("default resident limit = %d, want 1", manager.maxResidents)
 	}
@@ -341,7 +341,7 @@ func TestResidentBrowserLimitEvictsLeastRecentlyUsedIdleSession(t *testing.T) {
 }
 
 func TestResidentBrowserEvictsLeastRecentlyUsedIdleEntry(t *testing.T) {
-	manager := NewManager(Config{DataDir: t.TempDir(), PersistentAccountIDs: []int64{1, 2, 3, 4}})
+	manager := NewManager(Config{DataDir: t.TempDir(), AutoResidentAccountIDs: []int64{1, 2, 3, 4}})
 	manager.maxResidents = 3
 	now := time.Now()
 	paths := map[int64]string{}
@@ -393,7 +393,7 @@ func TestResidentBrowserEvictsLeastRecentlyUsedIdleEntry(t *testing.T) {
 }
 
 func TestResidentBrowserLimitDoesNotEvictActiveSession(t *testing.T) {
-	manager := NewManager(Config{DataDir: t.TempDir(), PersistentAccountIDs: []int64{8, 10}})
+	manager := NewManager(Config{DataDir: t.TempDir(), AutoResidentAccountIDs: []int64{8, 10}})
 	activeOptions := persistentTestOptions(8)
 	activePath, err := ProfilePath(manager.config.DataDir, activeOptions.ProfileKey)
 	if err != nil {
@@ -423,8 +423,8 @@ func TestResidentBrowserLimitDoesNotEvictActiveSession(t *testing.T) {
 func TestEvictedResidentStateIsSavedAndRestoredOnReopen(t *testing.T) {
 	saved := map[int64][]byte{}
 	manager := NewManager(Config{
-		DataDir:              t.TempDir(),
-		PersistentAccountIDs: []int64{8, 10},
+		DataDir:                t.TempDir(),
+		AutoResidentAccountIDs: []int64{8, 10},
 		SaveResidentState: func(accountID int64, state []byte) error {
 			saved[accountID] = append([]byte(nil), state...)
 			return nil
@@ -501,8 +501,8 @@ func TestResidentOpenFailureReleasesReservedSlot(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			loadState := []byte(nil)
 			manager := NewManager(Config{
-				DataDir:              t.TempDir(),
-				PersistentAccountIDs: []int64{8, 10},
+				DataDir:                t.TempDir(),
+				AutoResidentAccountIDs: []int64{8, 10},
 				LoadResidentState: func(accountID int64) ([]byte, error) {
 					if tc.loadErr != nil && accountID == 10 {
 						return nil, tc.loadErr
@@ -559,7 +559,7 @@ func TestResidentOpenFailureReleasesReservedSlot(t *testing.T) {
 }
 
 func TestOpenRetiresStaleResidentWhenCapacityIsBusy(t *testing.T) {
-	manager := NewManager(Config{DataDir: t.TempDir(), PersistentAccountIDs: []int64{8, 10}})
+	manager := NewManager(Config{DataDir: t.TempDir(), AutoResidentAccountIDs: []int64{8, 10}})
 	staleOptions := persistentTestOptions(8)
 	staleOptions.AllowedOrigins = []string{"https://old.test"}
 	activeOptions := persistentTestOptions(10)

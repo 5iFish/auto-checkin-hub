@@ -2,11 +2,9 @@ package browser
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -50,7 +48,7 @@ func TestRodLocalLoginOAuthAndActionGuards(t *testing.T) {
 	defer site.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	manager := NewManager(Config{DataDir: t.TempDir(), Binary: bin, Stealth: true, PersistentAccountIDs: []int64{4}})
+	manager := NewManager(Config{DataDir: t.TempDir(), Binary: bin, Stealth: true, AutoResidentAccountIDs: []int64{4}})
 	defer manager.Close()
 	options := OpenOptions{AccountID: 4, ProfileKey: "account:4", AllowedOrigins: []string{site.URL}}
 	session, err := manager.Open(ctx, options)
@@ -186,55 +184,4 @@ func waitState(t *testing.T, ctx context.Context, s Session, g Goal, predicate f
 	}
 	t.Fatal("本地页面状态未到达")
 	return State{}
-}
-
-func TestRodRemoteContextIsolation(t *testing.T) {
-	bin, found := launcher.LookPath()
-	if !found {
-		t.Skip("没有系统浏览器")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	l := launcher.New().Bin(bin).UserDataDir(t.TempDir()).Headless(true).Leakless(false)
-	endpoint, err := l.Launch()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Kill()
-	manager := NewManager(Config{DataDir: t.TempDir(), CDPURL: endpoint})
-	a, err := manager.Open(ctx, OpenOptions{ProfileKey: "a", AllowedOrigins: []string{"http://127.0.0.1"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer a.Close()
-	b, err := manager.Open(ctx, OpenOptions{ProfileKey: "b", AllowedOrigins: []string{"http://127.0.0.1"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer b.Close()
-	if err := a.SetCookies(ctx, []Cookie{{Name: "only-a", Value: "secret", Domain: "127.0.0.1", Path: "/"}}); err != nil {
-		t.Fatal(err)
-	}
-	// 共享远程 CDP 模式下涉及 agent-browser 必须 fail-closed，严禁靠 tab 序号猜测页面防止跨账号串号。
-	if _, err := a.Snapshot(ctx); !errors.Is(err, agentbrowser.ErrSharedCDPUnsupported) {
-		t.Fatalf("shared remote CDP Snapshot must fail closed with ErrSharedCDPUnsupported, got %v", err)
-	}
-	if err := a.Execute(ctx, llm.Decision{Action: llm.ActionClick, X: 10, Y: 10}); !errors.Is(err, agentbrowser.ErrSharedCDPUnsupported) {
-		t.Fatalf("shared remote CDP Execute must fail closed with ErrSharedCDPUnsupported, got %v", err)
-	}
-	cs, err := b.Cookies(ctx, []string{"http://127.0.0.1"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, c := range cs {
-		if strings.HasPrefix(c.Name, "only-a") {
-			t.Fatal("远程会话共享 Cookie")
-		}
-	}
-	if err := a.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := b.Cookies(ctx, []string{"http://127.0.0.1"}); err != nil {
-		t.Fatalf("关闭一个远程会话关闭了整个浏览器 %v", err)
-	}
 }

@@ -18,12 +18,9 @@ const (
 )
 
 // ResolveBinary resolves the agent-browser executable path with priority:
-// explicit config > ACH_AGENT_BROWSER_BIN > "agent-browser" on PATH.
+// explicit config > "agent-browser" on PATH.
 func ResolveBinary(configured string) (string, error) {
 	candidate := strings.TrimSpace(configured)
-	if candidate == "" {
-		candidate = strings.TrimSpace(os.Getenv(EnvBinary))
-	}
 	if candidate == "" {
 		candidate = DefaultBinary
 	}

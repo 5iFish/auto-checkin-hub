@@ -534,23 +534,22 @@ func (v *scriptedVision) Decide(ctx context.Context, req llm.DecisionRequest) (l
 }
 
 func TestVLMTransientRetriesClassifiedTraceTimeoutAndHTTP5xxReload(t *testing.T) {
-	// 1. Default solver timeout is 5m and ACH_SOLVER_TIMEOUT overrides it.
+	// 1. Default solver timeout is 5m; explicit Options.Timeout overrides it, and env is NOT read directly by solver.
 	factoryNoop := &fakeFactory{make: func(int) (browser.Session, error) { return &fakeSession{}, nil }}
-	t.Setenv("ACH_SOLVER_TIMEOUT", "")
+	t.Setenv("ACH_SOLVER_TIMEOUT", "7m")
 	sDef, err := New(Options{Browser: factoryNoop})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if sDef.options.Timeout != 5*time.Minute || sDef.options.TurnstilePassiveChecks != 12 {
-		t.Fatalf("unexpected defaults: timeout=%s turnstilePassive=%d", sDef.options.Timeout, sDef.options.TurnstilePassiveChecks)
+		t.Fatalf("unexpected defaults (solver must not read ACH_SOLVER_TIMEOUT directly): timeout=%s turnstilePassive=%d", sDef.options.Timeout, sDef.options.TurnstilePassiveChecks)
 	}
-	t.Setenv("ACH_SOLVER_TIMEOUT", "7m")
-	sEnv, err := New(Options{Browser: factoryNoop})
+	sOpt, err := New(Options{Browser: factoryNoop, Timeout: 7 * time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sEnv.options.Timeout != 7*time.Minute {
-		t.Fatalf("ACH_SOLVER_TIMEOUT not applied: %s", sEnv.options.Timeout)
+	if sOpt.options.Timeout != 7*time.Minute {
+		t.Fatalf("explicit Options.Timeout not applied: %s", sOpt.options.Timeout)
 	}
 
 	// 2. Single-step VLM transient failures retry without destroying browser session,

@@ -107,11 +107,9 @@ func run(configPath string) error {
 	browserManager := browser.NewManager(browser.Config{
 		DataDir:                cfg.DataDir,
 		Binary:                 cfg.Browser.Binary,
-		CDPURL:                 cfg.Browser.CDPURL,
 		Headful:                cfg.Browser.Headful,
 		Stealth:                cfg.Browser.Stealth,
 		AgentBrowserBin:        cfg.Browser.AgentBrowserBin,
-		PersistentAccountIDs:   cfg.Browser.PersistentAccountIDs,
 		AutoResidentAccountIDs: autoResidentIDs,
 		PersistResident: func(accountID int64, resident bool) error {
 			ids := make([]int64, 0, len(autoResidentIDs)+1)

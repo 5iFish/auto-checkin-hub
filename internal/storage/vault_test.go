@@ -9,15 +9,16 @@ import (
 	"testing"
 )
 
-func TestLoadOrCreateVaultUsesEnvironmentKey(t *testing.T) {
+func TestLoadOrCreateVaultUsesConfiguredKeyWithoutReadingEnv(t *testing.T) {
 	key := bytes.Repeat([]byte{0x19}, masterKeySize)
-	t.Setenv("ACH_MASTER_KEY", hex.EncodeToString(key))
+	// Sub-package storage must NOT read ACH_MASTER_KEY directly from environment.
+	t.Setenv("ACH_MASTER_KEY", hex.EncodeToString(bytes.Repeat([]byte{0x28}, masterKeySize)))
 	dir := t.TempDir()
-	vault, err := LoadOrCreateVault(dir, hex.EncodeToString(bytes.Repeat([]byte{0x28}, masterKeySize)))
+	vault, err := LoadOrCreateVault(dir, hex.EncodeToString(key))
 	if err != nil {
 		t.Fatal(err)
 	}
-	ciphertext, err := vault.Encrypt([]byte("environment-key"), nil)
+	ciphertext, err := vault.Encrypt([]byte("configured-key"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,18 +26,17 @@ func TestLoadOrCreateVaultUsesEnvironmentKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if plaintext, err := other.Decrypt(ciphertext, nil); err != nil || string(plaintext) != "environment-key" {
-		t.Fatalf("ACH_MASTER_KEY was not selected: plaintext=%q err=%v", plaintext, err)
+	if plaintext, err := other.Decrypt(ciphertext, nil); err != nil || string(plaintext) != "configured-key" {
+		t.Fatalf("configured master key was not selected: plaintext=%q err=%v", plaintext, err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "master.key")); !os.IsNotExist(err) {
-		t.Fatalf("environment key should not create a local key file, stat error=%v", err)
+		t.Fatalf("configured key should not create a local key file, stat error=%v", err)
 	}
 }
 
-func TestLoadOrCreateVaultRejectsInvalidEnvironmentKey(t *testing.T) {
-	t.Setenv("ACH_MASTER_KEY", "not-a-32-byte-key")
-	if _, err := LoadOrCreateVault(t.TempDir(), ""); err == nil {
-		t.Fatal("expected an invalid environment key to fail")
+func TestLoadOrCreateVaultRejectsInvalidConfiguredKey(t *testing.T) {
+	if _, err := LoadOrCreateVault(t.TempDir(), "not-a-32-byte-key"); err == nil {
+		t.Fatal("expected an invalid configured key to fail")
 	}
 }
 

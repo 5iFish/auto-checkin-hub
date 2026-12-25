@@ -208,21 +208,28 @@ func TestDefaultMaxTokensTimeoutEnvAndReasoningTruncation(t *testing.T) {
 		t.Fatalf("expected default max_tokens=2048 in payload, got %v", gotMaxTokens)
 	}
 
-	// 2. Environment overrides ACH_VLM_MAX_TOKENS and ACH_VLM_TIMEOUT.
-	t.Setenv("ACH_VLM_MAX_TOKENS", "3072")
-	t.Setenv("ACH_VLM_TIMEOUT", "120s")
-	cEnv, err := NewClient([]Provider{{Name: "deepseek", BaseURL: server.URL, Model: "deepseek-v4-1-flash", Enabled: true}}, OptionsFromEnv())
+	// 2. Explicit Options override timeout and max_tokens; env vars are NOT read directly by llm.
+	t.Setenv("ACH_VLM_MAX_TOKENS", "4096")
+	t.Setenv("ACH_VLM_TIMEOUT", "180s")
+	cDefault, err := NewClient([]Provider{{Name: "deepseek", BaseURL: server.URL, Model: "deepseek-v4-1-flash", Enabled: true}}, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cEnv.timeout != 120*time.Second || cEnv.maxTokens != 3072 {
-		t.Fatalf("env overrides not applied: timeout=%s maxTokens=%d", cEnv.timeout, cEnv.maxTokens)
+	if cDefault.timeout != 90*time.Second || cDefault.maxTokens != 2048 {
+		t.Fatalf("llm package must not read env directly: timeout=%s maxTokens=%d", cDefault.timeout, cDefault.maxTokens)
 	}
-	if _, _, err := cEnv.Decide(context.Background(), DecisionRequest{Image: []byte("png")}); err != nil {
+	cOpt, err := NewClient([]Provider{{Name: "deepseek", BaseURL: server.URL, Model: "deepseek-v4-1-flash", Enabled: true}}, Options{Timeout: 120 * time.Second, MaxTokens: 3072})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cOpt.timeout != 120*time.Second || cOpt.maxTokens != 3072 {
+		t.Fatalf("explicit options not applied: timeout=%s maxTokens=%d", cOpt.timeout, cOpt.maxTokens)
+	}
+	if _, _, err := cOpt.Decide(context.Background(), DecisionRequest{Image: []byte("png")}); err != nil {
 		t.Fatal(err)
 	}
 	if int(gotMaxTokens) != 3072 {
-		t.Fatalf("expected env max_tokens=3072 in payload, got %v", gotMaxTokens)
+		t.Fatalf("expected explicit max_tokens=3072 in payload, got %v", gotMaxTokens)
 	}
 
 	// 3. Reasoning model max_tokens truncation (finish_reason=length, content=null) + HTTP 4xx/5xx + timeout categories.

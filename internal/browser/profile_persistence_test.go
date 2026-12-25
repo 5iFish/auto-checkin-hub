@@ -47,7 +47,7 @@ func TestPersistentProfileStorageAndNativeFingerprint(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	dataDir := t.TempDir()
-	manager := NewManager(Config{DataDir: dataDir, Binary: bin, Headful: headful, Stealth: true, PersistentAccountIDs: []int64{8, 10}})
+	manager := NewManager(Config{DataDir: dataDir, Binary: bin, Headful: headful, Stealth: true, AutoResidentAccountIDs: []int64{8, 10}})
 	allowed := []string{site.URL}
 	first, err := manager.Open(ctx, OpenOptions{AccountID: 8, ProfileKey: "account:openminds", AllowedOrigins: allowed})
 	if err != nil {

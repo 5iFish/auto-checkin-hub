@@ -341,7 +341,7 @@ func TestPersistentStorageInjectionRearmsWithUpdatedToken(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	manager := NewManager(Config{DataDir: t.TempDir(), Binary: bin, Stealth: true, PersistentAccountIDs: []int64{92}})
+	manager := NewManager(Config{DataDir: t.TempDir(), Binary: bin, Stealth: true, AutoResidentAccountIDs: []int64{92}})
 	defer manager.Close()
 	open := func(token string) Session {
 		session, err := manager.Open(ctx, OpenOptions{

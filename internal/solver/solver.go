@@ -68,12 +68,12 @@ type Options struct {
 	Store   *storage.Store
 	Resolve func(context.Context, provider.ChallengeRequest) (Access, error)
 	// Persist 可将带域 Cookie 及 OAuth 结果原子写回本地 Vault；失败会终止成功返回。
-	Persist                func(context.Context, Access, Result) error
-	MaxSteps               int
-	PassiveChecks          int
-	TurnstilePassiveChecks int
-	PollInterval           time.Duration
-	Timeout                time.Duration
+	Persist                     func(context.Context, Access, Result) error
+	MaxSteps                    int
+	PassiveChecks               int
+	TurnstilePassiveChecks      int
+	PollInterval                time.Duration
+	Timeout                     time.Duration
 	MaxProxyAttempts            int
 	SaveScreenshots             bool
 	ChallengeTraceRetentionDays int
@@ -253,9 +253,6 @@ func ErrorSummary(err error) string {
 }
 
 func defaultSolverTimeout() time.Duration {
-	if d := config.SolverEnvironment().Timeout; d > 0 {
-		return d
-	}
 	return config.Default().Solver.Timeout
 }
 

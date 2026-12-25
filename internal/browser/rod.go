@@ -36,12 +36,11 @@ const maxResidentBrowsers = 1
 type Config struct {
 	DataDir string
 	Binary  string
-	CDPURL  string
 	Headful bool
 	// Stealth 控制是否移除 Chromium 的 enable-automation 默认标记，并关闭
 	// AutomationControlled Blink feature；不改写浏览器原生 UA 或页面指纹。
 	Stealth bool
-	// AgentBrowserBin 指定 agent-browser CLI 路径；为空时读取 ACH_AGENT_BROWSER_BIN，默认 "agent-browser"。
+	// AgentBrowserBin 指定 agent-browser CLI 路径；为空时默认 "agent-browser"。
 	AgentBrowserBin string
 	// AgentBrowserRunner 仅供单测注入 fake CLI，生产环境留空使用真实 agent-browser。
 	AgentBrowserRunner agentbrowser.CommandRunner
@@ -51,7 +50,6 @@ type Config struct {
 	AgentActionTimeout time.Duration
 	// NavigateTimeout 控制页面导航与 WaitLoad 的单次子超时；默认 30s。
 	NavigateTimeout        time.Duration
-	PersistentAccountIDs   []int64
 	AutoResidentAccountIDs []int64
 	PersistResident        func(int64, bool) error
 	LoadResidentState      func(int64) ([]byte, error)
@@ -98,15 +96,6 @@ type persistentSession struct {
 }
 
 func NewManager(config Config) *Manager {
-	if config.Binary == "" {
-		config.Binary = os.Getenv("ACH_BROWSER_BIN")
-	}
-	if config.CDPURL == "" {
-		config.CDPURL = os.Getenv("ACH_BROWSER_CDP_URL")
-	}
-	if config.AgentBrowserBin == "" {
-		config.AgentBrowserBin = os.Getenv(agentbrowser.EnvBinary)
-	}
 	manager := &Manager{
 		config:        config,
 		active:        map[string]bool{},
@@ -173,13 +162,6 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 		return nil, err
 	}
 	if !m.persistentEnabled(options.AccountID) {
-		if m.config.CDPURL != "" {
-			session, err := m.openFresh(ctx, options)
-			if err != nil {
-				return nil, err
-			}
-			return &managedSession{Session: session, manager: m, options: options}, nil
-		}
 		return m.openPooled(ctx, options)
 	}
 	path, err := ProfilePath(m.config.DataDir, options.ProfileKey)
@@ -507,9 +489,6 @@ func (m *Manager) openPooled(ctx context.Context, options OpenOptions) (Session,
 }
 
 func (m *Manager) startSharedPool() (*sharedBrowserPool, error) {
-	if m.config.CDPURL != "" {
-		return nil, errors.New("ordinary shared browser pooling requires an owned local Chromium process")
-	}
 	bin := m.config.Binary
 	if bin == "" {
 		var found bool
@@ -715,11 +694,6 @@ func (p *sharedBrowserPool) profileName() string {
 }
 
 func (m *Manager) persistentEnabled(accountID int64) bool {
-	for _, id := range m.config.PersistentAccountIDs {
-		if id == accountID {
-			return true
-		}
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.autoResidents[accountID]
@@ -760,7 +734,7 @@ func proxyFingerprint(p *Proxy) string {
 func (m *Manager) PersistentStatuses() []PersistentStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	statuses := make([]PersistentStatus, 0, len(m.config.PersistentAccountIDs))
+	statuses := make([]PersistentStatus, 0, len(m.autoResidents))
 	seen := map[int64]bool{}
 	for path, entry := range m.persistent {
 		alive := isSessionAlive(entry.session)
@@ -771,11 +745,6 @@ func (m *Manager) PersistentStatuses() []PersistentStatus {
 		if !seen[id] {
 			statuses = append(statuses, PersistentStatus{AccountID: id, Configured: true})
 			seen[id] = true
-		}
-	}
-	for _, id := range m.config.PersistentAccountIDs {
-		if !seen[id] {
-			statuses = append(statuses, PersistentStatus{AccountID: id, Configured: true})
 		}
 	}
 	return statuses
@@ -877,7 +846,7 @@ func (m *Manager) Close() error {
 }
 
 func (m *Manager) openFresh(ctx context.Context, options OpenOptions) (Session, error) {
-	return m.openFreshEndpoint(ctx, options, m.config.CDPURL, false)
+	return m.openFreshEndpoint(ctx, options, "", false)
 }
 
 func (m *Manager) openFreshEndpoint(ctx context.Context, options OpenOptions, cdpEndpoint string, ownedPool bool) (Session, error) {
@@ -950,10 +919,6 @@ func (m *Manager) openFreshEndpoint(ctx context.Context, options OpenOptions, cd
 		parsed.Scheme = scheme
 		proxyURL = parsed.String()
 		if (scheme == "socks5" || scheme == "socks5h") && (options.Proxy.Username != "" || options.Proxy.Password != "") {
-			if remote && !ownedPool {
-				fail()
-				return nil, errors.New("远程 CDP 的认证 SOCKS5 代理需要在浏览器主机上配置桥接，禁止指向本机回环地址")
-			}
 			bridge, err = newSOCKSBridge(life, *options.Proxy)
 			if err != nil {
 				fail()
@@ -1046,7 +1011,6 @@ func (m *Manager) openFreshEndpoint(ctx context.Context, options OpenOptions, cd
 		goal:               options.Goal,
 		random:             rand.New(rand.NewSource(time.Now().UnixNano())),
 		cdpEndpoint:        endpoint,
-		sharedCDP:          remote && !ownedPool,
 		agentBin:           m.config.AgentBrowserBin,
 		agentRunner:        m.config.AgentBrowserRunner,
 		agentTimeout:       m.config.AgentStepTimeout,
@@ -1201,7 +1165,6 @@ type rodSession struct {
 	options            OpenOptions
 	random             *rand.Rand
 	cdpEndpoint        string
-	sharedCDP          bool
 	pool               *sharedBrowserPool
 	ownedProfilePath   string
 	agentBin           string
@@ -1659,9 +1622,6 @@ func (s *rodSession) ensureAgentBrowserLocked(ctx context.Context) (*agentbrowse
 	if s.agent != nil {
 		return s.agent, nil
 	}
-	if s.sharedCDP {
-		return nil, agentbrowser.ErrSharedCDPUnsupported
-	}
 	info, err := s.page.Context(ctx).Info()
 	if err != nil {
 		return nil, fmt.Errorf("读取专用浏览器页面信息失败: %w", err)
@@ -1675,7 +1635,6 @@ func (s *rodSession) ensureAgentBrowserLocked(ctx context.Context) (*agentbrowse
 	client, err := agentbrowser.Attach(ctx, agentbrowser.AttachConfig{
 		Binary:           s.agentBin,
 		CDPEndpoint:      s.cdpEndpoint,
-		SharedCDP:        s.sharedCDP,
 		ExpectedTargetID: string(s.page.TargetID),
 		RequireTargetID:  s.pool != nil,
 		ExpectedURL:      info.URL,
@@ -1701,9 +1660,6 @@ func (s *rodSession) ensureAgentBrowserLocked(ctx context.Context) (*agentbrowse
 func (s *rodSession) Snapshot(ctx context.Context) (Snapshot, error) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	if s.sharedCDP {
-		return Snapshot{}, agentbrowser.ErrSharedCDPUnsupported
-	}
 	verifiedURL, err := s.authorizedURL(ctx)
 	if err != nil {
 		return Snapshot{}, err
@@ -1792,9 +1748,6 @@ func (s *rodSession) Snapshot(ctx context.Context) (Snapshot, error) {
 func (s *rodSession) CaptureDOMState(ctx context.Context, goal Goal) (*DOMSnapshot, error) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	if s.sharedCDP {
-		return nil, agentbrowser.ErrSharedCDPUnsupported
-	}
 	verifiedURL, err := s.authorizedURL(ctx)
 	if err != nil {
 		return nil, err
@@ -1914,9 +1867,6 @@ func shouldArmNetworkCapture(d llm.Decision) bool {
 func (s *rodSession) Execute(ctx context.Context, d llm.Decision) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	if s.sharedCDP {
-		return agentbrowser.ErrSharedCDPUnsupported
-	}
 	if err := d.Validate(); err != nil {
 		return err
 	}

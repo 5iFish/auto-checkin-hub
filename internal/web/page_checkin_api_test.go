@@ -40,7 +40,6 @@ func TestPageCheckInAccountAPIAndDiagnostics(t *testing.T) {
 	defer store.Close()
 
 	cfg := config.Default()
-	cfg.Browser.CDPURL = "https://cdp.example.test/hidden"
 	cfg.Evidence = config.EvidenceConfig{SaveScreenshots: true, ChallengeTraceRetentionDays: 3, ChallengeTraceMaxRows: 42}
 	authenticator, err := auth.New(auth.Config{AdminToken: "diag-token", SessionKey: vault.DeriveKey("session-signing")})
 	if err != nil {
@@ -70,9 +69,9 @@ func TestPageCheckInAccountAPIAndDiagnostics(t *testing.T) {
 		t.Fatalf("system info missing agent_browser diagnostic: %d %s", info.Code, info.Body.String())
 	}
 
-	for _, want := range []string{`"shared_cdp":true`, `"screenshots_enabled":true`, `"challenge_trace_retention_days":3`, `"challenge_trace_max_rows":42`} {
-		if !strings.Contains(info.Body.String(), want) || strings.Contains(info.Body.String(), cfg.Browser.CDPURL) {
-			t.Fatalf("system info must report %s without exposing the CDP URL", want)
+	for _, want := range []string{`"screenshots_enabled":true`, `"challenge_trace_retention_days":3`, `"challenge_trace_max_rows":42`} {
+		if !strings.Contains(info.Body.String(), want) {
+			t.Fatalf("system info must report %s, got %s", want, info.Body.String())
 		}
 	}
 	prefs := doRequest(handler, http.MethodGet, "/api/v1/preferences", login.Token, nil)

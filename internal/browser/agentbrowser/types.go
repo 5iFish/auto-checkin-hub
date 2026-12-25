@@ -12,7 +12,6 @@ import (
 
 const (
 	DefaultBinary        = "agent-browser"
-	EnvBinary            = "ACH_AGENT_BROWSER_BIN"
 	EngineName           = "agent-browser"
 	defaultStepTimeout   = 20 * time.Second
 	defaultActionTimeout = 7 * time.Second
@@ -79,7 +78,7 @@ func (e *Error) Is(target error) bool {
 var (
 	ErrUnavailable = &Error{
 		Category: CategoryUnavailable,
-		Message:  "agent-browser CLI 不可用或未安装；请检查 ACH_AGENT_BROWSER_BIN 配置",
+		Message:  "agent-browser CLI 不可用或未安装；请检查 ACH_BROWSER_AGENT_BIN 配置",
 	}
 	ErrSharedCDPUnsupported = &Error{
 		Category: CategorySharedCDPUnsupported,
