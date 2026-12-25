@@ -91,10 +91,12 @@ func (b *proxyScopeBrowser) snapshotOpens() []browser.OpenOptions {
 
 type proxyScopeSession struct{}
 
-func (*proxyScopeSession) Navigate(context.Context, string) error              { return nil }
-func (*proxyScopeSession) SetCookies(context.Context, []browser.Cookie) error  { return nil }
-func (*proxyScopeSession) Snapshot(context.Context) (browser.Snapshot, error)  { return browser.Snapshot{}, nil }
-func (*proxyScopeSession) Execute(context.Context, llm.Decision) error         { return nil }
+func (*proxyScopeSession) Navigate(context.Context, string) error             { return nil }
+func (*proxyScopeSession) SetCookies(context.Context, []browser.Cookie) error { return nil }
+func (*proxyScopeSession) Snapshot(context.Context) (browser.Snapshot, error) {
+	return browser.Snapshot{}, nil
+}
+func (*proxyScopeSession) Execute(context.Context, llm.Decision) error { return nil }
 func (*proxyScopeSession) FillLogin(context.Context, browser.LoginInput) (bool, error) {
 	return false, nil
 }

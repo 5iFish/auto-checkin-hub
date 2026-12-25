@@ -54,10 +54,15 @@ func TestMissingMainDocumentStopsJob(t *testing.T) {
 	store := testEngineStore(t)
 	id := addTestAccount(t, store)
 	// A missing page should consume neither another proxy nor another job attempt.
-	for _, name := range []string{"first", "second"} {
-		if _, err := store.CreateProxy(ctx, storage.Proxy{Name: name, URL: "http://" + name + ".test:8080", AccountID: id, Enabled: true, Healthy: true}); err != nil {
-			t.Fatal(err)
-		}
+	proxyID, err := store.CreateProxy(ctx, storage.Proxy{Name: "first", URL: "http://first.test:8080", Enabled: true, Healthy: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateAccount(ctx, id, storage.AccountInput{
+		Name: "doc-status-account", SiteType: "newapi", BaseURL: "https://site.test", Enabled: true,
+		AuthMode: "token", CheckInMode: "browser_action", CheckInAt: "09:00", Timezone: "Asia/Shanghai", ProxyID: proxyID,
+	}); err != nil {
+		t.Fatal(err)
 	}
 	p := new(documentProbe)
 	s, err := solver.New(solver.Options{

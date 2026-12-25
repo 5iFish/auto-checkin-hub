@@ -459,44 +459,7 @@ func (s *Solver) proxyCandidates(ctx context.Context, accountID int64) ([]storag
 		}
 		return []storage.Proxy{proxy}, nil
 	}
-	// Legacy compatibility: honor proxies explicitly assigned to this account via
-	// proxy.AccountID (> 0), but never apply unbound proxies (AccountID == 0)
-	// globally. Accounts with no explicit proxy binding always connect directly.
-	all, err := s.options.Store.ListProxies(ctx)
-	if err != nil {
-		return nil, err
-	}
-	candidates := []storage.Proxy{}
-	hasBound := false
-	hasEnabled := false
-	for _, p := range all {
-		if p.AccountID != accountID {
-			continue
-		}
-		hasBound = true
-		if p.Enabled {
-			hasEnabled = true
-			if p.Healthy {
-				candidates = append(candidates, p)
-			}
-		}
-	}
-	sort.SliceStable(candidates, func(i, j int) bool {
-		return candidates[i].Priority < candidates[j].Priority
-	})
-	if len(candidates) == 0 {
-		if hasEnabled {
-			return nil, errors.New("绑定的代理不可用，禁止静默直连")
-		}
-		if hasBound {
-			return nil, errors.New("绑定的代理已停用，禁止静默直连")
-		}
-		return []storage.Proxy{{}}, nil
-	}
-	if len(candidates) > s.options.MaxProxyAttempts {
-		candidates = candidates[:s.options.MaxProxyAttempts]
-	}
-	return candidates, nil
+	return []storage.Proxy{{}}, nil
 }
 
 // connectionError 表示浏览器会话层面的失败，并保留根因以便区分真正的代理连通性故障。
@@ -750,7 +713,6 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		log.Printf("solver page_observed account=%d goal=%s round=%d phase=page_observation http_status=%d business_confirmation=pending", a.AccountID, visualCategory(a.Goal.Kind), round, lastPassiveState.DocumentStatus)
 	}
 	loginAttempts := map[string]int{}
-	modelOffset := 0
 	consecutiveVLMFailures := 0
 	consecutiveUnverifiedDone := 0
 	consecutiveStaticRetries := 0
@@ -1017,7 +979,6 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			Height:           snapshot.Height,
 			Attempt:          step,
 			ChallengePending: challengeAware && (state.Challenge || state.SubmitLocked),
-			StartProvider:    modelOffset,
 		}
 		vlmStart := time.Now()
 		decision, model, err := s.options.Vision.Decide(ctx, visual)
@@ -1051,7 +1012,6 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 				Category: category,
 				Message:  vlmErrorMessage(category),
 			}
-			modelOffset++
 			if consecutiveVLMFailures >= maxConsecutiveVLMFailures {
 				return Result{}, lastVLMError
 			}
@@ -1094,10 +1054,6 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		execDuration := time.Since(execStart)
 		if err != nil {
 			status = "failed"
-			modelOffset++
-		}
-		if decision.Action == llm.ActionRetry || decision.Action == llm.ActionDone {
-			modelOffset++
 		}
 		execErrCategory := ""
 		if fatalExecErr != nil {

@@ -37,10 +37,8 @@
     return node;
   }
   function proxyBindingSummary(item) {
-    const bindings = [];
-    if (item.bound_accounts?.length) bindings.push(`已绑定账号：${item.bound_accounts.join('、')}`);
-    if (item.account_id) bindings.push(`旧版单账号绑定 #${item.account_id}`);
-    return bindings.length ? bindings.join(' · ') : '未绑定账号（仅在账号编辑页手动绑定后生效）';
+    if (item.bound_accounts?.length) return `已绑定账号：${item.bound_accounts.join('、')}`;
+    return '未绑定账号（仅在账号编辑页手动绑定后生效）';
   }
   async function load(kind) {
     const spec = resources[kind]; const list = document.querySelector(`#${kind}-list`);
@@ -70,8 +68,8 @@
           badges.append(el('span', '连接异常', 'account-status is-error'));
         }
         heading.append(titleGroup, badges);
-        const detail = kind === 'llm' ? `模型 ${item.config?.model || '未配置'} · ${item.config?.base_url || '未配置'} · 优先级 ${item.priority}`
-          : kind === 'proxies' ? `${item.url} · ${proxyBindingSummary(item)} · 优先级 ${item.priority} · ${item.healthy ? '可用' : '连接失败，请检查'}（失败 ${item.failure_count} 次）`
+        const detail = kind === 'llm' ? `模型 ${item.config?.model || '未配置'} · ${item.config?.base_url || '未配置'}`
+          : kind === 'proxies' ? `${item.url} · ${proxyBindingSummary(item)} · ${item.healthy ? '可用' : '连接失败，请检查'}（失败 ${item.failure_count} 次）`
             : `${item.type} · 敏感配置仅显示已配置状态`;
         main.append(heading, el('p', detail, 'account-facts'));
 
@@ -142,11 +140,6 @@
       field('url', 'HTTP(S) / SOCKS5 代理地址', item.url, 'url').required = true;
       field('username', '用户名（留空保留）', '', 'password');
       field('password', '密码（留空保留）', '', 'password');
-      field('priority', '排序优先级', item.priority || 0, 'number');
-      if (item.account_id) {
-        const keepLegacy = field('keep_legacy_account', `保留旧版单账号绑定（账号 #${item.account_id}，取消勾选则解绑）`, true, 'checkbox');
-        keepLegacy.closest?.('.checkbox-field')?.classList?.add('field-wide');
-      }
       fields.append(el('p', '代理不会全局自动生效；保存后请在「账号与签到」中编辑目标账号并选择专属代理，未绑定代理的账号一律直连。', 'security-note field-wide'));
     } else {
       const type = field('type', '渠道类型', item.type || 'telegram', 'text', [['telegram', 'Telegram Bot'], ['feishu', '飞书机器人'], ['wecom', '企业微信机器人'], ['webhook', '通用 Webhook']]);
@@ -177,12 +170,9 @@
     event.preventDefault(); const { kind, item } = editing; const spec = resources[kind];
     const val = (name) => form.elements.namedItem(name)?.value || '';
     const data = { name: val('name'), enabled: form.elements.enabled.checked };
-    if (kind === 'llm') Object.assign(data, { provider_type: 'openai-compatible', config: { base_url: val('base_url'), model: val('model') }, api_key: val('api_key'), priority: 0, enabled: true });
+    if (kind === 'llm') Object.assign(data, { provider_type: 'openai-compatible', config: { base_url: val('base_url'), model: val('model') }, api_key: val('api_key'), enabled: true });
     else if (kind === 'proxies') {
-      Object.assign(data, { url: val('url'), username: val('username'), password: val('password'), priority: Number(val('priority')) });
-      if (item.account_id) {
-        data.account_id = form.elements.namedItem('keep_legacy_account')?.checked ? item.account_id : 0;
-      }
+      Object.assign(data, { url: val('url'), username: val('username'), password: val('password') });
     }
     else {
       data.type = val('type'); data.config = {}; data.secrets = {};

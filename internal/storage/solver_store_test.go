@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -89,14 +90,14 @@ func TestLLMProviderCRUDMasksAndEncryptsAPIKey(t *testing.T) {
 	ctx := context.Background()
 	store := newTestStore(t)
 	firstID, err := store.CreateLLMProvider(ctx, LLMProvider{
-		Name: "backup", ProviderType: "openai-compatible", APIKey: "sk-test-secret-value",
-		Priority: 20, Enabled: true, Config: map[string]any{"base_url": "https://llm.example/v1", "model": "vision-a"},
+		Name: "first", ProviderType: "openai-compatible", APIKey: "sk-test-secret-value",
+		Enabled: true, Config: map[string]any{"base_url": "https://llm.example/v1", "model": "vision-a"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	primaryID, err := store.CreateLLMProvider(ctx, LLMProvider{
-		Name: "primary", ProviderType: "openai-compatible", APIKey: "key-primary", Priority: 1, Enabled: true,
+	secondID, err := store.CreateLLMProvider(ctx, LLMProvider{
+		Name: "second", ProviderType: "openai-compatible", APIKey: "key-second", Enabled: true,
 		Config: map[string]any{"base_url": "https://llm.example/v1", "model": "vision-b"},
 	})
 	if err != nil {
@@ -106,8 +107,8 @@ func TestLLMProviderCRUDMasksAndEncryptsAPIKey(t *testing.T) {
 	if err := store.DB().QueryRowContext(ctx, `SELECT CAST(secret_ciphertext AS TEXT), config_json FROM llm_providers WHERE id = ?`, firstID).Scan(&ciphertext, &config); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(ciphertext, "sk-test-secret-value") || strings.Contains(config, "sk-test-secret-value") || strings.Contains(config, "api_key") {
-		t.Fatalf("secret leaked to plaintext storage: cipher=%q config=%q", ciphertext, config)
+	if strings.Contains(ciphertext, "sk-test-secret-value") || strings.Contains(config, "sk-test-secret-value") || strings.Contains(config, "api_key") || strings.Contains(config, "_ach_priority") {
+		t.Fatalf("secret or deprecated priority leaked to storage: cipher=%q config=%q", ciphertext, config)
 	}
 	masked, err := store.GetLLMProvider(ctx, firstID)
 	if err != nil {
@@ -124,17 +125,16 @@ func TestLLMProviderCRUDMasksAndEncryptsAPIKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(all) != 2 || all[0].ID != primaryID || all[1].ID != firstID {
-		t.Fatalf("providers were not priority-sorted: %#v", all)
+	if len(all) != 2 || all[0].ID != firstID || all[1].ID != secondID {
+		t.Fatalf("providers were not ID-sorted: %#v", all)
 	}
 	enabled, err := store.ListEnabledLLMProviders(ctx)
-	if err != nil || len(enabled) != 1 || enabled[0].APIKey != "key-primary" {
+	if err != nil || len(enabled) != 1 || enabled[0].APIKey != "sk-test-secret-value" {
 		t.Fatalf("enabled provider retrieval failed: %#v, %v", enabled, err)
 	}
 	updated := revealed
-	updated.Name = "backup-v2"
+	updated.Name = "first-v2"
 	updated.APIKey = "rotated-secret"
-	updated.Priority = 0
 	if err := store.UpdateLLMProvider(ctx, updated); err != nil {
 		t.Fatal(err)
 	}
@@ -142,10 +142,10 @@ func TestLLMProviderCRUDMasksAndEncryptsAPIKey(t *testing.T) {
 	if err != nil || after.APIKey != "rotated-secret" || after.Version != 2 {
 		t.Fatalf("provider update failed: %#v, %v", after, err)
 	}
-	if err := store.DeleteLLMProvider(ctx, primaryID); err != nil {
+	if err := store.DeleteLLMProvider(ctx, secondID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.GetLLMProvider(ctx, primaryID); err == nil {
+	if _, err := store.GetLLMProvider(ctx, secondID); err == nil {
 		t.Fatal("deleted provider still exists")
 	}
 }
@@ -162,14 +162,19 @@ func TestProxyCRUDEncryptionSelectionAndHealth(t *testing.T) {
 		t.Fatal(err)
 	}
 	accountProxyID, err := store.CreateProxy(ctx, Proxy{
-		Name: "account", URL: "http://proxyuser:proxypass@127.0.0.1:9000", AccountID: accountID,
-		Priority: 1, Enabled: true,
+		Name: "account", URL: "http://proxyuser:proxypass@127.0.0.1:9000", Enabled: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := store.UpdateAccount(ctx, accountID, AccountInput{
+		Name: "proxy-account", SiteType: "newapi", BaseURL: "https://site.example", Enabled: true,
+		AuthMode: "token", CheckInMode: "api", CheckInAt: "09:00", Timezone: "Asia/Shanghai", ProxyID: accountProxyID,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	defaultID, err := store.CreateProxy(ctx, Proxy{
-		Name: "default", URL: "socks5://default-user:default-pass@127.0.0.1:9001", Priority: 2, Enabled: true,
+		Name: "default", URL: "socks5://default-user:default-pass@127.0.0.1:9001", Enabled: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -381,10 +386,6 @@ func TestProxyScopeStrictPerAccountBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacyDisabledID, err := store.CreateAccount(ctx, "legacy-disabled", "newapi", "https://legacy.example")
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	unhealthyUnboundProxyID, err := store.CreateProxy(ctx, Proxy{
 		Name: "unhealthy-unbound", URL: "http://127.0.0.1:7892", Enabled: true, FailureCount: proxyFailureThreshold, Healthy: false,
@@ -403,15 +404,6 @@ func TestProxyScopeStrictPerAccountBinding(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
-	}
-	if _, err := store.CreateProxy(ctx, Proxy{
-		Name: "legacy-disabled", URL: "http://127.0.0.1:7895", AccountID: legacyDisabledID, Enabled: false,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := store.CreateProxy(ctx, Proxy{Name: "negative", URL: "http://127.0.0.1:7896", AccountID: -1, Enabled: true}); err == nil {
-		t.Fatal("negative proxy account_id must be rejected")
 	}
 
 	bind := func(accountID int64, name string, proxyID int64) {
@@ -453,9 +445,94 @@ func TestProxyScopeStrictPerAccountBinding(t *testing.T) {
 	if _, err := store.SelectProxy(ctx, boundDisabledID); err == nil || err == sql.ErrNoRows {
 		t.Fatalf("disabled bound proxy must error in SelectProxy: %v", err)
 	}
+}
 
-	// Legacy disabled account-scoped proxy must also refuse silent direct.
-	if _, err := store.SelectProxy(ctx, legacyDisabledID); err == nil || err == sql.ErrNoRows {
-		t.Fatalf("legacy disabled bound proxy must error in SelectProxy: %v", err)
+func TestMigrateLegacyProxyBindingsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	vault, err := NewVault(bytes.Repeat([]byte{0x33}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(dir, vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unboundAccID, err := store.CreateAccount(ctx, "unbound-legacy", "newapi", "https://unbound.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alreadyBoundAccID, err := store.CreateAccount(ctx, "already-bound", "newapi", "https://bound.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	existingProxyID, err := store.CreateProxy(ctx, Proxy{Name: "existing", URL: "http://127.0.0.1:7800", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateAccount(ctx, alreadyBoundAccID, AccountInput{
+		Name: "already-bound", SiteType: "newapi", BaseURL: "https://bound.example", Enabled: true,
+		AuthMode: "token", CheckInMode: "api", CheckInAt: "09:00", Timezone: "Asia/Shanghai", ProxyID: existingProxyID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	legacy1ID, err := store.CreateProxy(ctx, Proxy{Name: "legacy-1", URL: "http://127.0.0.1:7801", Username: "u1", Password: "p1", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy2ID, err := store.CreateProxy(ctx, Proxy{Name: "legacy-2", URL: "http://127.0.0.1:7802", Username: "u2", Password: "p2", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Overwrite auth_ciphertext with legacy JSON containing account_id and priority.
+	seedLegacy := func(proxyID, accountID int64, user, pass string) {
+		t.Helper()
+		raw := []byte(`{"username":"` + user + `","password":"` + pass + `","account_id":` + strconv.FormatInt(accountID, 10) + `,"priority":9,"enabled":true,"healthy":true,"failure_count":0}`)
+		ct, encErr := vault.Encrypt(raw, proxyAAD(proxyID))
+		if encErr != nil {
+			t.Fatal(encErr)
+		}
+		if _, execErr := store.DB().ExecContext(ctx, `UPDATE proxies SET auth_ciphertext = ? WHERE id = ?`, ct, proxyID); execErr != nil {
+			t.Fatal(execErr)
+		}
+	}
+	seedLegacy(legacy1ID, unboundAccID, "u1", "p1")
+	seedLegacy(legacy2ID, alreadyBoundAccID, "u2", "p2")
+
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-open triggers automatic idempotent legacy proxy binding migration.
+	store, err = Open(dir, vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	acc1, err := store.GetAccount(ctx, unboundAccID)
+	if err != nil || acc1.ProxyID != legacy1ID {
+		t.Fatalf("expected unbound account migrated to legacy proxy %d, got %+v err=%v", legacy1ID, acc1, err)
+	}
+	acc2, err := store.GetAccount(ctx, alreadyBoundAccID)
+	if err != nil || acc2.ProxyID != existingProxyID {
+		t.Fatalf("expected already-bound account to keep existing proxy %d, got %+v err=%v", existingProxyID, acc2, err)
+	}
+
+	// Verify credentials were preserved and legacy account_id field was stripped.
+	p1, err := store.GetProxy(ctx, legacy1ID)
+	if err != nil || p1.Username != "u1" || p1.Password != "p1" || !p1.Enabled || !p1.Healthy {
+		t.Fatalf("migrated proxy credentials corrupted: %+v err=%v", p1, err)
+	}
+	verBefore := p1.Version
+	if err := store.MigrateLegacyProxyBindings(ctx); err != nil {
+		t.Fatal(err)
+	}
+	p1After, err := store.GetProxy(ctx, legacy1ID)
+	if err != nil || p1After.Version != verBefore {
+		t.Fatalf("re-running migration should be a no-op (version %d -> %d, err=%v)", verBefore, p1After.Version, err)
 	}
 }

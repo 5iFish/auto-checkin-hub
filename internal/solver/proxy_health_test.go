@@ -36,7 +36,7 @@ func reachableProxyURL(t *testing.T) string {
 func TestBrowserOpenFailureDoesNotMarkReachableProxyUnhealthy(t *testing.T) {
 	ctx := context.Background()
 	store, id := testStore(t)
-	proxyID, err := store.CreateProxy(ctx, storage.Proxy{Name: "bound", URL: reachableProxyURL(t), AccountID: id, Enabled: true, Priority: 1})
+	proxyID, err := store.CreateProxy(ctx, storage.Proxy{Name: "bound", URL: reachableProxyURL(t), Enabled: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func TestBrowserOpenFailureDoesNotMarkReachableProxyUnhealthy(t *testing.T) {
 func TestUnreachableProxyIsCountedAsProxyFailure(t *testing.T) {
 	ctx := context.Background()
 	store, id := testStore(t)
-	proxyID, err := store.CreateProxy(ctx, storage.Proxy{Name: "dead", URL: "http://127.0.0.1:9", AccountID: id, Enabled: true, Priority: 1})
+	proxyID, err := store.CreateProxy(ctx, storage.Proxy{Name: "dead", URL: "http://127.0.0.1:9", Enabled: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func TestUnreachableProxyIsCountedAsProxyFailure(t *testing.T) {
 func TestNavigateFailureDoesNotMarkProxyUnhealthy(t *testing.T) {
 	ctx := context.Background()
 	store, id := testStore(t)
-	proxyID, err := store.CreateProxy(ctx, storage.Proxy{Name: "bound", URL: reachableProxyURL(t), AccountID: id, Enabled: true, Priority: 1})
+	proxyID, err := store.CreateProxy(ctx, storage.Proxy{Name: "bound", URL: reachableProxyURL(t), Enabled: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +120,7 @@ func TestNavigateFailureDoesNotMarkProxyUnhealthy(t *testing.T) {
 func TestChallengeResponseDoesNotMarkProxyUnhealthy(t *testing.T) {
 	ctx := context.Background()
 	store, id := testStore(t)
-	proxyID, err := store.CreateProxy(ctx, storage.Proxy{Name: "bound", URL: reachableProxyURL(t), AccountID: id, Enabled: true, Priority: 1})
+	proxyID, err := store.CreateProxy(ctx, storage.Proxy{Name: "bound", URL: reachableProxyURL(t), Enabled: true})
 	if err != nil {
 		t.Fatal(err)
 	}

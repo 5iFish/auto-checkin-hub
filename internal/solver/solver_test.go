@@ -417,26 +417,25 @@ func TestOAuthLocalLoginTOTPAndCookieSeparation(t *testing.T) {
 	}
 }
 
-func TestL4ModelAndProxyFailover(t *testing.T) {
+func TestL4BoundProxyAndActiveModelTrace(t *testing.T) {
 	store, id := testStore(t)
 	ctx := context.Background()
-	_, err := store.CreateProxy(ctx, storage.Proxy{Name: "unbound", URL: "http://127.0.0.1:9000", Enabled: true, Priority: 0})
+	if _, err := store.CreateProxy(ctx, storage.Proxy{Name: "unbound", URL: "http://127.0.0.1:9000", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	boundID, err := store.CreateProxy(ctx, storage.Proxy{Name: "bound", URL: "http://127.0.0.1:9001", Enabled: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	firstID, err := store.CreateProxy(ctx, storage.Proxy{Name: "one", URL: "http://127.0.0.1:9001", AccountID: id, Enabled: true, Priority: 1})
-	if err != nil {
+	if err := store.UpdateAccount(ctx, id, storage.AccountInput{
+		Name: "bound-acc", SiteType: "newapi", BaseURL: "https://site.test", Enabled: true,
+		AuthMode: "token", CheckInMode: "browser_action", CheckInAt: "09:00", Timezone: "Asia/Shanghai", ProxyID: boundID,
+	}); err != nil {
 		t.Fatal(err)
 	}
-	_, err = store.CreateProxy(ctx, storage.Proxy{Name: "two", URL: "http://127.0.0.1:9002", AccountID: id, Enabled: true, Priority: 2})
-	if err != nil {
-		t.Fatal(err)
-	}
-	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
-	defer primary.Close()
-	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { answer(w, `{"action":"click_mark","mark_id":1}`) }))
-	defer backup.Close()
-	vision, err := llm.NewClient([]llm.Provider{{Name: "primary", BaseURL: primary.URL, Model: "x", Enabled: true, Priority: 1}, {Name: "backup", BaseURL: backup.URL, Model: "x", Enabled: true, Priority: 2}}, llm.Options{})
+	active := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { answer(w, `{"action":"click_mark","mark_id":1}`) }))
+	defer active.Close()
+	vision, err := llm.NewClient([]llm.Provider{{Name: "active-vlm", BaseURL: active.URL, Model: "x", Enabled: true}}, llm.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -445,22 +444,13 @@ func TestL4ModelAndProxyFailover(t *testing.T) {
 		f.state = browser.State{URL: "https://site.test", Ready: true, DocumentStatus: http.StatusOK, Completed: true, Outcome: provider.CheckInOutcomeSucceeded, EvidenceLevel: provider.EvidenceNetwork, EvidenceSummary: "check-in response confirmed"}
 		return nil
 	}
-	factory := &fakeFactory{make: func(round int) (browser.Session, error) {
-		if round == 1 {
-			return nil, errors.New("proxy down with secret password")
-		}
-		return session, nil
-	}}
+	factory := &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}
 	s := makeSolver(t, factory, vision, store, baseAccess(id, "browser_action"), nil)
 	if _, err := s.Solve(ctx, provider.ChallengeRequest{Type: provider.ChallengeUnknown, URL: "https://site.test"}); err != nil {
 		t.Fatal(err)
 	}
-	if len(factory.opens) != 2 || factory.opens[0].Proxy == nil || factory.opens[1].Proxy == nil || factory.opens[0].Proxy.URL != "http://127.0.0.1:9001" || factory.opens[1].Proxy.URL != "http://127.0.0.1:9002" {
-		t.Fatalf("代理未按账号绑定切换: %+v", factory.opens)
-	}
-	first, err := store.GetProxy(ctx, firstID)
-	if err != nil || first.FailureCount != 1 {
-		t.Fatalf("%+v %v", first, err)
+	if len(factory.opens) != 1 || factory.opens[0].Proxy == nil || factory.opens[0].Proxy.URL != "http://127.0.0.1:9001" {
+		t.Fatalf("账号未严格使用绑定的代理: %+v", factory.opens)
 	}
 	traces, err := store.ListChallengeTraces(ctx, id, time.Time{}, 100)
 	if err != nil {
@@ -468,12 +458,12 @@ func TestL4ModelAndProxyFailover(t *testing.T) {
 	}
 	found := false
 	for _, tr := range traces {
-		if tr.Metadata["model"] == "backup" {
+		if tr.Metadata["model"] == "active-vlm" {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatal("审计未记录备用模型")
+		t.Fatal("审计未记录当前启用模型")
 	}
 }
 

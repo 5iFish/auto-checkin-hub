@@ -51,6 +51,13 @@ func (s *Store) SetSetting(ctx context.Context, key string, value any) error {
 // MigrateLegacySettings idempotently splits the legacy retain_redacted_screenshots
 // field out of settings["dashboard_preferences"] into settings["evidence_preferences"].
 func (s *Store) MigrateLegacySettings(ctx context.Context) error {
+	var hasSettings bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings')`).Scan(&hasSettings); err != nil {
+		return fmt.Errorf("check settings table: %w", err)
+	}
+	if !hasSettings {
+		return nil
+	}
 	var rawDashboard map[string]json.RawMessage
 	exists, err := s.GetSetting(ctx, DashboardPreferencesSettingKey, &rawDashboard)
 	if err != nil || !exists {

@@ -63,6 +63,10 @@ func Open(dataDir string, vault *Vault) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := store.MigrateLegacyProxyBindings(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return store, nil
 }
 

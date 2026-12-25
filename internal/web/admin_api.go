@@ -22,7 +22,6 @@ type llmProviderInput struct {
 	ProviderType string         `json:"provider_type"`
 	Config       map[string]any `json:"config"`
 	APIKey       string         `json:"api_key"`
-	Priority     int            `json:"priority"`
 	Enabled      *bool          `json:"enabled"`
 }
 
@@ -37,7 +36,7 @@ func (in llmProviderInput) record(id int64) storage.LLMProvider {
 	if in.Enabled != nil {
 		enabled = *in.Enabled
 	}
-	return storage.LLMProvider{ID: id, Name: in.Name, ProviderType: in.ProviderType, Config: in.Config, APIKey: in.APIKey, Priority: in.Priority, Enabled: enabled}
+	return storage.LLMProvider{ID: id, Name: in.Name, ProviderType: in.ProviderType, Config: in.Config, APIKey: in.APIKey, Enabled: enabled}
 }
 
 func (s *Server) listLLMProviders(w http.ResponseWriter, r *http.Request) {
@@ -261,13 +260,11 @@ func (s *Server) testLLMProvider(w http.ResponseWriter, r *http.Request) {
 }
 
 type proxyInput struct {
-	Name      string `json:"name"`
-	URL       string `json:"url"`
-	Username  string `json:"username"`
-	Password  string `json:"password"`
-	AccountID *int64 `json:"account_id,omitempty"`
-	Priority  int    `json:"priority"`
-	Enabled   *bool  `json:"enabled"`
+	Name     string `json:"name"`
+	URL      string `json:"url"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+	Enabled  *bool  `json:"enabled"`
 }
 
 func (in proxyInput) record(id int64) storage.Proxy {
@@ -275,11 +272,7 @@ func (in proxyInput) record(id int64) storage.Proxy {
 	if in.Enabled != nil {
 		enabled = *in.Enabled
 	}
-	var accountID int64
-	if in.AccountID != nil {
-		accountID = *in.AccountID
-	}
-	return storage.Proxy{ID: id, Name: in.Name, URL: in.URL, Username: in.Username, Password: in.Password, AccountID: accountID, Priority: in.Priority, Enabled: enabled, Healthy: true}
+	return storage.Proxy{ID: id, Name: in.Name, URL: in.URL, Username: in.Username, Password: in.Password, Enabled: enabled, Healthy: true}
 }
 
 func (s *Server) listProxies(w http.ResponseWriter, r *http.Request) {
@@ -348,10 +341,6 @@ func (s *Server) updateProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	if input.URL == "" {
 		input.URL = current.URL
-	}
-	if input.AccountID == nil {
-		accountID := current.AccountID
-		input.AccountID = &accountID
 	}
 	if input.Enabled == nil {
 		value := current.Enabled

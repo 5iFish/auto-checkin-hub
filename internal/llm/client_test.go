@@ -50,12 +50,21 @@ func TestMultimodalPayloadAndURLRedaction(t *testing.T) {
 	}
 }
 
-func TestProviderFailover(t *testing.T) {
-	for _, mode := range []string{"429", "503", "timeout", "invalid", "non-json"} {
-		t.Run(mode, func(t *testing.T) {
-			var backupCalls atomic.Int32
+func TestSingleActiveProviderErrorClassification(t *testing.T) {
+	for _, tc := range []struct {
+		mode         string
+		wantCategory ErrorCategory
+	}{
+		{mode: "429", wantCategory: ErrCategoryHTTP4xx},
+		{mode: "503", wantCategory: ErrCategoryHTTP5xx},
+		{mode: "timeout", wantCategory: ErrCategoryTimeout},
+		{mode: "invalid", wantCategory: ErrCategoryInvalidAction},
+		{mode: "non-json", wantCategory: ErrCategoryParseError},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			var secondCalls atomic.Int32
 			first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch mode {
+				switch tc.mode {
 				case "429":
 					w.WriteHeader(429)
 				case "503":
@@ -72,21 +81,24 @@ func TestProviderFailover(t *testing.T) {
 				}
 			}))
 			defer first.Close()
-			backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				backupCalls.Add(1)
+			second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				secondCalls.Add(1)
 				writeDecision(w, `{"action":"wait","wait_ms":1}`)
 			}))
-			defer backup.Close()
+			defer second.Close()
 			c, err := NewClient([]Provider{
-				{Name: "backup", BaseURL: backup.URL + "/v1", Model: "vision", Priority: 2, Enabled: true},
-				{Name: "primary", BaseURL: first.URL, Model: "vision", Priority: 1, Enabled: true},
+				{Name: "primary", BaseURL: first.URL, Model: "vision", Enabled: true},
+				{Name: "unused", BaseURL: second.URL + "/v1", Model: "vision", Enabled: true},
 			}, Options{Timeout: 100 * time.Millisecond})
 			if err != nil {
 				t.Fatal(err)
 			}
-			d, name, err := c.Decide(context.Background(), DecisionRequest{Image: []byte("png")})
-			if err != nil || name != "backup" || d.Action != ActionWait || backupCalls.Load() != 1 {
-				t.Fatalf("%+v %s %v", d, name, err)
+			_, name, err := c.Decide(context.Background(), DecisionRequest{Image: []byte("png")})
+			if err == nil || name != "primary" || ClassifyError(err) != tc.wantCategory {
+				t.Fatalf("expected classified error %s from primary, got name=%q category=%s err=%v", tc.wantCategory, name, ClassifyError(err), err)
+			}
+			if secondCalls.Load() != 0 {
+				t.Fatalf("single-active-provider client must not fail over to secondary provider, got %d calls", secondCalls.Load())
 			}
 		})
 	}

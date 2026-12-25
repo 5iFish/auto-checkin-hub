@@ -17,7 +17,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"sort"
 	"strings"
 	"time"
 
@@ -173,8 +172,6 @@ type DecisionRequest struct {
 	// ChallengePending 表示本地已确认页面上仍有未完成的交互验证（由调用方给出，不接受页面自由文本）。
 	// 仅用于提示模型优先完成验证，不携带任何页面内容或凭据。
 	ChallengePending bool
-	// StartProvider 按轮换偏移选主备，供执行失败后的下一步切换模型。
-	StartProvider int
 }
 
 type Provider struct {
@@ -182,7 +179,6 @@ type Provider struct {
 	BaseURL    string
 	Model      string
 	APIKey     string
-	Priority   int
 	Enabled    bool
 	HTTPClient *http.Client
 }
@@ -194,7 +190,7 @@ type Options struct {
 }
 
 type Client struct {
-	providers []Provider
+	provider  Provider
 	timeout   time.Duration
 	maxTokens int
 	http      *http.Client
@@ -214,7 +210,7 @@ func NewClient(providers []Provider, options Options) (*Client, error) {
 	if options.HTTPClient == nil {
 		options.HTTPClient = &http.Client{Timeout: options.Timeout}
 	}
-	active := make([]Provider, 0, len(providers))
+	var active *Provider
 	for _, p := range providers {
 		if !p.Enabled {
 			continue
@@ -225,13 +221,15 @@ func NewClient(providers []Provider, options Options) (*Client, error) {
 		if _, err := endpointURL(p.BaseURL); err != nil {
 			return nil, fmt.Errorf("invalid VLM provider endpoint: %w", err)
 		}
-		active = append(active, p)
+		if active == nil {
+			selected := p
+			active = &selected
+		}
 	}
-	if len(active) == 0 {
+	if active == nil {
 		return nil, errors.New("no enabled VLM providers")
 	}
-	sort.SliceStable(active, func(i, j int) bool { return active[i].Priority < active[j].Priority })
-	return &Client{providers: active, timeout: options.Timeout, maxTokens: options.MaxTokens, http: options.HTTPClient}, nil
+	return &Client{provider: *active, timeout: options.Timeout, maxTokens: options.MaxTokens, http: options.HTTPClient}, nil
 }
 
 func (c *Client) Decide(ctx context.Context, request DecisionRequest) (Decision, string, error) {
@@ -241,68 +239,52 @@ func (c *Client) Decide(ctx context.Context, request DecisionRequest) (Decision,
 	if err := validateRequest(request); err != nil {
 		return Decision{}, "", err
 	}
-	var failures []error
-	attempted := make([]string, 0, len(c.providers))
-	start := request.StartProvider
-	if start < 0 {
-		start = 0
-	}
-	for i := 0; i < len(c.providers); i++ {
-		p := c.providers[(start+i)%len(c.providers)]
-		attempted = append(attempted, p.Name)
-		decision, err := c.decideWithProvider(ctx, p, request)
-		if err == nil {
-			return decision, p.Name, nil
-		}
+	decision, err := c.decideWithProvider(ctx, c.provider, request)
+	if err != nil {
 		if ctx.Err() != nil {
-			return Decision{}, p.Name, ctx.Err()
+			return Decision{}, c.provider.Name, ctx.Err()
 		}
-		failures = append(failures, err)
+		return Decision{}, c.provider.Name, err
 	}
-	return Decision{}, strings.Join(attempted, ","), errors.Join(failures...)
+	return decision, c.provider.Name, nil
 }
 
 func (c *Client) TestProvider(ctx context.Context, name string) error {
 	if c == nil {
 		return errors.New("VLM client is nil")
 	}
-	for _, p := range c.providers {
-		if name != "" && p.Name != name {
-			continue
-		}
-		// 两张左右交换且随机首帧的图，文字不包含答案，拒绝固定文本假视觉模型。
-		var seed [1]byte
-		if _, err := rand.Read(seed[:]); err != nil {
-			return err
-		}
-		for i := 0; i < 2; i++ {
-			redLeft := (int(seed[0])+i)%2 == 0
-			img, err := visualProbePNG(redLeft)
-			if err != nil {
-				return fmt.Errorf("create visual probe image: %w", err)
-			}
-			request := DecisionRequest{Image: img, MIMEType: "image/png", Challenge: "capability_test", Marks: []ElementMark{
-				{ID: 1, X: 8, Y: 8, Width: 32, Height: 32, Tag: "div"},
-				{ID: 2, X: 48, Y: 8, Width: 32, Height: 32, Tag: "div"},
-			}}
-			decision, err := c.decideWithProvider(ctx, p, request)
-			if err != nil {
-				return fmt.Errorf("provider %q visual capability test failed: %w", p.Name, err)
-			}
-			want := 2
-			if redLeft {
-				want = 1
-			}
-			if decision.Action != ActionClickMark || decision.MarkID != want {
-				return fmt.Errorf("provider %q did not follow the visual probe instruction", p.Name)
-			}
-		}
-		return nil
-	}
-	if name != "" {
+	p := c.provider
+	if name != "" && p.Name != name {
 		return fmt.Errorf("VLM provider %q is not enabled", name)
 	}
-	return errors.New("no VLM provider available for visual test")
+	// 两张左右交换且随机首帧的图，文字不包含答案，拒绝固定文本假视觉模型。
+	var seed [1]byte
+	if _, err := rand.Read(seed[:]); err != nil {
+		return err
+	}
+	for i := 0; i < 2; i++ {
+		redLeft := (int(seed[0])+i)%2 == 0
+		img, err := visualProbePNG(redLeft)
+		if err != nil {
+			return fmt.Errorf("create visual probe image: %w", err)
+		}
+		request := DecisionRequest{Image: img, MIMEType: "image/png", Challenge: "capability_test", Marks: []ElementMark{
+			{ID: 1, X: 8, Y: 8, Width: 32, Height: 32, Tag: "div"},
+			{ID: 2, X: 48, Y: 8, Width: 32, Height: 32, Tag: "div"},
+		}}
+		decision, err := c.decideWithProvider(ctx, p, request)
+		if err != nil {
+			return fmt.Errorf("provider %q visual capability test failed: %w", p.Name, err)
+		}
+		want := 2
+		if redLeft {
+			want = 1
+		}
+		if decision.Action != ActionClickMark || decision.MarkID != want {
+			return fmt.Errorf("provider %q did not follow the visual probe instruction", p.Name)
+		}
+	}
+	return nil
 }
 
 func (c *Client) decideWithProvider(ctx context.Context, p Provider, request DecisionRequest) (Decision, error) {

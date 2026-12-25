@@ -317,7 +317,7 @@ test("VLM configuration fetches available models before enabling selection", () 
   assert.match(adminJS, /config: \{ base_url: val\('base_url'\), model: val\('model'\) \}/);
 });
 
-test("creating a proxy in admin.js omits account_id and notifies app.js to refresh proxy options", async () => {
+test("creating a proxy in admin.js omits account_id and priority and notifies app.js to refresh proxy options", async () => {
   const requests = [];
   const env = createAdminEnv(async (url, opts) => {
     requests.push({ url, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
@@ -330,37 +330,35 @@ test("creating a proxy in admin.js omits account_id and notifies app.js to refre
   env.addProxyBtn.click();
   const inputs = collectInputs(env.resourceFields);
   assert.equal(inputs.has("account_id"), false, "add-proxy modal must not render global account_id field");
+  assert.equal(inputs.has("priority"), false, "add-proxy modal must not render dead priority field");
   assert.match(collectText(env.resourceFields), /代理不会全局自动生效/);
 
   inputs.get("name").value = "代理A";
   inputs.get("enabled").checked = true;
   inputs.get("url").value = "http://127.0.0.1:7892";
-  inputs.get("priority").value = "1";
 
   env.resourceForm.dispatchEvent({ type: "submit", preventDefault() {} });
   await env.flush();
 
   const post = requests.find((r) => r.method === "POST");
   assert.ok(post, "expected POST /api/v1/proxies request");
-  assert.equal("account_id" in post.body, false, "creating a proxy must not send global account_id");
+  assert.equal("account_id" in post.body, false, "creating a proxy must not send account_id");
+  assert.equal("priority" in post.body, false, "creating a proxy must not send priority");
   assert.equal(post.body.name, "代理A");
   assert.equal(post.body.url, "http://127.0.0.1:7892");
   assert.ok(env.dispatchedEvents.includes("ach:proxies-updated"), "expected ach:proxies-updated event");
 });
 
-test("proxy list displays explicit bindings clearly and allows unbinding legacy account_id", async () => {
-  const requests = [];
+test("proxy list displays explicit bindings clearly without legacy account_id or priority", async () => {
   const items = [
-    { id: 1, name: "unbound-p", url: "http://127.0.0.1:7892", enabled: true, healthy: false, failure_count: 3, priority: 0, bound_accounts: [] },
-    { id: 2, name: "bound-p", url: "http://127.0.0.1:7893", enabled: true, healthy: true, failure_count: 0, priority: 1, bound_accounts: ["agentrouter_5ifish"] },
-    { id: 3, name: "legacy-p", url: "http://127.0.0.1:7894", enabled: true, healthy: true, failure_count: 0, priority: 2, account_id: 5, bound_accounts: [] },
+    { id: 1, name: "unbound-p", url: "http://127.0.0.1:7892", enabled: true, healthy: false, failure_count: 3, bound_accounts: [] },
+    { id: 2, name: "bound-p", url: "http://127.0.0.1:7893", enabled: true, healthy: true, failure_count: 0, bound_accounts: ["agentrouter_5ifish"] },
   ];
   const env = createAdminEnv(async (url, opts) => {
-    requests.push({ url, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
     if (url === "/api/v1/proxies" && (opts.method || "GET") === "GET") {
       return { ok: true, status: 200, json: async () => ({ proxies: items }) };
     }
-    return { ok: true, status: 200, json: async () => ({ id: 3 }) };
+    return { ok: true, status: 200, json: async () => ({ id: 1 }) };
   });
 
   env.proxiesTabBtn.click();
@@ -369,25 +367,8 @@ test("proxy list displays explicit bindings clearly and allows unbinding legacy 
   const listText = collectText(env.getNode("#proxies-list"));
   assert.match(listText, /未绑定账号（仅在账号编辑页手动绑定后生效）/);
   assert.match(listText, /已绑定账号：agentrouter_5ifish/);
-  assert.match(listText, /旧版单账号绑定 #5/);
-
-  // Open edit dialog for legacy-p (3rd card) and uncheck keep_legacy_account -> submits account_id: 0.
-  const cards = env.getNode("#proxies-list").children;
-  const legacyEditBtn = cards[2].querySelectorAll("button").find((b) => b.textContent === "编辑");
-  assert.ok(legacyEditBtn, "expected edit button on legacy proxy card");
-  legacyEditBtn.click();
-
-  const inputs = collectInputs(env.resourceFields);
-  assert.ok(inputs.has("keep_legacy_account"), "editing a legacy proxy must expose legacy unbind toggle");
-  assert.equal(inputs.get("keep_legacy_account").checked, true);
-  inputs.get("keep_legacy_account").checked = false;
-
-  env.resourceForm.dispatchEvent({ type: "submit", preventDefault() {} });
-  await env.flush();
-
-  const put = requests.find((r) => r.method === "PUT");
-  assert.ok(put, "expected PUT /api/v1/proxies/3 request");
-  assert.equal(put.body.account_id, 0, "unchecking keep_legacy_account must send account_id=0");
+  assert.doesNotMatch(listText, /优先级/);
+  assert.doesNotMatch(listText, /旧版单账号绑定/);
 });
 
 test("persistent browser login takeover has authenticated ticket, live controls, and stop/clear actions", () => {

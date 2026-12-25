@@ -21,7 +21,6 @@ type LLMProvider struct {
 	Config       map[string]any `json:"config,omitempty"`
 	APIKey       string         `json:"-"`
 	MaskedAPIKey string         `json:"api_key_masked,omitempty"`
-	Priority     int            `json:"priority"`
 	Enabled      bool           `json:"enabled"`
 	Version      int64          `json:"version,omitempty"`
 }
@@ -150,10 +149,7 @@ func (s *Store) ListLLMProviders(ctx context.Context, revealSecrets ...bool) ([]
 		return nil, fmt.Errorf("read LLM providers: %w", err)
 	}
 	sort.Slice(providers, func(i, j int) bool {
-		if providers[i].Priority == providers[j].Priority {
-			return providers[i].ID < providers[j].ID
-		}
-		return providers[i].Priority < providers[j].Priority
+		return providers[i].ID < providers[j].ID
 	})
 	return providers, nil
 }
@@ -194,9 +190,6 @@ func scanLLMProvider(rows *sql.Rows) (LLMProvider, []byte, error) {
 	if p.Config == nil {
 		p.Config = map[string]any{}
 	}
-	if priority, ok := p.Config["_ach_priority"].(float64); ok {
-		p.Priority = int(priority)
-	}
 	if enabled, ok := p.Config["_ach_enabled"].(bool); ok {
 		p.Enabled = enabled
 	} else {
@@ -231,7 +224,6 @@ func marshalLLMConfig(provider LLMProvider) (string, error) {
 		}
 		config[key] = value
 	}
-	config["_ach_priority"] = provider.Priority
 	config["_ach_enabled"] = provider.Enabled
 	encoded, err := json.Marshal(config)
 	if err != nil {
@@ -248,8 +240,6 @@ type Proxy struct {
 	URL          string `json:"url"`
 	Username     string `json:"-"`
 	Password     string `json:"-"`
-	AccountID    int64  `json:"account_id,omitempty"` // legacy per-account binding; zero means unbound (never global)
-	Priority     int    `json:"priority"`
 	Enabled      bool   `json:"enabled"`
 	Healthy      bool   `json:"healthy"`
 	FailureCount int    `json:"failure_count"`
@@ -353,10 +343,7 @@ func (s *Store) ListProxies(ctx context.Context) ([]Proxy, error) {
 		return nil, fmt.Errorf("read proxies: %w", err)
 	}
 	sort.Slice(proxies, func(i, j int) bool {
-		if proxies[i].Priority == proxies[j].Priority {
-			return proxies[i].ID < proxies[j].ID
-		}
-		return proxies[i].Priority < proxies[j].Priority
+		return proxies[i].ID < proxies[j].ID
 	})
 	return proxies, nil
 }
@@ -389,48 +376,118 @@ func (s *Store) AccountProxy(ctx context.Context, accountID int64) (Proxy, bool,
 	return proxy, true, nil
 }
 
-// SelectProxy returns a healthy proxy explicitly bound to accountID (via
-// accounts.proxy_id or legacy proxies.account_id > 0). Unbound proxies
-// (AccountID == 0) never apply globally; accounts with no explicit proxy
-// binding return sql.ErrNoRows so callers connect directly.
+// SelectProxy returns the healthy proxy explicitly bound to accountID via
+// accounts.proxy_id. Unbound proxies never apply globally; accounts with no
+// explicit proxy binding return sql.ErrNoRows so callers connect directly.
 func (s *Store) SelectProxy(ctx context.Context, accountID int64) (Proxy, error) {
 	if accountID <= 0 {
 		return Proxy{}, sql.ErrNoRows
 	}
-	if proxy, bound, err := s.AccountProxy(ctx, accountID); err != nil {
-		return Proxy{}, err
-	} else if bound {
-		if !proxy.Healthy {
-			return Proxy{}, errors.New("bound proxy is unhealthy")
-		}
-		return proxy, nil
-	}
-	proxies, err := s.ListProxies(ctx)
+	proxy, bound, err := s.AccountProxy(ctx, accountID)
 	if err != nil {
 		return Proxy{}, err
 	}
-	hasUnhealthy := false
-	hasDisabled := false
-	for _, p := range proxies {
-		if p.AccountID != accountID {
-			continue
-		}
-		if !p.Enabled {
-			hasDisabled = true
-			continue
-		}
-		if p.Healthy {
-			return p, nil
-		}
-		hasUnhealthy = true
+	if !bound {
+		return Proxy{}, sql.ErrNoRows
 	}
-	if hasUnhealthy {
+	if !proxy.Healthy {
 		return Proxy{}, errors.New("bound proxy is unhealthy")
 	}
-	if hasDisabled {
-		return Proxy{}, errors.New("bound proxy is disabled")
+	return proxy, nil
+}
+
+// MigrateLegacyProxyBindings idempotently migrates legacy per-account proxy
+// bindings stored inside proxies.auth_ciphertext.account_id into accounts.proxy_id
+// (only when accounts.proxy_id is unset/NULL/0), and strips the legacy field from
+// the encrypted payload so subsequent startups are a no-op.
+func (s *Store) MigrateLegacyProxyBindings(ctx context.Context) error {
+	var hasAuthColumn bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('proxies') WHERE name='auth_ciphertext')`).Scan(&hasAuthColumn); err != nil {
+		return fmt.Errorf("check proxies table columns: %w", err)
 	}
-	return Proxy{}, sql.ErrNoRows
+	if !hasAuthColumn {
+		return nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id, auth_ciphertext FROM proxies ORDER BY id`)
+	if err != nil {
+		return fmt.Errorf("query proxies for legacy binding migration: %w", err)
+	}
+	type legacyRow struct {
+		id         int64
+		ciphertext []byte
+	}
+	var all []legacyRow
+	for rows.Next() {
+		var r legacyRow
+		if err := rows.Scan(&r.id, &r.ciphertext); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan proxy for legacy binding migration: %w", err)
+		}
+		all = append(all, r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("read proxies for legacy binding migration: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	type legacyProxyAuth struct {
+		Username     string `json:"username"`
+		Password     string `json:"password"`
+		AccountID    int64  `json:"account_id"`
+		Enabled      bool   `json:"enabled"`
+		Healthy      bool   `json:"healthy"`
+		FailureCount int    `json:"failure_count"`
+	}
+	for _, r := range all {
+		plain, err := s.vault.Decrypt(r.ciphertext, proxyAAD(r.id))
+		if err != nil {
+			return fmt.Errorf("decrypt proxy %d during legacy binding migration: %w", r.id, err)
+		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(plain, &raw); err != nil {
+			return fmt.Errorf("decode proxy %d payload during legacy binding migration: %w", r.id, err)
+		}
+		_, hasLegacyAccount := raw["account_id"]
+		if !hasLegacyAccount {
+			continue
+		}
+		var auth legacyProxyAuth
+		if err := json.Unmarshal(plain, &auth); err != nil {
+			return fmt.Errorf("decode proxy %d fields during legacy binding migration: %w", r.id, err)
+		}
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin legacy proxy binding migration for proxy %d: %w", r.id, err)
+		}
+		if auth.AccountID > 0 {
+			if _, err := tx.ExecContext(ctx, `UPDATE accounts SET proxy_id = ? WHERE id = ? AND (proxy_id IS NULL OR proxy_id = 0)`, r.id, auth.AccountID); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("migrate legacy proxy %d to account %d: %w", r.id, auth.AccountID, err)
+			}
+		}
+		cleaned, err := s.encryptProxy(Proxy{
+			ID:           r.id,
+			Username:     auth.Username,
+			Password:     auth.Password,
+			Enabled:      auth.Enabled,
+			Healthy:      auth.Healthy,
+			FailureCount: auth.FailureCount,
+		}, r.id)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE proxies SET auth_ciphertext = ?, version = version + 1 WHERE id = ?`, cleaned, r.id); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("rewrite cleaned proxy %d auth payload: %w", r.id, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit legacy proxy binding migration for proxy %d: %w", r.id, err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) ReportProxyResult(ctx context.Context, id int64, success bool) error {
@@ -470,7 +527,7 @@ func (s *Store) ReportProxyResult(ctx context.Context, id int64, success bool) e
 }
 
 func (s *Store) encryptProxy(proxy Proxy, id int64) ([]byte, error) {
-	plain, err := json.Marshal(proxyAuth{Username: proxy.Username, Password: proxy.Password, AccountID: proxy.AccountID, Priority: proxy.Priority, Enabled: proxy.Enabled, Healthy: proxy.Healthy, FailureCount: proxy.FailureCount})
+	plain, err := json.Marshal(proxyAuth{Username: proxy.Username, Password: proxy.Password, Enabled: proxy.Enabled, Healthy: proxy.Healthy, FailureCount: proxy.FailureCount})
 	if err != nil {
 		return nil, fmt.Errorf("encode proxy credentials: %w", err)
 	}
@@ -484,8 +541,6 @@ func (s *Store) encryptProxy(proxy Proxy, id int64) ([]byte, error) {
 type proxyAuth struct {
 	Username     string `json:"username"`
 	Password     string `json:"password"`
-	AccountID    int64  `json:"account_id"`
-	Priority     int    `json:"priority"`
 	Enabled      bool   `json:"enabled"`
 	Healthy      bool   `json:"healthy"`
 	FailureCount int    `json:"failure_count"`
@@ -501,7 +556,6 @@ func (s *Store) decryptProxy(proxy *Proxy, ciphertext []byte) error {
 		return fmt.Errorf("decode proxy credentials: %w", err)
 	}
 	proxy.Username, proxy.Password = auth.Username, auth.Password
-	proxy.AccountID, proxy.Priority = auth.AccountID, auth.Priority
 	proxy.Enabled, proxy.Healthy, proxy.FailureCount = auth.Enabled, auth.Healthy, auth.FailureCount
 	return nil
 }
@@ -528,9 +582,6 @@ func normalizeProxy(proxy Proxy) (Proxy, error) {
 		parsed.User = nil
 	}
 	proxy.URL = parsed.String()
-	if proxy.AccountID < 0 {
-		return Proxy{}, errors.New("proxy account_id must not be negative")
-	}
 	if proxy.FailureCount < 0 {
 		return Proxy{}, errors.New("proxy failure count must not be negative")
 	}
