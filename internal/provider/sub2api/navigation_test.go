@@ -81,10 +81,11 @@ func TestPageChallengePreservesOAuthFlow(t *testing.T) {
 		reply(w, map[string]string{"authorize_url": authorize})
 	}))
 	defer site.Close()
-	session := testSession(site.URL, provider.Credentials{
-		"checkin_mode": []byte("browser_action"), "checkin_page_path": []byte("/custom/claim"),
-		"auth_mode": []byte("oauth"), "oauth_provider": []byte("github"),
-	})
+	session := testSession(site.URL, provider.Credentials{})
+	session.Account.AuthMode = "oauth"
+	session.Account.CheckInMode = "browser_action"
+	session.Account.Config.OAuthProvider = "github"
+	session.Account.Config.CheckIn.PagePath = "/custom/claim"
 	p := New(site.Client())
 	p.OAuthEndpoints["github"] = OAuthEndpoint{AuthorizeURL: idp.URL + "/authorize"}
 	_, err := p.CheckIn(context.Background(), session)
@@ -101,9 +102,10 @@ func TestInvalidPageRejectedBeforeLogin(t *testing.T) {
 	}))
 	defer site.Close()
 	session := testSession(site.URL, provider.Credentials{
-		"checkin_mode": []byte("browser_action"), "checkin_page_path": []byte("//untrusted.invalid/claim"),
 		"username": []byte("test"), "password": []byte("fixture"),
 	})
+	session.Account.CheckInMode = "browser_action"
+	session.Account.Config.CheckIn.PagePath = "//untrusted.invalid/claim"
 	if _, err := New(site.Client()).CheckIn(context.Background(), session); err == nil || isChallengeError(err) {
 		t.Fatalf("expected invalid page error, got %v", err)
 	}

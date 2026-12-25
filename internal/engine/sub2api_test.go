@@ -53,8 +53,8 @@ func TestSub2APIBrowserActionRunnerVerifiesAndPersists(t *testing.T) {
 	if finished.Status != JobSucceeded || finished.Attempts != 2 {
 		t.Fatalf("runner: %+v", finished)
 	}
-	mark, err := store.GetCredential(context.Background(), id, "last_checkin_date")
-	if err != nil || len(mark.Value) == 0 {
-		t.Fatalf("check-in marker not persisted: %v", err)
+	rt, _, err := store.GetAccountRuntimeState(context.Background(), id)
+	if err != nil || rt.LastCheckInDate == "" {
+		t.Fatalf("check-in marker not persisted in runtime_state: %+v err=%v", rt, err)
 	}
 }

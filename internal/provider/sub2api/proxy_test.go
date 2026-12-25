@@ -95,8 +95,10 @@ func TestSub2APIOAuthReplayUsesBoundProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := provider.ContextWithProxyTransport(context.Background(), transport)
-	session := testSession(site.URL, provider.Credentials{"auth_mode": []byte("oauth"), "oauth_provider": []byte("github"), "oauth_cookie": []byte("session=idp")})
-	credentials, err := p.oauthLogin(ctx, session)
+	session := testSession(site.URL, provider.Credentials{"oauth_cookie": []byte("session=idp")})
+	session.Account.AuthMode = "oauth"
+	session.Account.Config.OAuthProvider = "github"
+	credentials, _, err := p.oauthLogin(ctx, session)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,13 +162,12 @@ func TestSub2APIOAuthStateAndCallbackUseBoundProxy(t *testing.T) {
 	ctx := provider.ContextWithProxyTransport(context.Background(), transport)
 	p := New(nil)
 	p.OAuthEndpoints["linuxdo"] = OAuthEndpoint{AuthorizeURL: idp.URL + "/authorize"}
-	session := testSession(site.URL, provider.Credentials{
-		"auth_mode":      []byte("oauth"),
-		"oauth_provider": []byte("linuxdo"),
-	})
+	session := testSession(site.URL, provider.Credentials{})
+	session.Account.AuthMode = "oauth"
+	session.Account.Config.OAuthProvider = "linuxdo"
 
 	// Phase 1: start OAuth flow (POST -> GET fallback) without third-party cookie -> returns ChallengeOAuth.
-	_, err = p.oauthLogin(ctx, session)
+	_, _, err = p.oauthLogin(ctx, session)
 	var challenge *ChallengeError
 	if !errors.Is(err, provider.ErrChallengeRequired) || !errors.As(err, &challenge) {
 		t.Fatalf("expected ChallengeOAuth, got: %v", err)
@@ -180,7 +181,7 @@ func TestSub2APIOAuthStateAndCallbackUseBoundProxy(t *testing.T) {
 
 	// Phase 2: exchange browser-solved code via callback (GET -> POST fallback) through the bound proxy.
 	solvedCtx := provider.ContextWithChallenge(ctx, provider.ChallengeSolution{Code: "browser-code"})
-	credentials, err := p.oauthLogin(solvedCtx, session)
+	credentials, _, err := p.oauthLogin(solvedCtx, session)
 	if err != nil {
 		t.Fatalf("OAuth callback exchange through proxy failed: %v", err)
 	}

@@ -43,7 +43,10 @@ func TestLoginCheckinUsesQuotaAndAllowanceEvidence(t *testing.T) {
 	}))
 	defer server.Close()
 	p := New(server.Client())
-	session := testSession(server.URL, provider.Credentials{"access_token": []byte("old-token"), "auth_mode": []byte("password"), "checkin_mode": []byte("login"), "username": []byte("login-user"), "password": []byte("password"), "user_id": []byte("9")})
+	session := testSession(server.URL, provider.Credentials{"access_token": []byte("old-token"), "username": []byte("login-user"), "password": []byte("password")})
+	session.Account.AuthMode = "password"
+	session.Account.CheckInMode = "login"
+	session.Account.Config.UserID = "9"
 	session.Account.Timezone = "Asia/Shanghai"
 	result, err := p.CheckIn(context.Background(), session)
 	if err != nil || !result.Succeeded || loginCalls != 1 || string(session.Credentials["access_token"]) != "fresh-token" {
@@ -71,7 +74,9 @@ func TestLoginWithoutBaselineRequiresAllowanceDateEvidence(t *testing.T) {
 	}))
 	defer server.Close()
 	p := New(server.Client())
-	session := testSession(server.URL, provider.Credentials{"auth_mode": []byte("password"), "checkin_mode": []byte("login"), "username": []byte("login-user"), "password": []byte("password")})
+	session := testSession(server.URL, provider.Credentials{"username": []byte("login-user"), "password": []byte("password")})
+	session.Account.AuthMode = "password"
+	session.Account.CheckInMode = "login"
 	session.Account.Timezone = "Asia/Shanghai"
 	result, err := p.CheckIn(context.Background(), session)
 	if err != nil {

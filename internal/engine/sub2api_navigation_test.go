@@ -131,20 +131,24 @@ func TestScheduledSub2APIPageNavigation(t *testing.T) {
 			id, err := store.CreateAccountWithOptions(ctx, storage.AccountInput{
 				Name: "test", SiteType: string(provider.SiteSub2API), BaseURL: site.URL, Enabled: true,
 				AuthMode: "password", CheckInMode: "browser_action",
+				Config: storage.AccountConfig{
+					CheckIn: storage.CheckInConfig{
+						APIPath:  "/api/legacy",
+						PagePath: "/custom/claim",
+					},
+					Verification: storage.VerificationConfig{
+						ResponseURL: "/api/claim/result",
+					},
+				},
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			values := map[string]string{
-				"username": "test", "password": "fixture", "checkin_page_path": "/custom/claim",
-				"checkin_response_url": "/api/claim/result", "checkin_path": "/api/legacy",
+				"username": "test", "password": "fixture",
 			}
 			if tc.profileStatus != 0 {
 				values["access_token"] = "fixture"
-			}
-			if !tc.signedIn {
-				values["browser_action_baseline"] = "0"
-				values["browser_action_baseline_at"] = time.Now().UTC().Format(time.RFC3339)
 			}
 			for name, value := range values {
 				if _, err := store.PutCredential(ctx, id, name, []byte(value), 0); err != nil {
@@ -190,9 +194,8 @@ func TestScheduledSub2APIPageNavigation(t *testing.T) {
 					t.Fatalf("missing page evidence: %+v", batch.Jobs)
 				}
 				if !tc.signedIn {
-					baseline, err := store.GetCredential(ctx, id, "browser_action_baseline")
-					if err != nil || len(baseline.Value) != 0 {
-						t.Fatalf("failed preflight retained a prior allowance baseline: %v", err)
+					if _, err := store.GetCredential(ctx, id, "browser_action_baseline"); err == nil {
+						t.Fatalf("ephemeral browser_action_baseline must never be persisted to credentials")
 					}
 				}
 				if (tc.loginStatus != 0 && logins.Load() != 1) || (tc.loginStatus == 0 && logins.Load() != 0) {

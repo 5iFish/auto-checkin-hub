@@ -21,9 +21,9 @@ func (p *Provider) Refresh(ctx context.Context, session provider.Session) (provi
 	if refresh := credentialsValue(session, "refresh_token"); refresh != "" {
 		data, response, err := p.client.request(ctx, session.Account.BaseURL, http.MethodPost, "/api/v1/auth/refresh", "", credentialsValue(session, "cookie"), map[string]string{"refresh_token": refresh})
 		if err == nil {
-			bundle, err := sessionBundle(data, response)
+			bundle, expiresAt, err := sessionBundle(data, response)
 			if err == nil {
-				mergeCredentials(session.Credentials, bundle)
+				applySessionBundle(session, bundle, expiresAt)
 			}
 			return bundle, err
 		}
@@ -35,32 +35,32 @@ func (p *Provider) Refresh(ctx context.Context, session provider.Session) (provi
 		}
 		// 老版没有刷新端点；无效的 Refresh Token 也只能通过已保存凭据续期。
 	}
-	bundle, err := p.login(ctx, session)
+	bundle, expiresAt, err := p.login(ctx, session)
 	if err == nil {
 		if _, ok := bundle["refresh_token"]; !ok {
 			bundle["refresh_token"] = nil
 		}
-		mergeCredentials(session.Credentials, bundle)
+		applySessionBundle(session, bundle, expiresAt)
 	}
 	return bundle, err
 }
 
-func (p *Provider) login(ctx context.Context, session provider.Session) (provider.Credentials, error) {
-	mode := credentialsValue(session, "auth_mode")
-	if mode == "oauth" || mode != "password" && credentialsValue(session, "oauth_provider") != "" {
+func (p *Provider) login(ctx context.Context, session provider.Session) (provider.Credentials, int64, error) {
+	mode := session.Account.AuthMode
+	if mode == "oauth" || (mode != "password" && strings.TrimSpace(session.Account.Config.OAuthProvider) != "") {
 		return p.oauthLogin(ctx, session)
 	}
 	if credentialsValue(session, "password") != "" {
 		return p.passwordLogin(ctx, session)
 	}
-	return nil, loginChallenge(session, nil, "Saved site session expired; renew authentication in the browser")
+	return nil, 0, loginChallenge(session, nil, "Saved site session expired; renew authentication in the browser")
 }
 
-func (p *Provider) passwordLogin(ctx context.Context, session provider.Session) (provider.Credentials, error) {
-	username := firstNonEmpty(credentialsValue(session, "email"), credentialsValue(session, "username"))
+func (p *Provider) passwordLogin(ctx context.Context, session provider.Session) (provider.Credentials, int64, error) {
+	username := credentialsValue(session, "username")
 	password := credentialsValue(session, "password")
 	if username == "" || password == "" {
-		return nil, errors.New("email/username and password are required")
+		return nil, 0, errors.New("username and password are required")
 	}
 	body := map[string]string{"username": username, "email": username, "password": password}
 	addChallengeToken(ctx, body)
@@ -72,18 +72,18 @@ func (p *Provider) passwordLogin(ctx context.Context, session provider.Session) 
 				challenge.Challenge.Metadata = map[string]string{}
 			}
 			challenge.Challenge.Metadata["action"] = "login"
-			return nil, challenge
+			return nil, 0, challenge
 		}
 		if statusCode(err, response)/100 == 3 || errors.Is(err, errUnsupportedResponse) && looksLikeHTML(data) {
-			return nil, loginChallenge(session, response, "Login requires browser verification")
+			return nil, 0, loginChallenge(session, response, "Login requires browser verification")
 		}
-		return nil, err
+		return nil, 0, err
 	}
 	wire := decodeMap(data)
 	if !requiresTwoFactor(wire) {
 		return sessionBundle(data, response)
 	}
-	code := credentialsValue(session, "totp_code")
+	code := strings.TrimSpace(session.TOTPCode)
 	if secret := credentialsValue(session, "totp_secret"); secret != "" {
 		code, err = totpCode(secret, time.Now())
 	}
@@ -91,12 +91,12 @@ func (p *Provider) passwordLogin(ctx context.Context, session provider.Session) 
 		code = solution.Code
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if code == "" {
 		challenge := newChallenge(siteLoginURL(session.Account.BaseURL), provider.ChallengeUnknown, response, "TOTP authentication required")
 		challenge.Challenge.Metadata = map[string]string{"action": "totp", "account_id": strconv.FormatInt(session.Account.ID, 10)}
-		return nil, challenge
+		return nil, 0, challenge
 	}
 	second := map[string]string{"totp_code": code, "code": code}
 	for _, key := range []string{"temp_token", "challenge_id", "mfa_token", "two_factor_token"} {
@@ -109,11 +109,10 @@ func (p *Provider) passwordLogin(ctx context.Context, session provider.Session) 
 		if status := statusCode(err, response); !isChallengeError(err) && (status == 400 || status == 401) {
 			challenge := newChallenge(siteLoginURL(session.Account.BaseURL), provider.ChallengeUnknown, response, "TOTP authentication requires automatic renewal")
 			challenge.Challenge.Metadata = map[string]string{"action": "totp"}
-			return nil, challenge
+			return nil, 0, challenge
 		}
-		return nil, err
+		return nil, 0, err
 	}
-	session.Credentials["totp_code"] = nil
 	return sessionBundle(data, response)
 }
 
@@ -137,13 +136,13 @@ func requiresTwoFactor(object map[string]any) bool {
 	return valueBool(lookup(object, "require_2fa", "requires_2fa", "two_factor_required", "totp_required", "mfa_required"))
 }
 
-func sessionBundle(data json.RawMessage, response *http.Response) (provider.Credentials, error) {
+func sessionBundle(data json.RawMessage, response *http.Response) (provider.Credentials, int64, error) {
 	wire := decodeMap(data)
 	access := valueString(lookup(wire, "access_token", "accessToken", "token", "jwt"))
 	if access == "" {
-		return nil, errors.New("Sub2API authentication returned no access token")
+		return nil, 0, errors.New("Sub2API authentication returned no access token")
 	}
-	result := provider.Credentials{"access_token": []byte(access), "access_expires_at": nil}
+	result := provider.Credentials{"access_token": []byte(access)}
 	if refresh := valueString(lookup(wire, "refresh_token", "refreshToken")); refresh != "" {
 		result["refresh_token"] = []byte(refresh)
 	}
@@ -158,9 +157,6 @@ func sessionBundle(data json.RawMessage, response *http.Response) (provider.Cred
 			exp = jwtExpiry(access)
 		}
 	}
-	if exp > 0 {
-		result["access_expires_at"] = []byte(strconv.FormatInt(exp, 10))
-	}
 	if response != nil {
 		for _, cookie := range response.Cookies() {
 			if cookie.MaxAge >= 0 && cookie.Name == "refresh_token" {
@@ -168,7 +164,14 @@ func sessionBundle(data json.RawMessage, response *http.Response) (provider.Cred
 			}
 		}
 	}
-	return result, nil
+	return result, exp, nil
+}
+
+func applySessionBundle(session provider.Session, secrets provider.Credentials, expiresAt int64) {
+	mergeCredentials(session.Credentials, secrets)
+	if session.Runtime != nil {
+		session.Runtime.AccessExpiresAt = expiresAt
+	}
 }
 
 // JWT 的 exp 只用于提前刷新，不用于验证服务端身份或授权。

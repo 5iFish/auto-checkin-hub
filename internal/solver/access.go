@@ -18,7 +18,8 @@ import (
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
 )
 
-// StoreResolver builds browser authorization exclusively from a stored account and its Vault credentials.
+// StoreResolver builds browser authorization exclusively from a stored account,
+// its plaintext AccountConfig, its vaulted auth_secrets, and its encrypted AccountRuntimeState.
 func StoreResolver(store *storage.Store) func(context.Context, provider.ChallengeRequest) (Access, error) {
 	return func(ctx context.Context, request provider.ChallengeRequest) (Access, error) {
 		if store == nil || request.AccountID <= 0 {
@@ -40,22 +41,34 @@ func StoreResolver(store *storage.Store) func(context.Context, provider.Challeng
 		if err != nil {
 			return Access{}, err
 		}
+		rt, rtVersion, err := store.GetAccountRuntimeState(ctx, account.ID)
+		if err != nil {
+			return Access{}, err
+		}
 		values := make(map[string][]byte, len(records))
 		versions := make(map[string]uint64, len(records))
 		text := make(map[string]string, len(records))
 		for name, record := range records {
+			if !storage.IsSecretKey(name) {
+				continue
+			}
 			values[name] = append([]byte(nil), record.Value...)
 			versions[name] = record.Version
 			text[name] = string(record.Value)
 		}
+		cfg := account.Config
+		cfg.Normalize()
 		access := Access{
 			AccountID:          account.ID,
 			ProfileKey:         fmt.Sprintf("account:%d", account.ID),
 			AllowedOrigins:     []string{siteOrigin},
+			AutoVerify:         cfg.Verification.AutoVerify,
 			CredentialVersions: versions,
 			CredentialValues:   values,
+			RuntimeState:       rt,
+			RuntimeVersion:     rtVersion,
 			AuthMode:           account.AuthMode,
-			OAuthProvider:      strings.ToLower(strings.TrimSpace(text["oauth_provider"])),
+			OAuthProvider:      cfg.OAuthProvider,
 			SiteOrigin:         siteOrigin,
 		}
 		if access.OAuthProvider != "" {
@@ -74,7 +87,7 @@ func StoreResolver(store *storage.Store) func(context.Context, provider.Challeng
 
 		access.Cookies = append(access.Cookies, parseCookies(text["cookie"], base)...)
 		access.Cookies = append(access.Cookies, parseCookies(text["refresh_cookie"], base)...)
-		access.Cookies = append(access.Cookies, parseCookies(text["oauth_site_cookie"], base)...)
+		access.Cookies = append(access.Cookies, parseCookies(rt.OAuthSiteCookie, base)...)
 		access.Cookies = append(access.Cookies, parseOAuthCookies(text["oauth_cookie"], access.OAuthProvider, access.OAuthOrigins)...)
 		// 显式 HTTP 凭据优先于旧浏览器快照，避免重新注入已被手工或 HTTP 更新的同名 Cookie。
 		fresh := map[string]bool{}
@@ -83,26 +96,28 @@ func StoreResolver(store *storage.Store) func(context.Context, provider.Challeng
 		}
 		// 完整带域 Cookie 供远程 CDP 恢复；保留原始 Domain（如 .linux.do）与 HttpOnly，
 		// 跳过残留的非 HttpOnly / 过期 Cloudflare 临时 Cookie，杜绝 host-only 与 .domain 双份冲突。
-		var saved []browser.Cookie
-		if json.Unmarshal(values["browser_cookies"], &saved) == nil {
-			for _, c := range saved {
-				if browser.ShouldSkipSavedCookie(c) {
-					continue
-				}
-				exactKey := strings.ToLower(c.Domain) + "|" + c.Path + "|" + c.Name
-				hostKey := strings.TrimPrefix(strings.ToLower(c.Domain), ".") + "|" + c.Path + "|" + c.Name
-				if !fresh[exactKey] && !fresh[hostKey] && cookieAllowed(c, access.AllowedOrigins) && (c.Expires.IsZero() || c.Expires.After(time.Now())) {
-					access.Cookies = append(access.Cookies, c)
-				}
+		for _, saved := range rt.BrowserCookies {
+			c := challengeCookieToBrowser(saved)
+			if browser.ShouldSkipSavedCookie(c) {
+				continue
+			}
+			exactKey := strings.ToLower(c.Domain) + "|" + c.Path + "|" + c.Name
+			hostKey := strings.TrimPrefix(strings.ToLower(c.Domain), ".") + "|" + c.Path + "|" + c.Name
+			if !fresh[exactKey] && !fresh[hostKey] && cookieAllowed(c, access.AllowedOrigins) && (c.Expires.IsZero() || c.Expires.After(time.Now())) {
+				access.Cookies = append(access.Cookies, c)
 			}
 		}
 
-		if username := firstCredential(text, "username", "email"); username != "" && text["password"] != "" {
+		if username := text["username"]; username != "" && text["password"] != "" {
 			access.Logins = append(access.Logins, Login{
 				Input: browser.LoginInput{
-					Origin: siteOrigin, Username: username, Password: text["password"],
-					UsernameSelector: text["login_username_selector"], PasswordSelector: text["login_password_selector"],
-					OTPSelector: text["login_otp_selector"], SubmitSelector: text["login_submit_selector"],
+					Origin:           siteOrigin,
+					Username:         username,
+					Password:         text["password"],
+					UsernameSelector: cfg.LoginSelectors.Username,
+					PasswordSelector: cfg.LoginSelectors.Password,
+					OTPSelector:      cfg.LoginSelectors.OTP,
+					SubmitSelector:   cfg.LoginSelectors.Submit,
 				},
 				TOTPSecret: text["totp_secret"],
 			})
@@ -127,33 +142,33 @@ func StoreResolver(store *storage.Store) func(context.Context, provider.Challeng
 		if kind == "" || kind == string(provider.ChallengeUnknown) {
 			kind = "waf"
 		}
-		access.Goal = browser.Goal{Kind: kind, SuccessSelector: text["challenge_success_selector"], ChallengeSelector: text["challenge_selector"], TokenSelector: text["challenge_token_selector"]}
+		access.Goal = browser.Goal{
+			Kind:              kind,
+			SuccessSelector:   cfg.Verification.ChallengeSuccessSelector,
+			ChallengeSelector: cfg.Verification.ChallengeSelector,
+			TokenSelector:     cfg.Verification.ChallengeTokenSelector,
+		}
 		if kind == "turnstile" && access.Goal.TokenSelector == "" {
 			access.Goal.TokenSelector = `input[name="cf-turnstile-response"]`
 		}
 		switch request.Metadata["action"] {
 		case "browser_action":
-			responseURL, err := resolveOptionalResponseURL(account.BaseURL, siteOrigin, text["checkin_response_url"], text["checkin_path"])
+			responseURL, err := resolveOptionalResponseURL(account.BaseURL, siteOrigin, cfg.Verification.ResponseURL)
 			if err != nil {
 				return Access{}, err
 			}
-			responseKey := strings.TrimSpace(text["checkin_response_success_key"])
+			responseKey := cfg.Verification.ResponseSuccessKey
 			if responseURL != "" && responseKey == "" {
 				responseKey = "success"
 			}
-			successSelector := strings.TrimSpace(text["checkin_success_selector"])
-			if successSelector == "" {
-				successSelector = strings.TrimSpace(text["challenge_success_selector"])
-			}
-			alreadySelector := strings.TrimSpace(text["checkin_already_selector"])
 			access.Goal = browser.Goal{
 				Kind:               "browser_action",
 				Timezone:           account.Timezone,
 				ResponseURL:        responseURL,
 				ResponseSuccessKey: responseKey,
-				SuccessSelector:    successSelector,
-				AlreadySelector:    alreadySelector,
-				ChallengeSelector:  text["challenge_selector"],
+				SuccessSelector:    cfg.Verification.SuccessSelector,
+				AlreadySelector:    cfg.Verification.AlreadySelector,
+				ChallengeSelector:  cfg.Verification.ChallengeSelector,
 			}
 		case "oauth":
 			if access.OAuthOrigin == "" || request.Metadata["provider"] != access.OAuthProvider {
@@ -163,17 +178,17 @@ func StoreResolver(store *storage.Store) func(context.Context, provider.Challeng
 			if callback == "" || !browser.AllowedURL(callback, []string{siteOrigin}) {
 				return Access{}, errors.New("OAuth callback must belong to the account site")
 			}
-			if request.Metadata["state"] == "" || request.Metadata["state"] != text["oauth_state"] {
+			if request.Metadata["state"] == "" || request.Metadata["state"] != rt.OAuthState {
 				return Access{}, errors.New("OAuth state must match the saved provider flow")
 			}
-			access.Goal = browser.Goal{Kind: "oauth", CallbackURL: callback, OAuthState: text["oauth_state"]}
+			access.Goal = browser.Goal{Kind: "oauth", CallbackURL: callback, OAuthState: rt.OAuthState}
 		case "login", "totp":
 			access.Goal.Kind = request.Metadata["action"]
 		}
 		access.Goal.SessionOrigin = siteOrigin
-		access.Goal.SessionTokenKey = storageKey(text["browser_token_storage_key"])
-		access.Goal.SessionStorageTokenKey = storageKey(text["browser_session_token_storage_key"])
-		access.LocalStorage, access.SessionStorage = browserStorageInjection(text)
+		access.Goal.SessionTokenKey = storageKey(cfg.BrowserSPA.LocalTokenKey)
+		access.Goal.SessionStorageTokenKey = storageKey(cfg.BrowserSPA.SessionTokenKey)
+		access.LocalStorage, access.SessionStorage = browserStorageInjection(text["access_token"], cfg, rt.UpstreamUserID)
 		if !browser.AllowedURL(request.URL, access.AllowedOrigins) {
 			return Access{}, errors.New("challenge URL is outside the configured account origins")
 		}
@@ -181,7 +196,7 @@ func StoreResolver(store *storage.Store) func(context.Context, provider.Challeng
 	}
 }
 
-func browserStorageInjection(text map[string]string) ([]browser.StorageValue, []browser.StorageValue) {
+func browserStorageInjection(rawToken string, cfg storage.AccountConfig, upstreamUserID string) ([]browser.StorageValue, []browser.StorageValue) {
 	local := make([]browser.StorageValue, 0, 3)
 	session := make([]browser.StorageValue, 0, 1)
 	localSeen := map[string]bool{}
@@ -194,12 +209,12 @@ func browserStorageInjection(text map[string]string) ([]browser.StorageValue, []
 		seen[key] = true
 		*target = append(*target, browser.StorageValue{Key: key, Value: value})
 	}
-	token := strings.TrimSpace(firstCredential(text, "access_token", "pat", "token"))
+	token := strings.TrimSpace(rawToken)
 	if !validStorageValue(token) {
 		return local, session
 	}
-	rawTokenKey := strings.TrimSpace(text["browser_token_storage_key"])
-	rawSessionTokenKey := strings.TrimSpace(text["browser_session_token_storage_key"])
+	rawTokenKey := strings.TrimSpace(cfg.BrowserSPA.LocalTokenKey)
+	rawSessionTokenKey := strings.TrimSpace(cfg.BrowserSPA.SessionTokenKey)
 	if rawTokenKey == "" && rawSessionTokenKey == "" {
 		return local, session
 	}
@@ -214,12 +229,15 @@ func browserStorageInjection(text map[string]string) ([]browser.StorageValue, []
 	if tokenKey == "" && sessionTokenKey == "" {
 		return local, session
 	}
-	userID := strings.TrimSpace(text["user_id"])
+	userID := strings.TrimSpace(cfg.UserID)
+	if userID == "" {
+		userID = strings.TrimSpace(upstreamUserID)
+	}
 	if userID == "" || len([]rune(userID)) > 128 || containsStorageControl(userID) {
 		return local, session
 	}
-	add(&local, localSeen, text["browser_user_storage_key"], userID)
-	if key := storageKey(text["browser_user_json_storage_key"]); key != "" && !localSeen[key] {
+	add(&local, localSeen, cfg.BrowserSPA.UserIDKey, userID)
+	if key := storageKey(cfg.BrowserSPA.UserJSONKey); key != "" && !localSeen[key] {
 		var encoded []byte
 		if numeric, err := strconv.ParseInt(userID, 10, 64); err == nil && numeric > 0 {
 			encoded = []byte(`{"id":` + strconv.FormatInt(numeric, 10) + `}`)
@@ -254,7 +272,8 @@ func containsStorageControl(value string) bool {
 	return false
 }
 
-// StorePersister stores browser cookies and short-lived challenge tokens using credential CAS.
+// StorePersister stores browser-captured secrets via credential CAS and runtime
+// browser cookies / OAuth session cookies in account_runtime_states.
 func StorePersister(store *storage.Store) func(context.Context, Access, Result) error {
 	return func(ctx context.Context, access Access, result Result) error {
 		if store == nil || access.AccountID <= 0 {
@@ -291,25 +310,22 @@ func StorePersister(store *storage.Store) func(context.Context, Access, Result) 
 				}
 			}
 		}
-		updates := map[string][]byte{}
-		allowed := []browser.Cookie{}
+
+		secretUpdates := map[string][]byte{}
+		var nextBrowserCookies []provider.ChallengeCookie
 		for _, c := range result.Cookies {
 			if cookieAllowed(c, access.AllowedOrigins) && !browser.ShouldSkipSavedCookie(c) {
-				allowed = append(allowed, c)
+				nextBrowserCookies = append(nextBrowserCookies, browserCookieToChallenge(c))
 			}
 		}
-		if len(allowed) > 0 {
-			encoded, err := json.Marshal(allowed)
-			if err != nil {
-				return err
-			}
-			updates["browser_cookies"] = encoded
-		}
+		var nextOAuthSiteCookie string
+		hasOAuthSiteCookie := false
 		if len(grouped["site"]) > 0 {
 			if header := CookieHeader(grouped["site"], access.SiteOrigin+"/"); header != "" {
-				updates["cookie"] = []byte(header)
+				secretUpdates["cookie"] = []byte(header)
 				if access.AuthMode == "oauth" {
-					updates["oauth_site_cookie"] = []byte(header)
+					nextOAuthSiteCookie = header
+					hasOAuthSiteCookie = true
 				}
 			}
 		}
@@ -331,28 +347,71 @@ func StorePersister(store *storage.Store) func(context.Context, Access, Result) 
 				header = mergeCookieHeader(header, batch)
 			}
 			if header != "" {
-				updates["oauth_cookie"] = []byte(header)
+				secretUpdates["oauth_cookie"] = []byte(header)
 			}
 		}
+		clearAccessExpiresAt := false
 		if result.SiteToken != "" {
-			updates["access_token"] = []byte(result.SiteToken)
-			updates["access_expires_at"] = nil
+			secretUpdates["access_token"] = []byte(result.SiteToken)
+			clearAccessExpiresAt = true
 		}
 		// 一次性 Turnstile Token 不作为持久会话 Token；仅随下一次请求传递。
 
 		values := map[string][]byte{}
 		expected := map[string]uint64{}
-		for name, value := range updates {
+		for name, value := range secretUpdates {
 			if old, ok := access.CredentialValues[name]; ok && string(old) == string(value) {
 				continue
 			}
 			values[name] = value
 			expected[name] = access.CredentialVersions[name]
 		}
-		if len(values) == 0 {
-			return nil
+		if len(values) > 0 {
+			if err := store.PutCredentialsCAS(ctx, access.AccountID, values, expected); err != nil {
+				return err
+			}
 		}
-		return store.PutCredentialsCAS(ctx, access.AccountID, values, expected)
+
+		if len(nextBrowserCookies) > 0 || hasOAuthSiteCookie || clearAccessExpiresAt {
+			if err := store.UpdateAccountRuntimeState(ctx, access.AccountID, func(rt *storage.AccountRuntimeState) {
+				if len(nextBrowserCookies) > 0 {
+					rt.BrowserCookies = nextBrowserCookies
+				}
+				if hasOAuthSiteCookie {
+					rt.OAuthSiteCookie = nextOAuthSiteCookie
+				}
+				if clearAccessExpiresAt {
+					rt.AccessExpiresAt = 0
+				}
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
+func browserCookieToChallenge(c browser.Cookie) provider.ChallengeCookie {
+	return provider.ChallengeCookie{
+		Name:     c.Name,
+		Value:    c.Value,
+		Domain:   c.Domain,
+		Path:     c.Path,
+		Secure:   c.Secure,
+		HTTPOnly: c.HTTPOnly,
+		Expires:  c.Expires,
+	}
+}
+
+func challengeCookieToBrowser(c provider.ChallengeCookie) browser.Cookie {
+	return browser.Cookie{
+		Name:     c.Name,
+		Value:    c.Value,
+		Domain:   c.Domain,
+		Path:     c.Path,
+		Secure:   c.Secure,
+		HTTPOnly: c.HTTPOnly,
+		Expires:  c.Expires,
 	}
 }
 
@@ -420,15 +479,6 @@ func mergeCookieHeader(raw string, cookies []browser.Cookie) string {
 	return strings.Join(parts, "; ")
 }
 
-func firstCredential(values map[string]string, keys ...string) string {
-	for _, key := range keys {
-		if strings.TrimSpace(values[key]) != "" {
-			return values[key]
-		}
-	}
-	return ""
-}
-
 func cookieAllowed(c browser.Cookie, origins []string) bool {
 	if c.Name == "" || strings.ContainsAny(c.Name, ";=\r\n \t") || strings.ContainsAny(c.Value, ";\r\n") {
 		return false
@@ -461,11 +511,8 @@ func safeRelativePath(path string) bool {
 	return err == nil && u.Host == "" && u.Scheme == "" && u.Fragment == "" && !strings.Contains(u.Path, "..")
 }
 
-func resolveOptionalResponseURL(baseURL, siteOrigin, responseURL, legacyPath string) (string, error) {
+func resolveOptionalResponseURL(baseURL, siteOrigin, responseURL string) (string, error) {
 	raw := strings.TrimSpace(responseURL)
-	if raw == "" {
-		raw = strings.TrimSpace(legacyPath)
-	}
 	if raw == "" {
 		return "", nil
 	}

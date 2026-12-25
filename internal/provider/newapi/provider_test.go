@@ -30,7 +30,12 @@ func envelopeJSON(data any) string {
 	return `{"success":true,"data":` + string(raw) + `}`
 }
 func testSession(base string, creds provider.Credentials) provider.Session {
-	return provider.Session{Account: provider.SiteAccount{ID: 1, Name: "test", SiteType: provider.SiteNewAPI, BaseURL: base, Timezone: "UTC"}, Credentials: creds}
+	return provider.Session{
+		Account:         provider.SiteAccount{ID: 1, Name: "test", SiteType: provider.SiteNewAPI, BaseURL: base, Timezone: "UTC"},
+		Credentials:     creds,
+		Runtime:         &provider.AccountRuntimeState{},
+		BrowserBaseline: &provider.BrowserActionBaseline{},
+	}
 }
 
 func TestProbeAndPATProfileIdentity(t *testing.T) {
@@ -56,14 +61,18 @@ func TestProbeAndPATProfileIdentity(t *testing.T) {
 	if !caps.CheckIn || !caps.Turnstile || !caps.OAuth {
 		t.Fatalf("unexpected capabilities: %+v", caps)
 	}
-	profile, err := p.GetProfile(context.Background(), testSession(server.URL, provider.Credentials{"access_token": []byte("pat-secret"), "user_id": []byte("42")}))
+	session42 := testSession(server.URL, provider.Credentials{"access_token": []byte("pat-secret")})
+	session42.Account.Config.UserID = "42"
+	profile, err := p.GetProfile(context.Background(), session42)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if profile.UserID != "42" || profile.Username != "alice" || profile.Balance != "2.46" || profile.Metadata["quota_per_unit"] != "500000" || profile.UsedQuota != 400000 {
 		t.Fatalf("unexpected profile: %+v", profile)
 	}
-	_, err = p.GetProfile(context.Background(), testSession(server.URL, provider.Credentials{"access_token": []byte("pat-secret"), "user_id": []byte("99")}))
+	session99 := testSession(server.URL, provider.Credentials{"access_token": []byte("pat-secret")})
+	session99.Account.Config.UserID = "99"
+	_, err = p.GetProfile(context.Background(), session99)
 	if err == nil || !strings.Contains(err.Error(), "identity mismatch") {
 		t.Fatalf("expected identity mismatch, got %v", err)
 	}
@@ -85,8 +94,10 @@ func TestProfileAcceptsJSONEncodedSettingString(t *testing.T) {
 	defer server.Close()
 	p := New(server.Client())
 	session := testSession(server.URL, provider.Credentials{
-		"access_token": []byte("pat-secret"), "user_id": []byte("42"), "checkin_mode": []byte("login"),
+		"access_token": []byte("pat-secret"),
 	})
+	session.Account.Config.UserID = "42"
+	session.Account.CheckInMode = "login"
 	session.Account.Timezone = "Asia/Shanghai"
 	profile, err := p.GetProfile(context.Background(), session)
 	if err != nil {
@@ -111,9 +122,11 @@ func TestProfileAcceptsEmptySettingString(t *testing.T) {
 	}))
 	defer server.Close()
 	p := New(server.Client())
-	profile, err := p.GetProfile(context.Background(), testSession(server.URL, provider.Credentials{
-		"access_token": []byte("pat-secret"), "user_id": []byte("7"),
-	}))
+	session7 := testSession(server.URL, provider.Credentials{
+		"access_token": []byte("pat-secret"),
+	})
+	session7.Account.Config.UserID = "7"
+	profile, err := p.GetProfile(context.Background(), session7)
 	if err != nil {
 		t.Fatalf("empty setting string must not invalidate the profile: %v", err)
 	}
@@ -148,7 +161,9 @@ func TestStandardCheckInChecksBeforePosting(t *testing.T) {
 	}))
 	defer server.Close()
 	p := New(server.Client())
-	session := testSession(server.URL, provider.Credentials{"access_token": []byte("token"), "user_id": []byte("5"), "checkin_mode": []byte("api")})
+	session := testSession(server.URL, provider.Credentials{"access_token": []byte("token")})
+	session.Account.Config.UserID = "5"
+	session.Account.CheckInMode = "api"
 	result, err := p.CheckIn(context.Background(), session)
 	if err != nil || !result.Succeeded || result.Outcome != provider.CheckInOutcomeSucceeded || posts != 1 || result.Reward != "$1.00" || result.QuotaBefore == nil || *result.QuotaBefore != 1000000 {
 		t.Fatalf("first check-in: result=%+v posts=%d err=%v", result, posts, err)
@@ -173,12 +188,13 @@ func TestRefreshCookieRotatesSession(t *testing.T) {
 	}))
 	defer server.Close()
 	p := New(server.Client())
-	rotated, err := p.Refresh(context.Background(), testSession(server.URL, provider.Credentials{"refresh_cookie": []byte("old.sid")}))
+	session := testSession(server.URL, provider.Credentials{"refresh_cookie": []byte("old.sid")})
+	rotated, err := p.Refresh(context.Background(), session)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(rotated["access_token"]) != "new-access" || string(rotated["refresh_cookie"]) != "new.sid2" || string(rotated["user_id"]) != "7" {
-		t.Fatalf("unexpected rotated credentials: %#v", rotated)
+	if string(rotated["access_token"]) != "new-access" || string(rotated["refresh_cookie"]) != "new.sid2" || session.Runtime.UpstreamUserID != "7" {
+		t.Fatalf("unexpected rotated credentials: %#v runtime=%+v", rotated, session.Runtime)
 	}
 }
 
@@ -216,12 +232,12 @@ func TestPasswordLoginUsesV2Envelope(t *testing.T) {
 	}))
 	defer server.Close()
 	p := New(server.Client())
-	creds, err := p.passwordLogin(context.Background(), server.URL, "alice", "strong-password")
+	creds, upstreamUserID, err := p.passwordLogin(context.Background(), server.URL, "alice", "strong-password")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sawLogin || string(creds["access_token"]) != "access" || string(creds["refresh_cookie"]) != "sid.refresh" {
-		t.Fatalf("unexpected login creds: %+v", creds)
+	if !sawLogin || string(creds["access_token"]) != "access" || string(creds["refresh_cookie"]) != "sid.refresh" || upstreamUserID != "9" {
+		t.Fatalf("unexpected login creds: %+v upstreamUserID=%q", creds, upstreamUserID)
 	}
 }
 
@@ -297,12 +313,15 @@ func TestOAuthPostAndLegacyGetReplay(t *testing.T) {
 	siteURL = site.URL
 	p := New(site.Client())
 	p.OAuthEndpoints["github"] = OAuthEndpoint{AuthorizeURL: providerServer.URL + "/authorize", CookieDomain: "127.0.0.1"}
-	result, err := p.oauthLogin(context.Background(), testSession(site.URL, provider.Credentials{"oauth_provider": []byte("github"), "oauth_cookie": []byte("session=original")}))
+	session := testSession(site.URL, provider.Credentials{"oauth_cookie": []byte("session=original")})
+	session.Account.AuthMode = "oauth"
+	session.Account.Config.OAuthProvider = "github"
+	outcome, err := p.oauthLogin(context.Background(), session)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if postCalls != 1 || getCalls != 0 || callbackCalls != 1 || string(result["access_token"]) != "oauth-access" || !strings.Contains(string(result["oauth_cookie"]), "session=rotated") {
-		t.Fatalf("unexpected OAuth result: calls %d/%d/%d creds=%#v", postCalls, getCalls, callbackCalls, result)
+	if postCalls != 1 || getCalls != 0 || callbackCalls != 1 || string(outcome.secrets["access_token"]) != "oauth-access" || !strings.Contains(string(outcome.secrets["oauth_cookie"]), "session=rotated") {
+		t.Fatalf("unexpected OAuth result: calls %d/%d/%d outcome=%#v", postCalls, getCalls, callbackCalls, outcome)
 	}
 }
 
@@ -362,7 +381,8 @@ func TestUsageStatsAndModels(t *testing.T) {
 	}))
 	defer server.Close()
 	p := New(server.Client())
-	session := testSession(server.URL, provider.Credentials{"access_token": []byte("token"), "user_id": []byte("42")})
+	session := testSession(server.URL, provider.Credentials{"access_token": []byte("token")})
+	session.Account.Config.UserID = "42"
 	models, err := p.GetModels(context.Background(), session)
 	if err != nil || len(models) != 2 {
 		t.Fatalf("models %v %v", models, err)

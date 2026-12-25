@@ -115,12 +115,12 @@ func TestSub2APIBrowserActionMinimalPathStratifiedEvidence(t *testing.T) {
 			defer server.Close()
 
 			p := New(server.Client())
-			// Minimal config: ONLY checkin_page_path!
+			// Minimal config: ONLY config.checkin.page_path!
 			session := testSession(server.URL, provider.Credentials{
-				"access_token":      []byte("tok"),
-				"checkin_mode":      []byte("browser_action"),
-				"checkin_page_path": []byte("/dashboard"),
+				"access_token": []byte("tok"),
 			})
+			session.Account.CheckInMode = "browser_action"
+			session.Account.Config.CheckIn.PagePath = "/dashboard"
 
 			_, err := p.CheckIn(context.Background(), session)
 			var challenge *ChallengeError

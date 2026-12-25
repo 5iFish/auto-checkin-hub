@@ -16,7 +16,13 @@ import (
 
 func oauthBrowserSession(base string) (context.Context, provider.Session) {
 	ctx := provider.ContextWithChallenge(context.Background(), provider.ChallengeSolution{Code: "once", Cookies: map[string]string{"session": "pending"}})
-	return ctx, testSession(base, provider.Credentials{"auth_mode": []byte("oauth"), "checkin_mode": []byte("login"), "oauth_provider": []byte("github"), "oauth_state": []byte("saved"), "oauth_site_cookie": []byte("session=pending"), "cookie": []byte("session=pending")})
+	s := testSession(base, provider.Credentials{"cookie": []byte("session=pending")})
+	s.Account.AuthMode = "oauth"
+	s.Account.CheckInMode = "login"
+	s.Account.Config.OAuthProvider = "github"
+	s.Runtime.OAuthState = "saved"
+	s.Runtime.OAuthSiteCookie = "session=pending"
+	return ctx, s
 }
 
 func TestOAuthCookieLoginChecksLiveAllowanceAndReusesSession(t *testing.T) {
@@ -58,11 +64,11 @@ func TestOAuthCookieLoginChecksLiveAllowanceAndReusesSession(t *testing.T) {
 			if err != nil || result.Succeeded || result.Outcome != provider.CheckInOutcomeUnknown || calls != 1 || self != 1 {
 				t.Fatalf("first login without baseline must return unknown instead of claiming success, result=%+v callbacks=%d self=%d err=%v", result, calls, self, err)
 			}
-			if string(s.Credentials["user_id"]) != "31" || len(s.Credentials["access_token"]) != 0 {
+			if s.EffectiveUserID() != "31" || len(s.Credentials["access_token"]) != 0 {
 				t.Fatal("missing verified cookie identity")
 			}
 			// The runner may still have the original browser solution in context.
-			if len(s.Credentials["oauth_state"]) != 0 {
+			if s.Runtime.OAuthState != "" {
 				t.Fatal("callback state was not consumed")
 			}
 			profile, err := New(site.Client()).GetProfile(ctx, s)
@@ -124,12 +130,12 @@ func TestOAuthCookieLoginRejectsUnverifiedSession(t *testing.T) {
 			}))
 			defer site.Close()
 			ctx, s := oauthBrowserSession(site.URL)
-			s.Credentials["user_id"] = []byte(tc.pinned)
+			s.Account.Config.UserID = tc.pinned
 			_, err := New(site.Client()).GetProfile(ctx, s)
 			if err == nil || !strings.Contains(err.Error(), tc.category) || strings.Contains(err.Error(), "private-text") || strings.Contains(err.Error(), "once") {
 				t.Fatalf("expected safe %s failure, got %v", tc.category, err)
 			}
-			if string(s.Credentials["user_id"]) != tc.pinned || len(s.Credentials["oauth_session"]) != 0 || string(s.Credentials["cookie"]) != "session=pending" {
+			if s.EffectiveUserID() != tc.pinned || len(s.Runtime.OAuthSession) != 0 || string(s.Credentials["cookie"]) != "session=pending" {
 				t.Error("persisted unverified site credentials")
 			}
 		})
@@ -141,7 +147,10 @@ func TestLoginCheckInRejectsWrongIdentityBeforeAllowance(t *testing.T) {
 		fmt.Fprint(w, envelopeJSON(map[string]any{"id": 7, "username": "other", "quota": 100, "setting": map[string]string{"allowance_date": time.Now().UTC().Format(time.DateOnly)}}))
 	}))
 	defer site.Close()
-	s := testSession(site.URL, provider.Credentials{"auth_mode": []byte("oauth"), "checkin_mode": []byte("login"), "user_id": []byte("8"), "access_token": []byte("old")})
+	s := testSession(site.URL, provider.Credentials{"access_token": []byte("old")})
+	s.Account.AuthMode = "oauth"
+	s.Account.CheckInMode = "login"
+	s.Account.Config.UserID = "8"
 	result, err := New(site.Client()).CheckIn(context.Background(), s)
 	if err == nil || result.Succeeded || !strings.Contains(err.Error(), "identity") {
 		t.Fatal("trusted another account's allowance")
@@ -150,14 +159,14 @@ func TestLoginCheckInRejectsWrongIdentityBeforeAllowance(t *testing.T) {
 
 func TestOAuthCookieBindingAndExpiry(t *testing.T) {
 	_, s := oauthBrowserSession("https://site.example")
-	s.Credentials["user_id"] = []byte("31")
+	s.Account.Config.UserID = "31"
 	saved := oauthSession{AccountID: s.Account.ID, BaseURL: s.Account.BaseURL, Provider: "github", UserID: "31", Username: "first", Cookie: "session=authenticated", Expires: time.Now().Add(time.Hour)}
 	setSaved := func(value oauthSession) {
 		encoded, err := json.Marshal(value)
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.Credentials["oauth_session"] = encoded
+		s.Runtime.OAuthSession = encoded
 	}
 	setSaved(saved)
 	if got, ok := savedOAuthSession(s); !ok || got.Cookie != saved.Cookie {
@@ -206,7 +215,10 @@ func TestOAuthLoginCallbackRequiresTrustedRedirect(t *testing.T) {
 			defer idp.Close()
 			p := New(site.Client())
 			p.OAuthEndpoints["github"] = OAuthEndpoint{AuthorizeURL: idp.URL + "/authorize"}
-			_, err := p.GetProfile(context.Background(), testSession(site.URL, provider.Credentials{"auth_mode": []byte("oauth"), "oauth_provider": []byte("github"), "oauth_cookie": []byte("provider=first")}))
+			s := testSession(site.URL, provider.Credentials{"oauth_cookie": []byte("provider=first")})
+			s.Account.AuthMode = "oauth"
+			s.Account.Config.OAuthProvider = "github"
+			_, err := p.GetProfile(context.Background(), s)
 			if err == nil || strings.Contains(err.Error(), "private") {
 				t.Fatal("callback accepted or error revealed authorization details")
 			}
@@ -292,8 +304,8 @@ func TestExpiredSiteSessionCannotFallBackToBrowserCookie(t *testing.T) {
 	}))
 	defer site.Close()
 	_, s := oauthBrowserSession(site.URL)
-	s.Credentials["user_id"] = []byte("31")
-	s.Credentials["oauth_session"], _ = json.Marshal(oauthSession{AccountID: s.Account.ID, BaseURL: site.URL, Provider: "github", UserID: "31", Username: "first", Cookie: "session=expired", Expires: time.Now().Add(-time.Hour)})
+	s.Account.Config.UserID = "31"
+	s.Runtime.OAuthSession, _ = json.Marshal(oauthSession{AccountID: s.Account.ID, BaseURL: site.URL, Provider: "github", UserID: "31", Username: "first", Cookie: "session=expired", Expires: time.Now().Add(-time.Hour)})
 	if _, err := New(site.Client()).GetModels(context.Background(), s); err == nil {
 		t.Fatal("expired session accepted")
 	}
@@ -316,8 +328,8 @@ func TestIncompleteDailyHistoryStopsBeforeAnotherLogin(t *testing.T) {
 	}))
 	defer site.Close()
 	_, s := oauthBrowserSession(site.URL)
-	s.Credentials["user_id"] = []byte("31")
-	s.Credentials["oauth_session"], _ = json.Marshal(oauthSession{AccountID: s.Account.ID, BaseURL: site.URL, Provider: "github", UserID: "31", Username: "first", Cookie: "session=authenticated"})
+	s.Account.Config.UserID = "31"
+	s.Runtime.OAuthSession, _ = json.Marshal(oauthSession{AccountID: s.Account.ID, BaseURL: site.URL, Provider: "github", UserID: "31", Username: "first", Cookie: "session=authenticated"})
 	result, err := New(site.Client()).CheckIn(context.Background(), s)
 	if err == nil || !strings.Contains(err.Error(), "incomplete") || result.Succeeded {
 		t.Fatal("incomplete history cannot establish today's check-in status")
@@ -395,10 +407,10 @@ func TestNewDayRenewsCookieOnlyOnceAndChecksTheNewCredit(t *testing.T) {
 			p := New(site.Client())
 			p.OAuthEndpoints["github"] = OAuthEndpoint{AuthorizeURL: idp.URL + "/authorize"}
 			_, s := oauthBrowserSession(site.URL)
-			s.Credentials["user_id"] = []byte("31")
+			s.Account.Config.UserID = "31"
 			s.Credentials["oauth_cookie"] = []byte("provider=first")
 			if tc.baseline {
-				s.Credentials["oauth_session"], _ = json.Marshal(oauthSession{AccountID: s.Account.ID, BaseURL: site.URL, Provider: "github", UserID: "31", Username: "first", Cookie: "session=old"})
+				s.Runtime.OAuthSession, _ = json.Marshal(oauthSession{AccountID: s.Account.ID, BaseURL: site.URL, Provider: "github", UserID: "31", Username: "first", Cookie: "session=old"})
 			}
 			result, err := p.CheckIn(context.Background(), s)
 			if err != nil || result.Outcome != tc.want || result.Succeeded != tc.hasRow || logins.Load() != 1 {

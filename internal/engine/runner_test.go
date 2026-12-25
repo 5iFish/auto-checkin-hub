@@ -576,14 +576,14 @@ func TestRunnerNeverPairsConsumedOAuthCodeWithFreshState(t *testing.T) {
 			return provider.CheckInResult{}, metadataTestChallenge{provider.ChallengeRequest{Site: provider.SiteNewAPI, Type: provider.ChallengeOAuth, Metadata: map[string]string{"action": "oauth", "provider": "github", "state": "state-one"}}}
 		case 2:
 			solution, _ := provider.ChallengeFromContext(ctx)
-			if solution.Code != "code-one" || string(session.Credentials["oauth_state"]) != "state-one" {
+			if solution.Code != "code-one" || session.Runtime == nil || session.Runtime.OAuthState != "state-one" {
 				return provider.CheckInResult{}, errors.New("initial code/state pair missing")
 			}
-			session.Credentials["oauth_state"] = []byte("state-two")
+			session.Runtime.OAuthState = "state-two"
 			return provider.CheckInResult{}, metadataTestChallenge{provider.ChallengeRequest{Site: provider.SiteNewAPI, Type: provider.ChallengeOAuth, Metadata: map[string]string{"action": "oauth", "provider": "github", "state": "state-two"}}}
 		default:
 			solution, _ := provider.ChallengeFromContext(ctx)
-			if solution.Code != "code-two" || string(session.Credentials["oauth_state"]) != "state-two" {
+			if solution.Code != "code-two" || session.Runtime == nil || session.Runtime.OAuthState != "state-two" {
 				return provider.CheckInResult{}, errors.New("fresh code/state pair missing")
 			}
 			return provider.CheckInResult{Succeeded: true}, nil
@@ -622,13 +622,13 @@ func TestRunnerClearsConsumedOAuthCodeWhenNextStageFailsWithoutChallengeState(t 
 			if solution.Code != "one-use-code" {
 				return provider.CheckInResult{}, errors.New("first OAuth code missing")
 			}
-			session.Credentials["oauth_state"] = []byte("rotated-state")
+			session.Runtime.OAuthState = "rotated-state"
 			return provider.CheckInResult{}, errors.New("second OAuth stage failed before challenge metadata")
 		default:
 			if _, ok := provider.ChallengeFromContext(ctx); ok {
 				return provider.CheckInResult{}, errors.New("consumed OAuth code replayed")
 			}
-			if string(session.Credentials["oauth_state"]) != "rotated-state" {
+			if session.Runtime == nil || session.Runtime.OAuthState != "rotated-state" {
 				return provider.CheckInResult{}, errors.New("rotated OAuth state lost")
 			}
 			return provider.CheckInResult{Succeeded: true}, nil

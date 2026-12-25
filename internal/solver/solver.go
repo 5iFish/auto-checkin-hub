@@ -44,8 +44,11 @@ type Access struct {
 	Cookies            []browser.Cookie
 	Logins             []Login
 	Goal               browser.Goal
+	AutoVerify         bool
 	CredentialVersions map[string]uint64
 	CredentialValues   map[string][]byte
+	RuntimeState       storage.AccountRuntimeState
+	RuntimeVersion     uint64
 	AuthMode           string
 	OAuthProvider      string
 	SiteOrigin         string
@@ -146,10 +149,10 @@ func isSecurityChallengeGoal(kind string) bool {
 	return kind == string(provider.ChallengeWAF) || kind == string(provider.ChallengeTurnstile)
 }
 
-// autoVerifyChallenges 仅在账号凭据显式写入 challenge_auto_verify=true 时启用：
+// autoVerifyChallenges 仅在账号配置 config.verification.auto_verify=true 时启用：
 // WAF/Turnstile 目标允许进入视觉模型交互路径；未授权账号保持原有的 fail-closed 行为。
 func autoVerifyChallenges(a Access) bool {
-	return strings.EqualFold(strings.TrimSpace(string(a.CredentialValues["challenge_auto_verify"])), "true")
+	return a.AutoVerify
 }
 
 func isManualVerificationState(state browser.State) bool {
@@ -523,8 +526,8 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 	for _, login := range a.Logins {
 		opts.SensitiveValues = append(opts.SensitiveValues, login.Input.Username, login.Input.Password, login.TOTPSecret)
 	}
-	for _, secretKey := range []string{"access_token", "refresh_token", "api_key", "pat", "cookie", "refresh_cookie"} {
-		if raw := strings.TrimSpace(string(a.CredentialValues[secretKey])); len(raw) >= 8 {
+	for _, val := range a.CredentialValues {
+		if raw := strings.TrimSpace(string(val)); len(raw) >= 8 {
 			opts.SensitiveValues = append(opts.SensitiveValues, raw)
 		}
 	}

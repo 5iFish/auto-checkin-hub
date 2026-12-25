@@ -36,7 +36,10 @@ func TestOAuthChallengeReturnsRotatedProviderCookie(t *testing.T) {
 	defer site.Close()
 	p := New(site.Client())
 	p.OAuthEndpoints["github"] = OAuthEndpoint{AuthorizeURL: providerServer.URL + "/authorize", CookieDomain: "127.0.0.1"}
-	_, err := p.oauthLogin(context.Background(), testSession(site.URL, provider.Credentials{"oauth_provider": []byte("github"), "oauth_cookie": []byte("session=old")}))
+	session := testSession(site.URL, provider.Credentials{"oauth_cookie": []byte("session=old")})
+	session.Account.AuthMode = "oauth"
+	session.Account.Config.OAuthProvider = "github"
+	_, err := p.oauthLogin(context.Background(), session)
 	var challenge *ChallengeError
 	if !errors.Is(err, provider.ErrChallengeRequired) || !errors.As(err, &challenge) {
 		t.Fatalf("expected structured challenge: %v", err)
@@ -73,19 +76,20 @@ func TestOAuthWithoutCookieTriggersChallengeWhenCredentialsPresent(t *testing.T)
 
 	p := New(site.Client())
 	// 1. 既无 oauth_cookie 也无账密时报错
-	if _, err := p.oauthLogin(context.Background(), testSession(site.URL, provider.Credentials{
-		"oauth_provider": []byte("linuxdo"),
-	})); err == nil || errors.Is(err, provider.ErrChallengeRequired) {
+	emptySession := testSession(site.URL, provider.Credentials{})
+	emptySession.Account.AuthMode = "oauth"
+	emptySession.Account.Config.OAuthProvider = "linuxdo"
+	if _, err := p.oauthLogin(context.Background(), emptySession); err == nil || errors.Is(err, provider.ErrChallengeRequired) {
 		t.Fatalf("expected non-challenge error when both cookie and credentials missing, got: %v", err)
 	}
 
 	// 2. 无 oauth_cookie 但有账密时先获取 state 并返回 ChallengeOAuth
 	session := testSession(site.URL, provider.Credentials{
-		"auth_mode":      []byte("oauth"),
-		"oauth_provider": []byte("linuxdo"),
 		"oauth_username": []byte("alice"),
 		"oauth_password": []byte("secret"),
 	})
+	session.Account.AuthMode = "oauth"
+	session.Account.Config.OAuthProvider = "linuxdo"
 	_, err := p.oauthLogin(context.Background(), session)
 	var challenge *ChallengeError
 	if !errors.Is(err, provider.ErrChallengeRequired) || !errors.As(err, &challenge) {
@@ -106,12 +110,12 @@ func TestOAuthWithoutCookieTriggersChallengeWhenCredentialsPresent(t *testing.T)
 
 	// 3. 浏览器完成求解拿到 code 后，重试完成站点登录
 	solvedCtx := provider.ContextWithChallenge(context.Background(), provider.ChallengeSolution{Code: "browser-code"})
-	creds, err := p.oauthLogin(solvedCtx, session)
+	outcome, err := p.oauthLogin(solvedCtx, session)
 	if err != nil {
 		t.Fatalf("oauthLogin after browser solution failed: %v", err)
 	}
-	if callbackCalls != 1 || string(creds["access_token"]) != "site-access-token" {
-		t.Fatalf("unexpected callback result: calls=%d creds=%#v", callbackCalls, creds)
+	if callbackCalls != 1 || string(outcome.secrets["access_token"]) != "site-access-token" {
+		t.Fatalf("unexpected callback result: calls=%d outcome=%#v", callbackCalls, outcome)
 	}
 }
 
@@ -134,13 +138,14 @@ func TestLinuxDOExpiredCookieRedirectToLinuxDoTriggersChallenge(t *testing.T) {
 
 	p := New(site.Client())
 	p.OAuthEndpoints["linuxdo"] = OAuthEndpoint{AuthorizeURL: idp.URL + "/oauth2/authorize", CookieDomain: "127.0.0.1"}
-	_, err := p.oauthLogin(context.Background(), testSession(site.URL, provider.Credentials{
-		"auth_mode":      []byte("oauth"),
-		"oauth_provider": []byte("linuxdo"),
+	session := testSession(site.URL, provider.Credentials{
 		"oauth_cookie":   []byte("session=expired"),
 		"oauth_username": []byte("alice"),
 		"oauth_password": []byte("secret"),
-	}))
+	})
+	session.Account.AuthMode = "oauth"
+	session.Account.Config.OAuthProvider = "linuxdo"
+	_, err := p.oauthLogin(context.Background(), session)
 	var challenge *ChallengeError
 	if !errors.Is(err, provider.ErrChallengeRequired) || !errors.As(err, &challenge) {
 		t.Fatalf("expected ChallengeOAuth on linux.do login redirect, got: %v", err)
@@ -178,11 +183,12 @@ func TestLinuxDOHTTPOAuthStripsCloudflareAndForumCookies(t *testing.T) {
 	// Case 1: Only forum + Cloudflare/tracking cookies -> HTTP request sends NO Cookie header,
 	// and challenge.Rotated must NOT overwrite/wipe the stored _t/_forum_session cookies.
 	rawForumOnly := "_t=forum-t; _forum_session=forum-sess; authentication_data=auth; cf_clearance=stale-cf; __cf_ob=stale-ob; _cfuvid=stale-uvid; cf_chl_rc_ni=2; _ga=GA1.2.1; _ga_XYZ=GS1"
-	_, err := p.oauthLogin(context.Background(), testSession(site.URL, provider.Credentials{
-		"auth_mode":      []byte("oauth"),
-		"oauth_provider": []byte("linuxdo"),
-		"oauth_cookie":   []byte(rawForumOnly),
-	}))
+	session1 := testSession(site.URL, provider.Credentials{
+		"oauth_cookie": []byte(rawForumOnly),
+	})
+	session1.Account.AuthMode = "oauth"
+	session1.Account.Config.OAuthProvider = "linuxdo"
+	_, err := p.oauthLogin(context.Background(), session1)
 	var challenge *ChallengeError
 	if !errors.Is(err, provider.ErrChallengeRequired) || !errors.As(err, &challenge) {
 		t.Fatalf("expected ChallengeOAuth, got: %v", err)
@@ -205,11 +211,12 @@ func TestLinuxDOHTTPOAuthStripsCloudflareAndForumCookies(t *testing.T) {
 	}))
 	defer idp2.Close()
 	p.OAuthEndpoints["linuxdo"] = OAuthEndpoint{AuthorizeURL: idp2.URL + "/oauth2/authorize", CookieDomain: "127.0.0.1"}
-	_, err = p.oauthLogin(context.Background(), testSession(site.URL, provider.Credentials{
-		"auth_mode":      []byte("oauth"),
-		"oauth_provider": []byte("linuxdo"),
-		"oauth_cookie":   []byte(rawForumOnly + "; connect_sess=c-old"),
-	}))
+	session2 := testSession(site.URL, provider.Credentials{
+		"oauth_cookie": []byte(rawForumOnly + "; connect_sess=c-old"),
+	})
+	session2.Account.AuthMode = "oauth"
+	session2.Account.Config.OAuthProvider = "linuxdo"
+	_, err = p.oauthLogin(context.Background(), session2)
 	if !errors.Is(err, provider.ErrChallengeRequired) || !errors.As(err, &challenge) {
 		t.Fatalf("expected ChallengeOAuth, got: %v", err)
 	}

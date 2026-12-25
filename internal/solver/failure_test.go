@@ -91,7 +91,7 @@ func (s *challengeClickSession) Snapshot(context.Context) (browser.Snapshot, err
 
 func browserActionChallengeAccess() Access {
 	access := baseAccess(0, "browser_action")
-	access.CredentialValues = map[string][]byte{"challenge_auto_verify": []byte("true")}
+	access.AutoVerify = true
 	return access
 }
 
@@ -189,7 +189,7 @@ func TestBrowserActionChallengeWaitHasBoundedTimeout(t *testing.T) {
 
 func TestTurnstileWaitsForVerificationWithoutRepeatingClick(t *testing.T) {
 	access := baseAccess(0, "turnstile")
-	access.CredentialValues = map[string][]byte{"challenge_auto_verify": []byte("true")}
+	access.AutoVerify = true
 	var observations int
 	session := &fakeSession{observe: func(*fakeSession) browser.State {
 		observations++
@@ -214,7 +214,7 @@ func TestTurnstileWaitsForVerificationWithoutRepeatingClick(t *testing.T) {
 
 func TestTurnstileClickWaitsAndRetriesAfterExplicitFailure(t *testing.T) {
 	access := baseAccess(0, "turnstile")
-	access.CredentialValues = map[string][]byte{"challenge_auto_verify": []byte("true")}
+	access.AutoVerify = true
 	states := []browser.State{
 		{URL: "https://site.test/", Ready: true, DocumentStatus: 200, Challenge: true, ChallengePhase: "ready"},
 		{URL: "https://site.test/", Ready: true, DocumentStatus: 200, Challenge: true, ChallengePhase: "ready"},
@@ -251,7 +251,7 @@ func TestTurnstileClickWaitsAndRetriesAfterExplicitFailure(t *testing.T) {
 
 func TestTurnstileInProgressWaitHasBoundedTotal(t *testing.T) {
 	access := baseAccess(0, "turnstile")
-	access.CredentialValues = map[string][]byte{"challenge_auto_verify": []byte("true")}
+	access.AutoVerify = true
 	session := &fakeSession{state: browser.State{URL: "https://site.test/", Ready: true, DocumentStatus: 200, Challenge: true, ChallengePhase: "verifying"}}
 	var slept time.Duration
 	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {

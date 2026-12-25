@@ -87,19 +87,21 @@ func TestUsageSummaryCrossProviderCacheAndFailureIsolation(t *testing.T) {
 
 	if _, err := service.Create(ctx, Input{
 		Name: "newapi-main", SiteType: provider.SiteNewAPI, BaseURL: newAPIServer.URL,
-		Credentials: map[string]string{"pat": "tok-1", "user_id": "1"},
+		Config:  &storage.AccountConfig{UserID: "1"},
+		Secrets: map[string]string{"pat": "tok-1"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := service.Create(ctx, Input{
 		Name: "sub2-main", SiteType: provider.SiteSub2API, BaseURL: sub2APIServer.URL,
-		Credentials: map[string]string{"access_token": "tok-2"},
+		Secrets: map[string]string{"access_token": "tok-2"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := service.Create(ctx, Input{
 		Name: "broken-site", SiteType: provider.SiteNewAPI, BaseURL: brokenServer.URL,
-		Credentials: map[string]string{"pat": "tok-3", "user_id": "3"},
+		Config:  &storage.AccountConfig{UserID: "3"},
+		Secrets: map[string]string{"pat": "tok-3"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +177,7 @@ func TestUsageSummaryPreservesAggregateTrendMarkerInCache(t *testing.T) {
 	service := NewService(store, provider.NewRegistry(sub2api.New(site.Client())), nil, nil)
 	if _, err := service.Create(ctx, Input{
 		Name: "aggregate-trend", SiteType: provider.SiteSub2API, BaseURL: site.URL,
-		Credentials: map[string]string{"access_token": "tok"},
+		Secrets: map[string]string{"access_token": "tok"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +229,8 @@ func TestUsageSummaryUsesAccountBoundProxy(t *testing.T) {
 	service := NewService(store, provider.NewRegistry(newapi.New(site.Client())), nil, nil)
 	if _, err := service.Create(ctx, Input{
 		Name: "proxied-usage", SiteType: provider.SiteNewAPI, BaseURL: site.URL, ProxyID: proxyID,
-		Credentials: map[string]string{"pat": "tok", "user_id": "1"},
+		Config:  &storage.AccountConfig{UserID: "1"},
+		Secrets: map[string]string{"pat": "tok"},
 	}); err != nil {
 		t.Fatal(err)
 	}

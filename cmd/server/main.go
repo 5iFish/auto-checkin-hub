@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -128,22 +129,25 @@ func run(configPath string) error {
 			return nil
 		},
 		LoadResidentState: func(accountID int64) ([]byte, error) {
-			var encrypted []byte
-			found, err := store.GetSetting(context.Background(), fmt.Sprintf("browser.resident_state.%d", accountID), &encrypted)
-			if err != nil || !found || len(encrypted) == 0 {
+			rt, _, err := store.GetAccountRuntimeState(context.Background(), accountID)
+			if err != nil || len(rt.ResidentState) == 0 {
 				return nil, err
 			}
-			return vault.Decrypt(encrypted, []byte(fmt.Sprintf("browser-resident-state:%d", accountID)))
+			return append([]byte(nil), rt.ResidentState...), nil
 		},
 		SaveResidentState: func(accountID int64, state []byte) error {
-			encrypted, err := vault.Encrypt(state, []byte(fmt.Sprintf("browser-resident-state:%d", accountID)))
-			if err != nil {
-				return err
-			}
-			return store.SetSetting(context.Background(), fmt.Sprintf("browser.resident_state.%d", accountID), encrypted)
+			return store.UpdateAccountRuntimeState(context.Background(), accountID, func(rt *storage.AccountRuntimeState) {
+				if len(state) == 0 {
+					rt.ResidentState = nil
+					return
+				}
+				rt.ResidentState = append(json.RawMessage(nil), state...)
+			})
 		},
 		ClearResidentState: func(accountID int64) error {
-			return store.SetSetting(context.Background(), fmt.Sprintf("browser.resident_state.%d", accountID), []byte(nil))
+			return store.UpdateAccountRuntimeState(context.Background(), accountID, func(rt *storage.AccountRuntimeState) {
+				rt.ResidentState = nil
+			})
 		},
 	})
 	defer func() {

@@ -66,13 +66,13 @@ func TestP0_1_And_P0_2_Sub2APIFailurePayloadsNeverSucceedOrLock(t *testing.T) {
 
 			session := testSession(server.URL, provider.Credentials{
 				"access_token": []byte("token"),
-				"checkin_path": []byte("/custom/checkin"),
 			})
+			session.Account.Config.CheckIn.APIPath = "/custom/checkin"
 			res, err := New(server.Client()).CheckIn(context.Background(), session)
 			if err == nil || res.Succeeded || res.Outcome == provider.CheckInOutcomeAlreadyCheckedIn {
 				t.Fatalf("case %q must fail without claiming success/already: res=%+v err=%v", tc.name, res, err)
 			}
-			if got := string(session.Credentials["last_checkin_date"]); got != "" {
+			if got := session.Runtime.LastCheckInDate; got != "" {
 				t.Fatalf("case %q must NOT write last_checkin_date, got %q", tc.name, got)
 			}
 		})
@@ -103,8 +103,8 @@ func TestP0_7_HistoryArrayAndLocalLastCheckInDateDoNotShortCircuit(t *testing.T)
 
 		session := testSession(server.URL, provider.Credentials{
 			"access_token": []byte("token"),
-			"checkin_path": []byte("/custom/checkin"),
 		})
+		session.Account.Config.CheckIn.APIPath = "/custom/checkin"
 		res, err := New(server.Client()).CheckIn(context.Background(), session)
 		if err != nil || !res.Succeeded || res.Outcome != provider.CheckInOutcomeSucceeded || posts != 1 {
 			t.Fatalf("history checked_in=true must not block today POST: res=%+v posts=%d err=%v", res, posts, err)
@@ -130,11 +130,11 @@ func TestP0_7_HistoryArrayAndLocalLastCheckInDateDoNotShortCircuit(t *testing.T)
 
 		today := time.Now().UTC().Format("2006-01-02")
 		session := testSession(server.URL, provider.Credentials{
-			"access_token":      []byte("token"),
-			"checkin_path":      []byte("/custom/checkin"),
-			"last_checkin_date": []byte(today),
-			"last_checkin_path": []byte("/custom/checkin"),
+			"access_token": []byte("token"),
 		})
+		session.Account.Config.CheckIn.APIPath = "/custom/checkin"
+		session.Runtime.LastCheckInDate = today
+		session.Runtime.LastCheckInPath = "/custom/checkin"
 		res, err := New(server.Client()).CheckIn(context.Background(), session)
 		if err != nil || !res.Succeeded || gets != 1 || posts != 1 {
 			t.Fatalf("server GET status must override stale local last_checkin_date: res=%+v gets=%d posts=%d err=%v", res, gets, posts, err)
@@ -159,11 +159,11 @@ func TestP0_7_HistoryArrayAndLocalLastCheckInDateDoNotShortCircuit(t *testing.T)
 
 		today := time.Now().UTC().Format("2006-01-02")
 		session := testSession(server.URL, provider.Credentials{
-			"access_token":      []byte("token"),
-			"checkin_path":      []byte("/custom/checkin"),
-			"last_checkin_date": []byte(today),
-			"last_checkin_path": []byte("/custom/checkin"),
+			"access_token": []byte("token"),
 		})
+		session.Account.Config.CheckIn.APIPath = "/custom/checkin"
+		session.Runtime.LastCheckInDate = today
+		session.Runtime.LastCheckInPath = "/custom/checkin"
 		ctx := provider.ContextWithManualCheckIn(context.Background())
 		res, err := New(server.Client()).CheckIn(ctx, session)
 		if err != nil || !res.Succeeded || posts != 1 {
@@ -189,10 +189,10 @@ func TestP1_1_Sub2APIBrowserActionTier3RequiresActionExecuted(t *testing.T) {
 
 	p := New(server.Client())
 	session := testSession(server.URL, provider.Credentials{
-		"access_token":      []byte("tok"),
-		"checkin_mode":      []byte("browser_action"),
-		"checkin_page_path": []byte("/checkin"),
+		"access_token": []byte("tok"),
 	})
+	session.Account.CheckInMode = "browser_action"
+	session.Account.Config.CheckIn.PagePath = "/checkin"
 	_, err := p.CheckIn(context.Background(), session)
 	var challenge *ChallengeError
 	if !errors.As(err, &challenge) {
@@ -278,9 +278,10 @@ func TestSub2APIAlreadyCheckInErrorsCannotBecomeSuccess(t *testing.T) {
 			fmt.Fprint(w, `{"success":false,"message":"failed to verify whether already checked in today"}`)
 		}))
 		defer server.Close()
-		s := testSession(server.URL, provider.Credentials{"access_token": []byte("token"), "checkin_path": []byte("/custom/checkin")})
+		s := testSession(server.URL, provider.Credentials{"access_token": []byte("token")})
+		s.Account.Config.CheckIn.APIPath = "/custom/checkin"
 		res, err := New(server.Client()).CheckIn(context.Background(), s)
-		if err == nil || res.Succeeded || res.Outcome == provider.CheckInOutcomeAlreadyCheckedIn || gets != 1 || posts != 0 || len(s.Credentials["last_checkin_date"]) > 0 {
+		if err == nil || res.Succeeded || res.Outcome == provider.CheckInOutcomeAlreadyCheckedIn || gets != 1 || posts != 0 || s.Runtime.LastCheckInDate != "" {
 			t.Fatalf("failed GET cannot imply prior success: %+v gets=%d posts=%d err=%v", res, gets, posts, err)
 		}
 	})
@@ -329,7 +330,8 @@ func TestSub2APIAlreadyCheckInErrorsCannotBecomeSuccess(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			s := testSession(server.URL, provider.Credentials{"access_token": []byte("token"), "checkin_path": []byte("/custom/checkin")})
+			s := testSession(server.URL, provider.Credentials{"access_token": []byte("token")})
+			s.Account.Config.CheckIn.APIPath = "/custom/checkin"
 			res, err := New(server.Client()).CheckIn(context.Background(), s)
 			if err == nil || res.Succeeded || posts != 1 || statusGets != 2 {
 				t.Fatalf("verification failure lost: %+v statusGET=%d post=%d err=%v", res, statusGets, posts, err)

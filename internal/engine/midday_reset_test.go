@@ -204,17 +204,15 @@ func TestChatFlowsAIMiddayResetSameCalendarDayManualAndScheduled(t *testing.T) {
 				CheckInAt:     "12:30",
 				JitterMinutes: 0,
 				Timezone:      "Asia/Shanghai",
+				Config: storage.AccountConfig{
+					CheckIn: storage.CheckInConfig{PagePath: "/custom/daily-checkin"},
+				},
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			for k, v := range map[string]string{
-				"access_token":      "fixture-token",
-				"checkin_page_path": "/custom/daily-checkin",
-			} {
-				if _, err := store.PutCredential(ctx, id, k, []byte(v), 0); err != nil {
-					t.Fatal(err)
-				}
+			if _, err := store.PutCredential(ctx, id, "access_token", []byte("fixture-token"), 0); err != nil {
+				t.Fatal(err)
 			}
 
 			currentTime := morning0947

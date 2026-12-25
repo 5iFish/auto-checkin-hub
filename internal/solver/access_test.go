@@ -54,9 +54,13 @@ func TestAccountResolverIsolationAndCAS(t *testing.T) {
 	if err := StorePersister(s)(ctx, a, result); !errors.Is(err, storage.ErrVersionConflict) {
 		t.Fatalf("stale CAS accepted: %v", err)
 	}
-	jar, _ := s.GetCredential(ctx, id, "browser_cookies")
-	if !bytes.Contains(jar.Value, []byte("path-secret")) || bytes.Contains(jar.Value, []byte("idp-only")) {
-		t.Fatal("cookie jar not scoped")
+	rt, _, err := s.GetAccountRuntimeState(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jar, _ := json.Marshal(rt.BrowserCookies)
+	if !bytes.Contains(jar, []byte("path-secret")) || bytes.Contains(jar, []byte("idp-only")) {
+		t.Fatalf("cookie jar not scoped: %s", jar)
 	}
 }
 
@@ -72,7 +76,7 @@ func TestStoreResolverKeepsSub2APILoginAndTOTPGoals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for k, val := range map[string]string{"email": "user@example.com", "password": "local-secret", "totp_secret": "JBSWY3DPEHPK3PXP"} {
+	for k, val := range map[string]string{"username": "user@example.com", "password": "local-secret", "totp_secret": "JBSWY3DPEHPK3PXP"} {
 		if _, err := s.PutCredential(ctx, id, k, []byte(val), 0); err != nil {
 			t.Fatal(err)
 		}
@@ -97,23 +101,24 @@ func TestStoreResolverBuildsBrowserStorageInjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	id, err := s.CreateAccountWithOptions(ctx, storage.AccountInput{Name: "claims", SiteType: "sub2api", BaseURL: "https://openminds.one", Enabled: true, AuthMode: "token", CheckInMode: "browser_action"})
+	id, err := s.CreateAccountWithOptions(ctx, storage.AccountInput{
+		Name: "claims", SiteType: "sub2api", BaseURL: "https://openminds.one", Enabled: true, AuthMode: "token", CheckInMode: "browser_action",
+		Config: storage.AccountConfig{
+			UserID:  "42",
+			CheckIn: storage.CheckInConfig{PagePath: "/claim/"},
+			BrowserSPA: storage.BrowserSPAConfig{
+				LocalTokenKey:   "auth_token",
+				SessionTokenKey: "gy_tok",
+				UserIDKey:       "user_id",
+				UserJSONKey:     "auth_user",
+			},
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	values := map[string]string{
-		"access_token":                      "jwt-access-token",
-		"browser_token_storage_key":         "auth_token",
-		"browser_session_token_storage_key": "gy_tok",
-		"user_id":                           "42",
-		"browser_user_storage_key":          "user_id",
-		"browser_user_json_storage_key":     "auth_user",
-		"checkin_page_path":                 "/claim/",
-	}
-	for key, value := range values {
-		if _, err := s.PutCredential(ctx, id, key, []byte(value), 0); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := s.PutCredential(ctx, id, "access_token", []byte("jwt-access-token"), 0); err != nil {
+		t.Fatal(err)
 	}
 	access, err := StoreResolver(s)(ctx, provider.ChallengeRequest{
 		AccountID: id,
@@ -158,21 +163,23 @@ func TestStoreResolverSkipsIncompleteOrInvalidStorageInjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	id, err := s.CreateAccountWithOptions(ctx, storage.AccountInput{Name: "claims", SiteType: "sub2api", BaseURL: "https://openminds.one", Enabled: true, AuthMode: "token", CheckInMode: "browser_action"})
+	id, err := s.CreateAccountWithOptions(ctx, storage.AccountInput{
+		Name: "claims", SiteType: "sub2api", BaseURL: "https://openminds.one", Enabled: true, AuthMode: "token", CheckInMode: "browser_action",
+		Config: storage.AccountConfig{
+			UserID: "42",
+			BrowserSPA: storage.BrowserSPAConfig{
+				LocalTokenKey:   "bad\nkey",
+				SessionTokenKey: "gy_tok",
+				UserIDKey:       "",
+				UserJSONKey:     "auth_user",
+			},
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for key, value := range map[string]string{
-		"access_token":                      "jwt-access-token",
-		"browser_token_storage_key":         "bad\nkey",
-		"browser_session_token_storage_key": "gy_tok",
-		"user_id":                           "42",
-		"browser_user_storage_key":          "",
-		"browser_user_json_storage_key":     "auth_user",
-	} {
-		if _, err := s.PutCredential(ctx, id, key, []byte(value), 0); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := s.PutCredential(ctx, id, "access_token", []byte("jwt-access-token"), 0); err != nil {
+		t.Fatal(err)
 	}
 	access, err := StoreResolver(s)(ctx, provider.ChallengeRequest{
 		AccountID: id,
@@ -198,13 +205,14 @@ func TestStoreResolverSkipsIncompleteOrInvalidStorageInjection(t *testing.T) {
 }
 
 func TestSessionStorageOnlyInjectionStillIncludesUserFields(t *testing.T) {
-	local, session := browserStorageInjection(map[string]string{
-		"access_token":                      "jwt-access-token",
-		"browser_session_token_storage_key": "gy_tok",
-		"user_id":                           "42",
-		"browser_user_storage_key":          "user_id",
-		"browser_user_json_storage_key":     "auth_user",
-	})
+	local, session := browserStorageInjection("jwt-access-token", storage.AccountConfig{
+		UserID: "42",
+		BrowserSPA: storage.BrowserSPAConfig{
+			SessionTokenKey: "gy_tok",
+			UserIDKey:       "user_id",
+			UserJSONKey:     "auth_user",
+		},
+	}, "")
 	if len(session) != 1 || session[0].Key != "gy_tok" {
 		t.Fatalf("sessionStorage injection = %+v", session)
 	}
@@ -216,29 +224,35 @@ func TestSessionStorageOnlyInjectionStillIncludesUserFields(t *testing.T) {
 func TestStoreResolverRequiresTokenForBrowserStorageInjection(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		creds map[string]string
+		token string
+		cfg   storage.AccountConfig
 	}{
 		{
-			name: "missing token",
-			creds: map[string]string{
-				"browser_token_storage_key":     "auth_token",
-				"user_id":                       "42",
-				"browser_user_storage_key":      "user_id",
-				"browser_user_json_storage_key": "auth_user",
+			name:  "missing token",
+			token: "",
+			cfg: storage.AccountConfig{
+				UserID: "42",
+				BrowserSPA: storage.BrowserSPAConfig{
+					LocalTokenKey: "auth_token",
+					UserIDKey:     "user_id",
+					UserJSONKey:   "auth_user",
+				},
 			},
 		},
 		{
-			name: "missing storage key",
-			creds: map[string]string{
-				"access_token":                  "jwt-access-token",
-				"user_id":                       "42",
-				"browser_user_storage_key":      "user_id",
-				"browser_user_json_storage_key": "auth_user",
+			name:  "missing storage key",
+			token: "jwt-access-token",
+			cfg: storage.AccountConfig{
+				UserID: "42",
+				BrowserSPA: storage.BrowserSPAConfig{
+					UserIDKey:   "user_id",
+					UserJSONKey: "auth_user",
+				},
 			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			local, session := browserStorageInjection(tc.creds)
+			local, session := browserStorageInjection(tc.token, tc.cfg, "")
 			if len(local) != 0 || len(session) != 0 {
 				t.Fatalf("incomplete config injected storage: local=%+v session=%+v", local, session)
 			}
@@ -295,20 +309,18 @@ func TestSub2APILoginGoalPersistsNewSessionCredentials(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer s.Close()
-			id, err := s.CreateAccountWithOptions(ctx, storage.AccountInput{Name: "login", SiteType: "sub2api", BaseURL: "https://site.test", Enabled: true, AuthMode: "password", CheckInMode: "api"})
+			acctCfg := storage.AccountConfig{
+				BrowserSPA: storage.BrowserSPAConfig{LocalTokenKey: "session-token"},
+			}
+			if tc.selector {
+				acctCfg.Verification.ChallengeSuccessSelector = "#signedIn"
+			}
+			id, err := s.CreateAccountWithOptions(ctx, storage.AccountInput{Name: "login", SiteType: "sub2api", BaseURL: "https://site.test", Enabled: true, AuthMode: "password", CheckInMode: "api", Config: acctCfg})
 			if err != nil {
 				t.Fatal(err)
 			}
-			for k, val := range map[string]string{"email": "user@example.com", "password": "local-secret", "browser_token_storage_key": "session-token"} {
+			for k, val := range map[string]string{"username": "user@example.com", "password": "local-secret", "totp_secret": "JBSWY3DPEHPK3PXP"} {
 				if _, err := s.PutCredential(ctx, id, k, []byte(val), 0); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if _, err := s.PutCredential(ctx, id, "totp_secret", []byte("JBSWY3DPEHPK3PXP"), 0); err != nil {
-				t.Fatal(err)
-			}
-			if tc.selector {
-				if _, err := s.PutCredential(ctx, id, "challenge_success_selector", []byte("#signedIn"), 0); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -363,20 +375,22 @@ func TestStoreResolverOAuthLoginsAndPersisterCookieIsolation(t *testing.T) {
 	// 1. GitHub OAuth: 绑定 Login 到 https://github.com 并传递 TOTP
 	ghID, err := s.CreateAccountWithOptions(ctx, storage.AccountInput{
 		Name: "gh-oauth", SiteType: "newapi", BaseURL: "https://site.example", Enabled: true, AuthMode: "oauth", CheckInMode: "api", CheckInAt: "09:00", Timezone: "Asia/Shanghai",
+		Config: storage.AccountConfig{OAuthProvider: "github"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for k, val := range map[string]string{
-		"oauth_provider":    "github",
 		"oauth_username":    "octocat",
 		"oauth_password":    "gh-pass",
 		"oauth_totp_secret": "JBSWY3DPEHPK3PXP",
-		"oauth_state":       "gh-state-1",
 	} {
 		if _, err := s.PutCredential(ctx, ghID, k, []byte(val), 0); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := s.UpdateAccountRuntimeState(ctx, ghID, func(st *storage.AccountRuntimeState) { st.OAuthState = "gh-state-1" }); err != nil {
+		t.Fatal(err)
 	}
 	resolver := StoreResolver(s)
 	ghReq := provider.ChallengeRequest{
@@ -419,20 +433,22 @@ func TestStoreResolverOAuthLoginsAndPersisterCookieIsolation(t *testing.T) {
 	// 2. LinuxDO OAuth: 同时绑定 Login 到 https://connect.linux.do 和 https://linux.do，且捕获两域 Cookie 到 oauth_cookie
 	ldID, err := s.CreateAccountWithOptions(ctx, storage.AccountInput{
 		Name: "ld-oauth", SiteType: "newapi", BaseURL: "https://site.example", Enabled: true, AuthMode: "oauth", CheckInMode: "api", CheckInAt: "09:00", Timezone: "Asia/Shanghai",
+		Config: storage.AccountConfig{OAuthProvider: "linuxdo"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for k, val := range map[string]string{
-		"oauth_provider":    "linuxdo",
 		"oauth_username":    "linux-user",
 		"oauth_password":    "ld-pass",
 		"oauth_totp_secret": "MFRGGZDFMZTWQ2LK",
-		"oauth_state":       "ld-state-1",
 	} {
 		if _, err := s.PutCredential(ctx, ldID, k, []byte(val), 0); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := s.UpdateAccountRuntimeState(ctx, ldID, func(st *storage.AccountRuntimeState) { st.OAuthState = "ld-state-1" }); err != nil {
+		t.Fatal(err)
 	}
 	ldReq := provider.ChallengeRequest{
 		AccountID: ldID,
@@ -474,10 +490,10 @@ func TestStoreResolverOAuthLoginsAndPersisterCookieIsolation(t *testing.T) {
 		t.Fatalf("linuxdo persist failed: %v", err)
 	}
 	ldSiteCookie, _ := s.GetCredential(ctx, ldID, "cookie")
-	ldOAuthSiteCookie, _ := s.GetCredential(ctx, ldID, "oauth_site_cookie")
+	ldRT, _, _ := s.GetAccountRuntimeState(ctx, ldID)
 	ldOAuthCookie, _ := s.GetCredential(ctx, ldID, "oauth_cookie")
-	if string(ldSiteCookie.Value) != "site_sess=s2" || string(ldOAuthSiteCookie.Value) != "site_sess=s2" {
-		t.Fatalf("unexpected linuxdo site cookies: cookie=%q oauth_site_cookie=%q", string(ldSiteCookie.Value), string(ldOAuthSiteCookie.Value))
+	if string(ldSiteCookie.Value) != "site_sess=s2" || ldRT.OAuthSiteCookie != "site_sess=s2" {
+		t.Fatalf("unexpected linuxdo site cookies: cookie=%q oauth_site_cookie=%q", string(ldSiteCookie.Value), ldRT.OAuthSiteCookie)
 	}
 	if string(ldOAuthCookie.Value) != "_t=ld-token; connect_sess=c-token; shared_ld=shared-val" {
 		t.Fatalf("expected merged deduplicated connect.linux.do and linux.do cookies in oauth_cookie without site cookie: %q", string(ldOAuthCookie.Value))
@@ -495,6 +511,7 @@ func TestLinuxDOOAuthCookieStrippingDomainIsolationAndReplay(t *testing.T) {
 
 	id, err := s.CreateAccountWithOptions(ctx, storage.AccountInput{
 		Name: "acct4-linuxdo", SiteType: "newapi", BaseURL: "https://site.example", Enabled: true, AuthMode: "oauth", CheckInMode: "login", CheckInAt: "09:00", Timezone: "Asia/Shanghai",
+		Config: storage.AccountConfig{OAuthProvider: "linuxdo"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -511,21 +528,19 @@ func TestLinuxDOOAuthCookieStrippingDomainIsolationAndReplay(t *testing.T) {
 		"_ga=GA1.2.123456.789",
 		"_ga_XYZ123=GS1.1.123",
 	}, "; ")
-	savedBrowserCookies, _ := json.Marshal([]browser.Cookie{
-		{Name: "cf_clearance", Value: "valid-dot-cf", Domain: ".linux.do", Path: "/", Secure: true, HTTPOnly: true, Expires: time.Now().Add(24 * time.Hour)},
-		{Name: "cf_clearance", Value: "stale-host-cf", Domain: "connect.linux.do", Path: "/", Secure: true, HTTPOnly: false, Expires: time.Now().Add(24 * time.Hour)},
-		{Name: "__cf_ob", Value: "stale-saved-ob", Domain: "connect.linux.do", Path: "/", Secure: true, HTTPOnly: false, Expires: time.Now().Add(24 * time.Hour)},
-		{Name: "connect_sess", Value: "c-live-session", Domain: "connect.linux.do", Path: "/", Secure: true, HTTPOnly: true, Expires: time.Now().Add(24 * time.Hour)},
-	})
-	for k, val := range map[string][]byte{
-		"oauth_provider":  []byte("linuxdo"),
-		"oauth_cookie":    []byte(rawOAuthCookie),
-		"oauth_state":     []byte("ld-state-acct4"),
-		"browser_cookies": savedBrowserCookies,
-	} {
-		if _, err := s.PutCredential(ctx, id, k, val, 0); err != nil {
-			t.Fatal(err)
+	if _, err := s.PutCredential(ctx, id, "oauth_cookie", []byte(rawOAuthCookie), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateAccountRuntimeState(ctx, id, func(st *storage.AccountRuntimeState) {
+		st.OAuthState = "ld-state-acct4"
+		st.BrowserCookies = []provider.ChallengeCookie{
+			{Name: "cf_clearance", Value: "valid-dot-cf", Domain: ".linux.do", Path: "/", Secure: true, HTTPOnly: true, Expires: time.Now().Add(24 * time.Hour)},
+			{Name: "cf_clearance", Value: "stale-host-cf", Domain: "connect.linux.do", Path: "/", Secure: true, HTTPOnly: false, Expires: time.Now().Add(24 * time.Hour)},
+			{Name: "__cf_ob", Value: "stale-saved-ob", Domain: "connect.linux.do", Path: "/", Secure: true, HTTPOnly: false, Expires: time.Now().Add(24 * time.Hour)},
+			{Name: "connect_sess", Value: "c-live-session", Domain: "connect.linux.do", Path: "/", Secure: true, HTTPOnly: true, Expires: time.Now().Add(24 * time.Hour)},
 		}
+	}); err != nil {
+		t.Fatal(err)
 	}
 
 	req := provider.ChallengeRequest{
@@ -591,14 +606,11 @@ func TestLinuxDOOAuthCookieStrippingDomainIsolationAndReplay(t *testing.T) {
 	if string(oauthCred.Value) != "_t=new-t" {
 		t.Fatalf("persisted oauth_cookie leaked transient cookies: %q", string(oauthCred.Value))
 	}
-	jarCred, err := s.GetCredential(ctx, id, "browser_cookies")
+	rtAfter, _, err := s.GetAccountRuntimeState(ctx, id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var persistedJar []browser.Cookie
-	if err := json.Unmarshal(jarCred.Value, &persistedJar); err != nil {
-		t.Fatal(err)
-	}
+	persistedJar := rtAfter.BrowserCookies
 	var foundFreshDotCF bool
 	for _, c := range persistedJar {
 		if c.Name == "bad-host-cf" || c.Value == "bad-host-cf" || c.Name == "__cf_ob" || c.Name == "cf_chl_rc_ni" || c.Name == "_ga" {
@@ -621,11 +633,11 @@ func TestStoreResolverPassesAccountTimezoneIntoBrowserActionGoal(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	id, err := store.CreateAccountWithOptions(ctx, storage.AccountInput{Name: "browser-action", SiteType: "newapi", BaseURL: "https://site.example", Enabled: true, AuthMode: "oauth", CheckInMode: "browser_action", CheckInAt: "09:00", Timezone: "Asia/Shanghai"})
+	id, err := store.CreateAccountWithOptions(ctx, storage.AccountInput{
+		Name: "browser-action", SiteType: "newapi", BaseURL: "https://site.example", Enabled: true, AuthMode: "oauth", CheckInMode: "browser_action", CheckInAt: "09:00", Timezone: "Asia/Shanghai",
+		Config: storage.AccountConfig{OAuthProvider: "github"},
+	})
 	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.PutCredential(ctx, id, "oauth_provider", []byte("github"), 0); err != nil {
 		t.Fatal(err)
 	}
 	access, err := StoreResolver(store)(ctx, provider.ChallengeRequest{AccountID: id, Site: provider.SiteNewAPI, Type: provider.ChallengeWAF, URL: "https://site.example", Metadata: map[string]string{"action": "browser_action"}})

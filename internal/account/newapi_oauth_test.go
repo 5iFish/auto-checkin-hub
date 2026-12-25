@@ -89,7 +89,12 @@ func TestNewAPIOAuthCookieRefreshIsScopedAndLive(t *testing.T) {
 	}
 	service := newService()
 	create := func(name string) int64 {
-		a, err := service.Create(ctx, Input{Name: name, SiteType: provider.SiteNewAPI, BaseURL: site.URL, ProxyID: bound, AuthMode: "oauth", CheckInMode: "login", Credentials: map[string]string{"oauth_provider": "github", "oauth_cookie": "provider=" + name + "; pref=中文"}})
+		a, err := service.Create(ctx, Input{
+			Name: name, SiteType: provider.SiteNewAPI, BaseURL: site.URL, ProxyID: bound,
+			AuthMode: "oauth", CheckInMode: "login",
+			Config:  &storage.AccountConfig{OAuthProvider: "github"},
+			Secrets: map[string]string{"oauth_cookie": "provider=" + name + "; pref=中文"},
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -103,8 +108,9 @@ func TestNewAPIOAuthCookieRefreshIsScopedAndLive(t *testing.T) {
 	if first.Profile == nil || first.Profile.Quota != 1250000 || first.Profile.Balance != "2.50" || first.Profile.Metadata["quota_per_unit"] != "500000" {
 		t.Fatal("missing live balance or unit")
 	}
-	if record, err := store.GetCredential(ctx, id, "oauth_session"); err != nil || len(record.Value) == 0 {
-		t.Fatal("verified cookie was not saved")
+	rt, _, err := store.GetAccountRuntimeState(ctx, id)
+	if err != nil || len(rt.OAuthSession) == 0 {
+		t.Fatalf("verified oauth_session was not saved in runtime_state: rt=%+v err=%v", rt, err)
 	}
 	quota.Store(2500000)
 	start := time.Now()
@@ -127,7 +133,7 @@ func TestNewAPIOAuthCookieRefreshIsScopedAndLive(t *testing.T) {
 		t.Fatal("wrote another account's cache")
 	}
 	records, err := store.ListCredentials(ctx, other)
-	if err != nil || len(records) != 2 || string(records["oauth_cookie"].Value) != "provider=second; pref=中文" {
-		t.Fatal("changed another account's credentials")
+	if err != nil || len(records) != 1 || string(records["oauth_cookie"].Value) != "provider=second; pref=中文" {
+		t.Fatalf("changed another account's credentials: records=%v err=%v", records, err)
 	}
 }

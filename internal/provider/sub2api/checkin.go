@@ -21,7 +21,7 @@ func (p *Provider) CheckIn(ctx context.Context, session provider.Session) (provi
 	}
 	var result provider.CheckInResult
 	var err error
-	switch credentialsValue(session, "checkin_mode") {
+	switch session.Account.CheckInMode {
 	case "login":
 		result, err = p.checkInByLogin(ctx, session)
 	case "browser_action":
@@ -32,7 +32,9 @@ func (p *Provider) CheckIn(ctx context.Context, session provider.Session) (provi
 		return result, errors.New("unsupported check-in mode")
 	}
 	if err == nil && result.Succeeded && (result.Outcome == "" || result.Outcome == provider.CheckInOutcomeSucceeded || result.Outcome == provider.CheckInOutcomeAlreadyCheckedIn) {
-		session.Credentials["last_checkin_date"] = []byte(time.Now().UTC().Format(time.RFC3339))
+		if session.Runtime != nil {
+			session.Runtime.LastCheckInDate = time.Now().UTC().Format(time.RFC3339)
+		}
 	}
 	var challenge *ChallengeError
 	if errors.As(err, &challenge) {
@@ -41,8 +43,8 @@ func (p *Provider) CheckIn(ctx context.Context, session provider.Session) (provi
 		}
 		challenge.Challenge.Metadata["account_id"] = strconv.FormatInt(session.Account.ID, 10)
 		challenge.Challenge.Metadata["base_url"] = session.Account.BaseURL
-		if target, parseErr := url.Parse(challenge.Challenge.URL); parseErr == nil {
-			session.Credentials["challenge_origin"] = []byte(target.Scheme + "://" + target.Host)
+		if target, parseErr := url.Parse(challenge.Challenge.URL); parseErr == nil && session.Runtime != nil {
+			session.Runtime.ChallengeOrigin = target.Scheme + "://" + target.Host
 		}
 	}
 	return result, err
@@ -60,7 +62,7 @@ func (p *Provider) checkInByAPI(ctx context.Context, session provider.Session) (
 		}
 	}
 	paths := defaultCheckinPaths
-	if custom := credentialsValue(session, "checkin_path"); custom != "" {
+	if custom := strings.TrimSpace(session.Account.Config.CheckIn.APIPath); custom != "" {
 		if !validCheckinPath(custom) {
 			return provider.CheckInResult{}, errors.New("invalid custom check-in path")
 		}
@@ -124,8 +126,9 @@ func (p *Provider) checkInByAPI(ctx context.Context, session provider.Session) (
 				return provider.CheckInResult{}, errors.New("check-in is not enabled")
 			}
 		} else if !provider.IsManualCheckIn(ctx) &&
-			sameLocalDay(credentialsValue(session, "last_checkin_date"), time.Now(), session.Account.Timezone) &&
-			credentialsValue(session, "last_checkin_path") == path {
+			session.Runtime != nil &&
+			sameLocalDay(session.Runtime.LastCheckInDate, time.Now(), session.Account.Timezone) &&
+			session.Runtime.LastCheckInPath == path {
 			res := alreadyCheckedIn()
 			res.QuotaBefore = quotaBefore
 			res.QuotaAfter = quotaBefore
@@ -159,7 +162,9 @@ func (p *Provider) checkInByAPI(ctx context.Context, session provider.Session) (
 		if !hasPositiveSub2APICheckInProof(result, hasPositiveReward, message, session.Account.Timezone) {
 			return provider.CheckInResult{}, errors.New("Sub2API check-in response lacked positive confirmation")
 		}
-		session.Credentials["last_checkin_path"] = []byte(path)
+		if session.Runtime != nil {
+			session.Runtime.LastCheckInPath = path
+		}
 		rewardStr := ""
 		if hasPositiveReward {
 			rewardStr = formatBalance(reward)
@@ -189,7 +194,9 @@ func (p *Provider) confirmAlreadyCheckedIn(ctx context.Context, session provider
 			return provider.CheckInResult{}, errors.New("Sub2API reported already checked in but status endpoint did not confirm checked_in_today")
 		}
 	}
-	session.Credentials["last_checkin_path"] = []byte(path)
+	if session.Runtime != nil {
+		session.Runtime.LastCheckInPath = path
+	}
 	res := alreadyCheckedIn()
 	res.QuotaBefore = quotaBefore
 	res.QuotaAfter = quotaBefore
@@ -302,16 +309,19 @@ func (p *Provider) checkInByLogin(ctx context.Context, session provider.Session)
 		return res, nil
 	}
 	// OAuth/密码模式必须真正重新登录，普通 token 刷新不一定会触发站点的登录赠额。
-	var updated provider.Credentials
-	if credentialsValue(session, "auth_mode") == "password" || credentialsValue(session, "auth_mode") == "oauth" {
-		updated, err = p.login(ctx, session)
+	if session.Account.AuthMode == "password" || session.Account.AuthMode == "oauth" {
+		updated, expiresAt, loginErr := p.login(ctx, session)
+		if loginErr != nil {
+			return provider.CheckInResult{}, loginErr
+		}
+		applySessionBundle(session, updated, expiresAt)
 	} else {
-		updated, err = p.Refresh(ctx, session)
+		updated, refreshErr := p.Refresh(ctx, session)
+		if refreshErr != nil {
+			return provider.CheckInResult{}, refreshErr
+		}
+		mergeCredentials(session.Credentials, updated)
 	}
-	if err != nil {
-		return provider.CheckInResult{}, err
-	}
-	mergeCredentials(session.Credentials, updated)
 	after, err := p.GetProfile(ctx, session)
 	if err != nil {
 		return provider.CheckInResult{}, err
@@ -366,17 +376,19 @@ func sameLocalDay(value string, now time.Time, timezone string) bool {
 
 func (p *Provider) checkInByBrowserAction(ctx context.Context, session provider.Session) (provider.CheckInResult, error) {
 	solution, solved := provider.ChallengeFromContext(ctx)
-	baseline, parseErr := strconv.ParseInt(credentialsValue(session, "browser_action_baseline"), 10, 64)
-	at, _ := time.Parse(time.RFC3339, credentialsValue(session, "browser_action_baseline_at"))
-	hasBaseline := parseErr == nil && !at.IsZero() && time.Since(at) <= 10*time.Minute
+	var baseline provider.BrowserActionBaseline
+	if session.BrowserBaseline != nil {
+		baseline = *session.BrowserBaseline
+	}
+	hasBaseline := baseline.Valid && !baseline.CapturedAt.IsZero() && time.Since(baseline.CapturedAt) <= 10*time.Minute
 
 	if solved && (solution.ActionCompleted || solution.ActionExecuted || solution.ActionOutcome != "") {
 		return p.reconcileBrowserAction(ctx, session, solution, baseline, hasBaseline)
 	}
 
-	path := strings.TrimSpace(credentialsValue(session, "checkin_page_path"))
+	path := strings.TrimSpace(session.Account.Config.CheckIn.PagePath)
 	if path == "" {
-		path = "/dashboard"
+		path = provider.DefaultCheckInPagePath(provider.SiteSub2API)
 	}
 	if !validCheckinPath(path) {
 		return provider.CheckInResult{}, errors.New("invalid check-in page path")
@@ -391,6 +403,7 @@ func (p *Provider) checkInByBrowserAction(ctx context.Context, session provider.
 	// A site login or verification during the optional Tier 3 preflight belongs
 	// to this page action. The solver returns here after any local login.
 	before, err := p.GetProfile(ctx, session)
+	baselineMeta := ""
 	if err != nil {
 		var verification *ChallengeError
 		if errors.As(err, &verification) && verification.Challenge.Metadata["action"] != "oauth" {
@@ -399,35 +412,40 @@ func (p *Provider) checkInByBrowserAction(ctx context.Context, session provider.
 		} else if isChallengeError(err) || !canReloginInBrowser(session) {
 			return provider.CheckInResult{}, err
 		}
-		// Explicitly clear old values so a snapshot reload cannot revive them.
-		session.Credentials["browser_action_baseline"] = nil
-		session.Credentials["browser_action_baseline_at"] = nil
-		session.Credentials["browser_action_quota_before"] = nil
+		if session.BrowserBaseline != nil {
+			*session.BrowserBaseline = provider.BrowserActionBaseline{}
+		}
 	} else {
-		session.Credentials["browser_action_baseline"] = []byte(strconv.FormatInt(profileTotal(before), 10))
-		session.Credentials["browser_action_baseline_at"] = []byte(time.Now().UTC().Format(time.RFC3339))
-		session.Credentials["browser_action_quota_before"] = []byte(strconv.FormatInt(before.Quota, 10))
+		total := profileTotal(before)
+		baselineMeta = strconv.FormatInt(total, 10)
+		if session.BrowserBaseline != nil {
+			*session.BrowserBaseline = provider.BrowserActionBaseline{
+				Total:       total,
+				QuotaBefore: before.Quota,
+				CapturedAt:  time.Now().UTC(),
+				Valid:       true,
+			}
+		}
 	}
 	challenge.Challenge.Metadata = map[string]string{
 		"action":       "browser_action",
 		"verification": "stratified_evidence",
-		"baseline":     credentialsValue(session, "browser_action_baseline"),
-		"checkin_path": credentialsValue(session, "checkin_path"),
+		"baseline":     baselineMeta,
+		"checkin_path": session.Account.Config.CheckIn.APIPath,
 	}
 	return provider.CheckInResult{}, challenge
 }
 
-func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.Session, solution provider.ChallengeSolution, baseline int64, hasBaseline bool) (provider.CheckInResult, error) {
+func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.Session, solution provider.ChallengeSolution, baseline provider.BrowserActionBaseline, hasBaseline bool) (provider.CheckInResult, error) {
 	now := time.Now().UTC()
 	var delta int64
 	var deltaKnown bool
 	var quotaBefore, quotaAfter *int64
 	if hasBaseline {
-		if qb, err := strconv.ParseInt(credentialsValue(session, "browser_action_quota_before"), 10, 64); err == nil {
-			quotaBefore = &qb
-		}
+		qb := baseline.QuotaBefore
+		quotaBefore = &qb
 		if after, err := p.GetProfile(ctx, session); err == nil {
-			delta = profileTotal(after) - baseline
+			delta = profileTotal(after) - baseline.Total
 			deltaKnown = true
 			qa := after.Quota
 			quotaAfter = &qa
@@ -519,12 +537,11 @@ func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.
 }
 
 func canReloginInBrowser(session provider.Session) bool {
-	mode := credentialsValue(session, "auth_mode")
-	switch mode {
+	switch session.Account.AuthMode {
 	case "password":
-		return (credentialsValue(session, "email") != "" || credentialsValue(session, "username") != "") && credentialsValue(session, "password") != ""
+		return credentialsValue(session, "username") != "" && credentialsValue(session, "password") != ""
 	case "oauth":
-		return credentialsValue(session, "oauth_provider") != "" &&
+		return strings.TrimSpace(session.Account.Config.OAuthProvider) != "" &&
 			(credentialsValue(session, "oauth_cookie") != "" || (credentialsValue(session, "oauth_username") != "" && credentialsValue(session, "oauth_password") != ""))
 	case "cookie":
 		return credentialsValue(session, "cookie") != ""

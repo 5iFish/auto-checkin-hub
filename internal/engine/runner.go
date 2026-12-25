@@ -330,9 +330,21 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 		return
 	}
 	creds := provider.Credentials(snapshot.Values)
-	creds["auth_mode"] = []byte(account.AuthMode)
-	creds["checkin_mode"] = []byte(account.CheckInMode)
-	session := provider.Session{Account: provider.SiteAccount{ID: account.ID, Name: account.Name, SiteType: provider.SiteType(account.SiteType), BaseURL: account.BaseURL, Timezone: account.Timezone}, Credentials: creds}
+	session := provider.Session{
+		Account: provider.SiteAccount{
+			ID:          account.ID,
+			Name:        account.Name,
+			SiteType:    provider.SiteType(account.SiteType),
+			BaseURL:     account.BaseURL,
+			Timezone:    account.Timezone,
+			AuthMode:    account.AuthMode,
+			CheckInMode: account.CheckInMode,
+			Config:      account.Config,
+		},
+		Credentials:     creds,
+		Runtime:         &snapshot.Runtime,
+		BrowserBaseline: &provider.BrowserActionBaseline{},
+	}
 	// Keep the proxy/manual context separate from one-use browser callbacks.
 	baseCtx := ctx
 	flush := func() error {
@@ -350,13 +362,15 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 	solvedChallengeKey := ""
 	for retry := 0; retry <= maxRetries; retry++ {
 		r.updateJob(jobID, func(j *Job) { j.Attempts = retry + 1 })
-		attemptOAuthState := string(creds["oauth_state"])
+		attemptOAuthState := snapshot.Runtime.OAuthState
 		attemptStart := time.Now()
 		result, runErr := p.CheckIn(ctx, session)
 		var rotated interface{ RotatedCredentials() provider.Credentials }
 		if errors.As(runErr, &rotated) {
 			for name, value := range rotated.RotatedCredentials() {
-				session.Credentials[name] = append([]byte(nil), value...)
+				if storage.IsSecretKey(name) {
+					session.Credentials[name] = append([]byte(nil), value...)
+				}
 			}
 		}
 		var challenge provider.ChallengeRequest
@@ -372,10 +386,10 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 					// Never carry the old code into a challenge for the new flow.
 					ctx = baseCtx
 				}
-				session.Credentials["oauth_state"] = []byte(state)
+				snapshot.Runtime.OAuthState = state
 			}
 		}
-		if solution, ok := provider.ChallengeFromContext(ctx); ok && solution.Code != "" && (len(creds["oauth_state"]) == 0 || string(creds["oauth_state"]) != attemptOAuthState) {
+		if solution, ok := provider.ChallengeFromContext(ctx); ok && solution.Code != "" && (snapshot.Runtime.OAuthState == "" || snapshot.Runtime.OAuthState != attemptOAuthState) {
 			// Once the provider consumes this stage and clears or rotates state,
 			// discard its one-use code before the next attempt.
 			ctx = baseCtx
@@ -385,8 +399,8 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 			return
 		}
 		if runErr == nil {
-			result.Message = redactMessage(result.Message, creds)
-			result.EvidenceSummary = redactMessage(result.EvidenceSummary, creds)
+			result.Message = redactMessage(result.Message, creds, &snapshot.Runtime)
+			result.EvidenceSummary = redactMessage(result.EvidenceSummary, creds, &snapshot.Runtime)
 			outcome := resolveCheckInOutcome(result)
 			already := outcome == provider.CheckInOutcomeAlreadyCheckedIn
 			status, jobStatus := "failed", JobFailed
@@ -405,7 +419,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 			if outcome == provider.CheckInOutcomeSucceeded || outcome == provider.CheckInOutcomeAlreadyCheckedIn {
 				refreshedProfile, refreshErr := r.refreshUsageCacheAfterCheckIn(ctx, account, p, session)
 				if refreshErr != nil {
-					log.Printf("post-checkin usage refresh failed for account %d (%s): %v", account.ID, account.Name, redactMessage(refreshErr.Error(), creds))
+					log.Printf("post-checkin usage refresh failed for account %d (%s): %v", account.ID, account.Name, redactMessage(refreshErr.Error(), creds, &snapshot.Runtime))
 				} else if refreshedProfile != nil && quotaAfter == nil {
 					q := refreshedProfile.Quota
 					quotaAfter = &q
@@ -573,7 +587,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 	}
 	message := "check-in failed after retries"
 	if lastErr != nil {
-		message = redactMessage(lastErr.Error(), creds)
+		message = redactMessage(lastErr.Error(), creds, &snapshot.Runtime)
 		if len(message) > 300 {
 			message = message[:300]
 		}
@@ -692,33 +706,6 @@ func (r *Runner) refreshUsageCacheAfterCheckIn(ctx context.Context, account stor
 		return &profile, err
 	}
 	return &profile, nil
-}
-
-func (r *Runner) persistRotations(ctx context.Context, id int64, current, original map[string][]byte, versions map[string]uint64) error {
-	values := map[string][]byte{}
-	expected := map[string]uint64{}
-	for name, value := range current {
-		old, exists := original[name]
-		if exists && string(old) == string(value) {
-			continue
-		}
-		if name == "auth_mode" || name == "checkin_mode" || name == "challenge_token" {
-			continue
-		}
-		values[name] = append([]byte(nil), value...)
-		expected[name] = versions[name]
-	}
-	if len(values) == 0 {
-		return nil
-	}
-	if err := r.store.PutCredentialsCAS(ctx, id, values, expected); err != nil {
-		return err
-	}
-	for name, value := range values {
-		original[name] = append([]byte(nil), value...)
-		versions[name]++
-	}
-	return nil
 }
 
 func (r *Runner) waitGlobalSpacing(ctx context.Context) error {
@@ -855,37 +842,6 @@ func defaultSleep(ctx context.Context, delay time.Duration) error {
 	}
 }
 
-// nonSecretCredentialKeys are routing/display values. Redacting them corrupts
-// ordinary words in errors ("login", "github", "oauth") without protecting a
-// secret, so only actual credential material is replaced.
-var nonSecretCredentialKeys = map[string]bool{
-	"auth_mode":                         true,
-	"checkin_mode":                      true,
-	"oauth_provider":                    true,
-	"user_id":                           true,
-	"upstream_user_id":                  true,
-	"access_expires_at":                 true,
-	"last_checkin_date":                 true,
-	"last_checkin_path":                 true,
-	"checkin_path":                      true,
-	"checkin_page_path":                 true,
-	"checkin_response_url":              true,
-	"checkin_response_success_key":      true,
-	"checkin_success_selector":          true,
-	"checkin_already_selector":          true,
-	"challenge_success_selector":        true,
-	"challenge_selector":                true,
-	"challenge_token_selector":          true,
-	"browser_token_storage_key":         true,
-	"browser_session_token_storage_key": true,
-	"browser_user_storage_key":          true,
-	"browser_user_json_storage_key":     true,
-	"challenge_origin":                  true,
-	"browser_action_baseline":           true,
-	"browser_action_baseline_at":        true,
-	"browser_action_quota_before":       true,
-}
-
 func resolveCheckInOutcome(result provider.CheckInResult) provider.CheckInOutcome {
 	if !result.Succeeded {
 		if result.Outcome == provider.CheckInOutcomeUnknown {
@@ -902,13 +858,17 @@ func resolveCheckInOutcome(result provider.CheckInResult) provider.CheckInOutcom
 	return provider.CheckInOutcomeSucceeded
 }
 
-func redactMessage(message string, credentials provider.Credentials) string {
-	for key, value := range credentials {
-		if nonSecretCredentialKeys[key] {
-			continue
-		}
+func redactMessage(message string, credentials provider.Credentials, runtime *provider.AccountRuntimeState) string {
+	for _, value := range credentials {
 		if len(value) >= 3 {
 			message = strings.ReplaceAll(message, string(value), "[redacted]")
+		}
+	}
+	if runtime != nil {
+		for _, value := range runtime.SensitiveValues() {
+			if len(value) >= 3 {
+				message = strings.ReplaceAll(message, value, "[redacted]")
+			}
 		}
 	}
 	return message

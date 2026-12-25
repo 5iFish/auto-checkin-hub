@@ -288,7 +288,10 @@ func (p *Provider) ensureSession(ctx context.Context, session provider.Session) 
 		return errors.New("Sub2API credentials are missing")
 	}
 	access := credentialsValue(session, "access_token")
-	expiry := valueInt64(credentialsValue(session, "access_expires_at"))
+	var expiry int64
+	if session.Runtime != nil {
+		expiry = session.Runtime.AccessExpiresAt
+	}
 	if expiry == 0 {
 		expiry = jwtExpiry(access)
 	}

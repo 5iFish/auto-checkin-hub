@@ -4,20 +4,19 @@ import (
 	"context"
 	"errors"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 )
 
-const defaultCheckInPagePath = "/console"
-
 func (p *Provider) checkInByBrowserAction(ctx context.Context, session provider.Session) (provider.CheckInResult, error) {
 	solution, solved := provider.ChallengeFromContext(ctx)
-	baseline, baselineErr := strconv.ParseInt(string(session.Credentials["browser_action_baseline"]), 10, 64)
-	baselineAt, _ := time.Parse(time.RFC3339, string(session.Credentials["browser_action_baseline_at"]))
-	hasBaseline := baselineErr == nil && !baselineAt.IsZero() && time.Since(baselineAt) < 10*time.Minute
+	var baseline provider.BrowserActionBaseline
+	if session.BrowserBaseline != nil {
+		baseline = *session.BrowserBaseline
+	}
+	hasBaseline := baseline.Valid && !baseline.CapturedAt.IsZero() && time.Since(baseline.CapturedAt) < 10*time.Minute
 
 	if solved && (solution.ActionCompleted || solution.ActionExecuted || solution.ActionOutcome != "") {
 		return p.reconcileBrowserAction(ctx, session, solution, baseline, hasBaseline)
@@ -33,18 +32,21 @@ func (p *Provider) checkInByBrowserAction(ctx context.Context, session provider.
 		if errors.Is(err, provider.ErrChallengeRequired) || !canReloginInBrowser(session) {
 			return provider.CheckInResult{}, err
 		}
-		delete(session.Credentials, "browser_action_baseline")
-		delete(session.Credentials, "browser_action_baseline_at")
-		delete(session.Credentials, "browser_action_quota_before")
-	} else {
-		session.Credentials["browser_action_baseline"] = []byte(strconv.FormatInt(before.Quota+before.UsedQuota, 10))
-		session.Credentials["browser_action_baseline_at"] = []byte(time.Now().UTC().Format(time.RFC3339))
-		session.Credentials["browser_action_quota_before"] = []byte(strconv.FormatInt(before.Quota, 10))
+		if session.BrowserBaseline != nil {
+			*session.BrowserBaseline = provider.BrowserActionBaseline{}
+		}
+	} else if session.BrowserBaseline != nil {
+		*session.BrowserBaseline = provider.BrowserActionBaseline{
+			Total:       before.Quota + before.UsedQuota,
+			QuotaBefore: before.Quota,
+			CapturedAt:  time.Now().UTC(),
+			Valid:       true,
+		}
 	}
 
-	path := strings.TrimSpace(string(session.Credentials["checkin_page_path"]))
+	path := strings.TrimSpace(session.Account.Config.CheckIn.PagePath)
 	if path == "" {
-		path = defaultCheckInPagePath
+		path = provider.DefaultCheckInPagePath(provider.SiteNewAPI)
 	}
 	if !validRelativePagePath(path) {
 		return provider.CheckInResult{}, errors.New("invalid browser check-in path")
@@ -60,17 +62,15 @@ func (p *Provider) checkInByBrowserAction(ctx context.Context, session provider.
 	}
 }
 
-func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.Session, solution provider.ChallengeSolution, baseline int64, hasBaseline bool) (provider.CheckInResult, error) {
+func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.Session, solution provider.ChallengeSolution, baseline provider.BrowserActionBaseline, hasBaseline bool) (provider.CheckInResult, error) {
 	now := time.Now().UTC()
 	var delta int64
 	var deltaKnown bool
 	var quotaBefore, quotaAfter *int64
 	if hasBaseline {
-		if qb, err := strconv.ParseInt(string(session.Credentials["browser_action_quota_before"]), 10, 64); err == nil {
-			quotaBefore = ptrInt64(qb)
-		}
+		quotaBefore = ptrInt64(baseline.QuotaBefore)
 		if after, err := p.GetProfile(ctx, session); err == nil {
-			delta = after.Quota + after.UsedQuota - baseline
+			delta = after.Quota + after.UsedQuota - baseline.Total
 			deltaKnown = true
 			quotaAfter = ptrInt64(after.Quota)
 		}
@@ -162,12 +162,11 @@ func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.
 }
 
 func canReloginInBrowser(session provider.Session) bool {
-	mode := credential(session, "auth_mode")
-	switch mode {
+	switch session.Account.AuthMode {
 	case "password":
 		return credential(session, "username") != "" && credential(session, "password") != ""
 	case "oauth":
-		return credential(session, "oauth_provider") != "" &&
+		return strings.TrimSpace(session.Account.Config.OAuthProvider) != "" &&
 			(credential(session, "oauth_cookie") != "" || (credential(session, "oauth_username") != "" && credential(session, "oauth_password") != ""))
 	case "cookie":
 		return credential(session, "cookie") != "" || credential(session, "refresh_cookie") != ""

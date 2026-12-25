@@ -197,14 +197,12 @@ func TestP1_4_SchedulerTreatsAlreadyCheckedInAsTerminalAndRunnerAutoRefreshesCac
 	id, err := store.CreateAccountWithOptions(ctx, storage.AccountInput{
 		Name: "auto-refresh", SiteType: "newapi", BaseURL: site.URL, Enabled: true,
 		AuthMode: "token", CheckInMode: "api", CheckInAt: "09:00", JitterMinutes: 0, Timezone: "UTC", ProxyID: proxyID,
+		Config: storage.AccountConfig{UserID: "7"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.PutCredential(ctx, id, "access_token", []byte("tok"), 0); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.PutCredential(ctx, id, "user_id", []byte("7"), 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -325,7 +323,7 @@ func (p mutatingRefreshErrorProvider) GetProfile(ctx context.Context, session pr
 	if solution, ok := provider.ChallengeFromContext(ctx); ok && solution.Code != "" {
 		return provider.AccountProfile{}, errors.New("consumed OAuth code replayed")
 	}
-	session.Credentials["rotated_during_failed_refresh"] = []byte("durable")
+	session.Credentials["refresh_token"] = []byte("durable")
 	return provider.AccountProfile{}, errors.New("simulated profile refresh failure")
 }
 
@@ -340,7 +338,9 @@ func TestRefreshErrorStillFlushesRotatedSnapshot(t *testing.T) {
 		if solution, ok := provider.ChallengeFromContext(ctx); !ok || solution.Code == "" {
 			return provider.CheckInResult{}, wrappedChallengeForRunner{}
 		}
-		session.Credentials["oauth_state"] = nil
+		if session.Runtime != nil {
+			session.Runtime.OAuthState = ""
+		}
 		return provider.CheckInResult{Succeeded: true, Outcome: provider.CheckInOutcomeSucceeded, Message: "check-in succeeded", CheckedAt: time.Now()}, nil
 	}}}
 	r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{ChallengeSolver: oneUseSolver{}, Sleeper: noSleep, Random: noRandom})
@@ -353,7 +353,7 @@ func TestRefreshErrorStillFlushesRotatedSnapshot(t *testing.T) {
 	if result.Status != JobSucceeded {
 		t.Fatalf("check-in should survive profile refresh error: %+v", result)
 	}
-	credential, err := store.GetCredential(ctx, id, "rotated_during_failed_refresh")
+	credential, err := store.GetCredential(ctx, id, "refresh_token")
 	if err != nil || string(credential.Value) != "durable" {
 		t.Fatalf("refresh-error credential rotation was not durably flushed: %+v err=%v", credential, err)
 	}
@@ -371,7 +371,7 @@ func (oneUseSolver) Solve(_ context.Context, req provider.ChallengeRequest) (pro
 type wrappedChallengeForRunner struct{}
 
 func (wrappedChallengeForRunner) RotatedCredentials() provider.Credentials {
-	return provider.Credentials{"rotated": []byte("saved")}
+	return provider.Credentials{"oauth_cookie": []byte("saved")}
 }
 
 func (wrappedChallengeForRunner) Error() string { return "wrapped interactive challenge" }
@@ -390,7 +390,7 @@ func TestRunnerFindsWrappedChallengeAndRetryAfter(t *testing.T) {
 			return provider.CheckInResult{}, fmt.Errorf("provider wrapper: %w", wrappedChallengeForRunner{})
 		}
 		solution, solved := provider.ChallengeFromContext(ctx)
-		if !solved || solution.Code != "one-use" || string(session.Credentials["oauth_state"]) != "pending" || string(session.Credentials["rotated"]) != "saved" {
+		if !solved || solution.Code != "one-use" || session.Runtime == nil || session.Runtime.OAuthState != "pending" || string(session.Credentials["oauth_cookie"]) != "saved" {
 			return provider.CheckInResult{}, errors.New("wrapped challenge not solved or rotation lost")
 		}
 		return provider.CheckInResult{Succeeded: true, Outcome: provider.CheckInOutcomeSucceeded, Message: "ok", CheckedAt: time.Now()}, nil

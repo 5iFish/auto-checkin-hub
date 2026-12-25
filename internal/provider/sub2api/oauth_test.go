@@ -80,7 +80,9 @@ func TestOAuthGETPOSTAndCallbackFragmentCompatibility(t *testing.T) {
 				base = site.URL
 				p := New(site.Client())
 				p.OAuthEndpoints[channel] = OAuthEndpoint{AuthorizeURL: idp.URL + "/authorize"}
-				session := testSession(site.URL, provider.Credentials{"auth_mode": []byte("oauth"), "oauth_provider": []byte(channel), "oauth_cookie": []byte("third_party=session")})
+				session := testSession(site.URL, provider.Credentials{"oauth_cookie": []byte("third_party=session")})
+				session.Account.AuthMode = "oauth"
+				session.Account.Config.OAuthProvider = channel
 				profile, err := p.GetProfile(context.Background(), session)
 				if err != nil || profile.Username != "oauth-user" || callbacks != 1 || posts != 1 || legacy && gets != 1 || !legacy && gets != 0 {
 					t.Fatalf("profile=%+v calls=%d/%d/%d err=%v", profile, posts, gets, callbacks, err)
@@ -88,7 +90,7 @@ func TestOAuthGETPOSTAndCallbackFragmentCompatibility(t *testing.T) {
 				if string(session.Credentials["refresh_token"]) != "oauth-refresh" || !strings.Contains(string(session.Credentials["oauth_cookie"]), "rotated") {
 					t.Fatal("OAuth rotation not retained")
 				}
-				if len(session.Credentials["oauth_state"]) != 0 {
+				if session.Runtime.OAuthState != "" {
 					t.Fatal("consumed OAuth state was retained and could replay a one-time code")
 				}
 			})
@@ -125,7 +127,10 @@ func TestOAuthConsentWAFAndUnexpectedRedirectChallenges(t *testing.T) {
 			base = site.URL
 			p := New(site.Client())
 			p.OAuthEndpoints["github"] = OAuthEndpoint{AuthorizeURL: idp.URL}
-			_, err := p.GetProfile(context.Background(), testSession(site.URL, provider.Credentials{"auth_mode": []byte("oauth"), "oauth_provider": []byte("github"), "oauth_cookie": []byte("session=private")}))
+			session := testSession(site.URL, provider.Credentials{"oauth_cookie": []byte("session=private")})
+			session.Account.AuthMode = "oauth"
+			session.Account.Config.OAuthProvider = "github"
+			_, err := p.GetProfile(context.Background(), session)
 			var challenge *ChallengeError
 			if !errors.As(err, &challenge) || !errors.Is(err, provider.ErrChallengeRequired) || challenge.Challenge.Metadata["state"] != "expected" {
 				t.Fatalf("challenge: %v", err)
@@ -145,7 +150,10 @@ func TestOAuthRejectsUntrustedCookieDestination(t *testing.T) {
 		reply(w, map[string]any{"authorize_url": attacker.URL + "/authorize?state=x"})
 	}))
 	defer site.Close()
-	_, err := New(site.Client()).GetProfile(context.Background(), testSession(site.URL, provider.Credentials{"auth_mode": []byte("oauth"), "oauth_provider": []byte("github"), "oauth_cookie": []byte("secret=cookie")}))
+	session := testSession(site.URL, provider.Credentials{"oauth_cookie": []byte("secret=cookie")})
+	session.Account.AuthMode = "oauth"
+	session.Account.Config.OAuthProvider = "github"
+	_, err := New(site.Client()).GetProfile(context.Background(), session)
 	if !errors.Is(err, provider.ErrChallengeRequired) || contacted {
 		t.Fatalf("untrusted origin contacted=%v err=%v", contacted, err)
 	}
@@ -168,7 +176,11 @@ func TestOAuthSolverCodeResumesSavedState(t *testing.T) {
 	}))
 	defer site.Close()
 	ctx := provider.ContextWithChallenge(context.Background(), provider.ChallengeSolution{Code: "solver-code"})
-	_, err := New(site.Client()).GetProfile(ctx, testSession(site.URL, provider.Credentials{"auth_mode": []byte("oauth"), "oauth_provider": []byte("github"), "oauth_state": []byte("saved-state")}))
+	session := testSession(site.URL, provider.Credentials{})
+	session.Account.AuthMode = "oauth"
+	session.Account.Config.OAuthProvider = "github"
+	session.Runtime.OAuthState = "saved-state"
+	_, err := New(site.Client()).GetProfile(ctx, session)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,11 +203,11 @@ func TestOAuthWithoutCookieTriggersChallengeWhenCredentialsPresent(t *testing.T)
 	defer site.Close()
 
 	session := testSession(site.URL, provider.Credentials{
-		"auth_mode":      []byte("oauth"),
-		"oauth_provider": []byte("linuxdo"),
 		"oauth_username": []byte("alice"),
 		"oauth_password": []byte("secret"),
 	})
+	session.Account.AuthMode = "oauth"
+	session.Account.Config.OAuthProvider = "linuxdo"
 	_, err := New(site.Client()).GetProfile(context.Background(), session)
 	var challenge *ChallengeError
 	if !errors.Is(err, provider.ErrChallengeRequired) || !errors.As(err, &challenge) {

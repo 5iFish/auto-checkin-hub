@@ -129,7 +129,7 @@ func TestWAFGoalClearsOnHTTP401InPassivePhase(t *testing.T) {
 		return llm.Decision{Action: llm.ActionRetry}, "deepseek", nil
 	}}
 	access := baseAccess(accountID, string(provider.ChallengeWAF))
-	access.CredentialValues = map[string][]byte{"challenge_auto_verify": []byte("true")}
+	access.AutoVerify = true
 	var persisted Result
 	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, vision, store, access, func(o *Options) {
 		o.Persist = func(_ context.Context, _ Access, r Result) error {
@@ -187,7 +187,7 @@ func TestWAFGoalClearsOnHTTP401AfterAction(t *testing.T) {
 		return llm.Decision{Action: llm.ActionDrag, X: 10, Y: 20, X2: 50, Y2: 20}, "deepseek", nil
 	}}
 	access := baseAccess(accountID, string(provider.ChallengeWAF))
-	access.CredentialValues = map[string][]byte{"challenge_auto_verify": []byte("true")}
+	access.AutoVerify = true
 	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, vision, store, access, func(o *Options) {
 		o.MaxSteps = 6
 	})

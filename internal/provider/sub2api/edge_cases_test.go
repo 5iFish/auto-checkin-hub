@@ -28,7 +28,8 @@ func TestPostOnlyCheckinAndDuplicateError(t *testing.T) {
 		fmt.Fprint(w, `{"code":400,"message":"already checked in today"}`)
 	}))
 	defer server.Close()
-	session := testSession(server.URL, provider.Credentials{"access_token": []byte("token"), "checkin_path": []byte("/custom")})
+	session := testSession(server.URL, provider.Credentials{"access_token": []byte("token")})
+	session.Account.Config.CheckIn.APIPath = "/custom"
 	p := New(server.Client())
 	result, err := p.CheckIn(context.Background(), session)
 	if err != nil || !result.Succeeded {
@@ -84,7 +85,7 @@ func TestRefreshUnsupportedHTMLReloginAndInvalidRefreshFallback(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			session := testSession(server.URL, provider.Credentials{"refresh_token": []byte("expired"), "email": []byte("user@example.test"), "password": []byte("secret")})
+			session := testSession(server.URL, provider.Credentials{"refresh_token": []byte("expired"), "username": []byte("user@example.test"), "password": []byte("secret")})
 			bundle, err := New(server.Client()).Refresh(context.Background(), session)
 			if err != nil || string(bundle["access_token"]) != "legacy-token" || len(session.Credentials["refresh_token"]) != 0 {
 				t.Fatalf("fallback err=%v", err)
@@ -104,7 +105,9 @@ func TestJSONTurnstileAndMissingTOTPAreStructured(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			_, err := New(server.Client()).GetProfile(context.Background(), testSession(server.URL, provider.Credentials{"auth_mode": []byte("password"), "username": []byte("user"), "password": []byte("secret")}))
+			session := testSession(server.URL, provider.Credentials{"username": []byte("user"), "password": []byte("secret")})
+			session.Account.AuthMode = "password"
+			_, err := New(server.Client()).GetProfile(context.Background(), session)
 			var challenge *ChallengeError
 			if !errors.As(err, &challenge) || !errors.Is(err, provider.ErrChallengeRequired) {
 				t.Fatalf("challenge=%v", err)
@@ -128,7 +131,10 @@ func TestLoginWithoutObservedRewardNeverSucceeds(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	result, err := New(server.Client()).CheckIn(context.Background(), testSession(server.URL, provider.Credentials{"auth_mode": []byte("password"), "checkin_mode": []byte("login"), "username": []byte("user"), "password": []byte("secret")}))
+	session := testSession(server.URL, provider.Credentials{"username": []byte("user"), "password": []byte("secret")})
+	session.Account.AuthMode = "password"
+	session.Account.CheckInMode = "login"
+	result, err := New(server.Client()).CheckIn(context.Background(), session)
 	if err != nil || result.Succeeded {
 		t.Fatalf("unobserved reward: %+v %v", result, err)
 	}
@@ -177,7 +183,9 @@ func TestOAuthIdPWAFCookiesStayOnIdP(t *testing.T) {
 	base = site.URL
 	p := New(site.Client())
 	p.OAuthEndpoints["github"] = OAuthEndpoint{AuthorizeURL: idp.URL}
-	session := testSession(site.URL, provider.Credentials{"auth_mode": []byte("oauth"), "oauth_provider": []byte("github"), "oauth_cookie": []byte("login=session")})
+	session := testSession(site.URL, provider.Credentials{"oauth_cookie": []byte("login=session")})
+	session.Account.AuthMode = "oauth"
+	session.Account.Config.OAuthProvider = "github"
 	_, err := p.GetProfile(context.Background(), session)
 	if !errors.Is(err, provider.ErrChallengeRequired) {
 		t.Fatal(err)

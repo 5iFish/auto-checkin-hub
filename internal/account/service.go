@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"log"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/engine"
@@ -20,18 +22,18 @@ import (
 var ErrInvalidAccount = errors.New("invalid account")
 
 type Input struct {
-	Name                   string            `json:"name"`
-	SiteType               provider.SiteType `json:"site_type"`
-	BaseURL                string            `json:"base_url"`
-	Enabled                *bool             `json:"enabled,omitempty"`
-	AuthMode               string            `json:"auth_mode"`
-	CheckInMode            string            `json:"checkin_mode"`
-	CheckInAt              string            `json:"checkin_at"`
-	JitterMinutes          int               `json:"jitter_minutes"`
-	Timezone               string            `json:"timezone"`
-	ProxyID                int64             `json:"proxy_id"`
-	Credentials            map[string]string `json:"credentials,omitempty"`
-	ClearPageCheckInFields []string          `json:"clear_page_checkin_fields,omitempty"`
+	Name          string                 `json:"name"`
+	SiteType      provider.SiteType      `json:"site_type"`
+	BaseURL       string                 `json:"base_url"`
+	Enabled       *bool                  `json:"enabled,omitempty"`
+	AuthMode      string                 `json:"auth_mode"`
+	CheckInMode   string                 `json:"checkin_mode"`
+	CheckInAt     string                 `json:"checkin_at"`
+	JitterMinutes int                    `json:"jitter_minutes"`
+	Timezone      string                 `json:"timezone"`
+	ProxyID       int64                  `json:"proxy_id"`
+	Secrets       map[string]string      `json:"secrets,omitempty"`
+	Config        *storage.AccountConfig `json:"config,omitempty"`
 }
 
 type Cache struct {
@@ -43,24 +45,25 @@ type Cache struct {
 	RefreshedAt time.Time                `json:"refreshed_at"`
 }
 
+// RuntimeSummary exposes non-secret, read-only runtime state indicators for the UI.
+type RuntimeSummary struct {
+	HasBrowserCookies bool   `json:"has_browser_cookies"`
+	HasResidentState  bool   `json:"has_resident_state"`
+	HasOAuthSession   bool   `json:"has_oauth_session"`
+	UpstreamUserID    string `json:"upstream_user_id,omitempty"`
+	AccessExpiresAt   int64  `json:"access_expires_at,omitempty"`
+	LastCheckInDate   string `json:"last_checkin_date,omitempty"`
+	LastCheckInPath   string `json:"last_checkin_path,omitempty"`
+}
+
 type Summary struct {
 	storage.Account
-	OAuthProvider             string                   `json:"oauth_provider,omitempty"`
-	BrowserTokenStorageKey    string                   `json:"browser_token_storage_key,omitempty"`
-	BrowserSessionTokenKey    string                   `json:"browser_session_token_storage_key,omitempty"`
-	BrowserUserStorageKey     string                   `json:"browser_user_storage_key,omitempty"`
-	BrowserUserJSONStorageKey string                   `json:"browser_user_json_storage_key,omitempty"`
-	CheckInPagePath           string                   `json:"checkin_page_path,omitempty"`
-	CheckInResponseURL        string                   `json:"checkin_response_url,omitempty"`
-	CheckInResponseSuccessKey string                   `json:"checkin_response_success_key,omitempty"`
-	ChallengeSuccessSelector  string                   `json:"challenge_success_selector,omitempty"`
-	CheckInSelectorInherited  bool                     `json:"checkin_selector_inherited,omitempty"`
-	CheckInSuccessSelector    string                   `json:"checkin_success_selector,omitempty"`
-	CheckInAlreadySelector    string                   `json:"checkin_already_selector,omitempty"`
-	Profile                   *provider.AccountProfile `json:"profile,omitempty"`
-	Usage                     *provider.UsageSnapshot  `json:"usage,omitempty"`
-	UsageStats                *provider.UsageStats     `json:"usage_stats,omitempty"`
-	Models                    []string                 `json:"models,omitempty"`
+	ConfiguredSecrets map[string]bool          `json:"configured_secrets"`
+	RuntimeSummary    RuntimeSummary           `json:"runtime_summary"`
+	Profile           *provider.AccountProfile `json:"profile,omitempty"`
+	Usage             *provider.UsageSnapshot  `json:"usage,omitempty"`
+	UsageStats        *provider.UsageStats     `json:"usage_stats,omitempty"`
+	Models            []string                 `json:"models,omitempty"`
 }
 
 type Service struct {
@@ -107,6 +110,43 @@ func (s *Service) SetChallengeSolver(challengeSolver provider.ChallengeSolver) {
 	s.challengeSolver = challengeSolver
 }
 
+func (s *Service) buildSummary(ctx context.Context, a storage.Account) (Summary, error) {
+	configured, err := s.store.ListConfiguredSecrets(ctx, a.ID)
+	if err != nil {
+		return Summary{}, err
+	}
+	if configured == nil {
+		configured = map[string]bool{}
+	}
+	rt, _, err := s.store.GetAccountRuntimeState(ctx, a.ID)
+	if err != nil {
+		return Summary{}, err
+	}
+	item := Summary{
+		Account:           a,
+		ConfiguredSecrets: configured,
+		RuntimeSummary: RuntimeSummary{
+			HasBrowserCookies: len(rt.BrowserCookies) > 0,
+			HasResidentState:  len(rt.ResidentState) > 0,
+			HasOAuthSession:   len(rt.OAuthSession) > 0,
+			UpstreamUserID:    rt.UpstreamUserID,
+			AccessExpiresAt:   rt.AccessExpiresAt,
+			LastCheckInDate:   rt.LastCheckInDate,
+			LastCheckInPath:   rt.LastCheckInPath,
+		},
+	}
+	var cache Cache
+	if _, ok, err := s.store.GetUsageCache(ctx, a.ID, &cache); err != nil {
+		return Summary{}, err
+	} else if ok {
+		item.Profile = cache.Profile
+		item.Usage = cache.Usage
+		item.UsageStats = cache.UsageStats
+		item.Models = cache.Models
+	}
+	return item, nil
+}
+
 func (s *Service) List(ctx context.Context) ([]Summary, error) {
 	accounts, err := s.store.ListAccounts(ctx)
 	if err != nil {
@@ -114,139 +154,151 @@ func (s *Service) List(ctx context.Context) ([]Summary, error) {
 	}
 	out := make([]Summary, 0, len(accounts))
 	for _, a := range accounts {
-		item := Summary{Account: a}
-		if a.AuthMode == "oauth" {
-			if rec, err := s.store.GetCredential(ctx, a.ID, "oauth_provider"); err == nil {
-				item.OAuthProvider = strings.ToLower(strings.TrimSpace(string(rec.Value)))
-			}
-		}
-		populatePageCheckInSummary(ctx, s.store, a.ID, &item)
-		var cache Cache
-		if _, ok, err := s.store.GetUsageCache(ctx, a.ID, &cache); err != nil {
+		item, err := s.buildSummary(ctx, a)
+		if err != nil {
 			return nil, err
-		} else if ok {
-			item.Profile = cache.Profile
-			item.Usage = cache.Usage
-			item.UsageStats = cache.UsageStats
-			item.Models = cache.Models
 		}
 		out = append(out, item)
 	}
 	return out, nil
 }
 
-func (s *Service) Create(ctx context.Context, in Input) (storage.Account, error) {
+func (s *Service) Create(ctx context.Context, in Input) (Summary, error) {
 	in = s.defaults(in)
-	if in.CheckInMode == "browser_action" && strings.TrimSpace(in.Credentials["checkin_page_path"]) == "" {
-		if in.Credentials == nil {
-			in.Credentials = map[string]string{}
-		}
-		in.Credentials["checkin_page_path"] = defaultPageCheckInPath(in.SiteType)
+	cfg := storage.AccountConfig{}
+	if in.Config != nil {
+		cfg = *in.Config
 	}
-	if err := s.validate(ctx, in); err != nil {
-		return storage.Account{}, err
+	cfg.Normalize()
+	if in.CheckInMode == "browser_action" && cfg.CheckIn.PagePath == "" {
+		cfg.CheckIn.PagePath = DefaultPagePath(in.SiteType)
+	}
+	normalizedSecrets, err := NormalizeSecretInputs(in.Secrets)
+	if err != nil {
+		return Summary{}, err
+	}
+	if err := s.validate(ctx, in, cfg, normalizedSecrets); err != nil {
+		return Summary{}, err
 	}
 	enabled := true
 	if in.Enabled != nil {
 		enabled = *in.Enabled
 	}
-	id, err := s.store.CreateAccountWithOptions(ctx, storage.AccountInput{Name: strings.TrimSpace(in.Name), SiteType: string(in.SiteType), BaseURL: strings.TrimRight(strings.TrimSpace(in.BaseURL), "/"), Enabled: enabled, AuthMode: in.AuthMode, CheckInMode: in.CheckInMode, CheckInAt: in.CheckInAt, JitterMinutes: in.JitterMinutes, Timezone: in.Timezone, ProxyID: in.ProxyID})
+	id, err := s.store.CreateAccountWithOptions(ctx, storage.AccountInput{
+		Name:          strings.TrimSpace(in.Name),
+		SiteType:      string(in.SiteType),
+		BaseURL:       strings.TrimRight(strings.TrimSpace(in.BaseURL), "/"),
+		Enabled:       enabled,
+		AuthMode:      in.AuthMode,
+		CheckInMode:   in.CheckInMode,
+		CheckInAt:     in.CheckInAt,
+		JitterMinutes: in.JitterMinutes,
+		Timezone:      in.Timezone,
+		ProxyID:       in.ProxyID,
+		Config:        cfg,
+	})
 	if err != nil {
-		return storage.Account{}, err
+		return Summary{}, err
 	}
-	secrets := cleanCredentials(in.Credentials)
-	if len(secrets) > 0 {
-		expected := make(map[string]uint64, len(secrets))
-		for name := range secrets {
+	if len(normalizedSecrets) > 0 {
+		secretBytes := make(map[string][]byte, len(normalizedSecrets))
+		expected := make(map[string]uint64, len(normalizedSecrets))
+		for name, val := range normalizedSecrets {
+			secretBytes[name] = []byte(val)
 			expected[name] = 0
 		}
-		if err := s.store.PutCredentialsCAS(ctx, id, secrets, expected); err != nil {
+		if err := s.store.PutCredentialsCAS(ctx, id, secretBytes, expected); err != nil {
 			_ = s.store.DeleteAccount(ctx, id)
-			return storage.Account{}, err
+			return Summary{}, err
 		}
 	}
 	account, err := s.store.GetAccount(ctx, id)
 	if err != nil {
-		return storage.Account{}, err
+		return Summary{}, err
 	}
 	if s.scheduler != nil {
 		_ = s.scheduler.RescheduleAll(ctx)
 	}
-	return account, nil
+	return s.buildSummary(ctx, account)
 }
 
-func (s *Service) Update(ctx context.Context, id int64, in Input) (storage.Account, error) {
+func (s *Service) Update(ctx context.Context, id int64, in Input) (Summary, error) {
 	in = s.defaults(in)
-	if _, err := s.store.GetAccount(ctx, id); err != nil {
-		return storage.Account{}, err
+	existing, err := s.store.GetAccount(ctx, id)
+	if err != nil {
+		return Summary{}, err
+	}
+	cfg := existing.Config
+	if in.Config != nil {
+		cfg = *in.Config
+	}
+	cfg.Normalize()
+	if in.CheckInMode == "browser_action" && cfg.CheckIn.PagePath == "" {
+		cfg.CheckIn.PagePath = DefaultPagePath(in.SiteType)
+	}
+	incomingSecrets, err := NormalizeSecretInputs(in.Secrets)
+	if err != nil {
+		return Summary{}, err
 	}
 	old, err := s.store.ListCredentials(ctx, id)
 	if err != nil {
-		return storage.Account{}, err
+		return Summary{}, err
 	}
-	validation := in
-	validation.Credentials = make(map[string]string, len(old)+len(in.Credentials))
+	mergedSecrets := make(map[string]string, len(old)+len(incomingSecrets))
 	for name, record := range old {
-		validation.Credentials[name] = string(record.Value)
-	}
-	for name, value := range in.Credentials {
-		if strings.TrimSpace(value) != "" {
-			validation.Credentials[name] = value
+		if storage.IsSecretKey(name) && strings.TrimSpace(string(record.Value)) != "" {
+			mergedSecrets[name] = string(record.Value)
 		}
 	}
-	for _, key := range in.ClearPageCheckInFields {
-		if clearablePageCheckInKeys[key] {
-			delete(validation.Credentials, key)
-		}
+	for name, value := range incomingSecrets {
+		mergedSecrets[name] = value
 	}
-	if in.CheckInMode == "browser_action" && strings.TrimSpace(validation.Credentials["checkin_page_path"]) == "" {
-		defPath := defaultPageCheckInPath(in.SiteType)
-		validation.Credentials["checkin_page_path"] = defPath
-		if in.Credentials == nil {
-			in.Credentials = map[string]string{}
-		}
-		in.Credentials["checkin_page_path"] = defPath
-	}
-	if err := s.validate(ctx, validation); err != nil {
-		return storage.Account{}, err
+	if err := s.validate(ctx, in, cfg, mergedSecrets); err != nil {
+		return Summary{}, err
 	}
 	enabled := true
 	if in.Enabled != nil {
 		enabled = *in.Enabled
 	}
-	err = s.store.UpdateAccount(ctx, id, storage.AccountInput{Name: strings.TrimSpace(in.Name), SiteType: string(in.SiteType), BaseURL: strings.TrimRight(strings.TrimSpace(in.BaseURL), "/"), Enabled: enabled, AuthMode: in.AuthMode, CheckInMode: in.CheckInMode, CheckInAt: in.CheckInAt, JitterMinutes: in.JitterMinutes, Timezone: in.Timezone, ProxyID: in.ProxyID})
+	err = s.store.UpdateAccount(ctx, id, storage.AccountInput{
+		Name:          strings.TrimSpace(in.Name),
+		SiteType:      string(in.SiteType),
+		BaseURL:       strings.TrimRight(strings.TrimSpace(in.BaseURL), "/"),
+		Enabled:       enabled,
+		AuthMode:      in.AuthMode,
+		CheckInMode:   in.CheckInMode,
+		CheckInAt:     in.CheckInAt,
+		JitterMinutes: in.JitterMinutes,
+		Timezone:      in.Timezone,
+		ProxyID:       in.ProxyID,
+		Config:        cfg,
+	})
 	if err != nil {
-		return storage.Account{}, err
+		return Summary{}, err
 	}
-	secrets := cleanCredentials(in.Credentials)
-	for _, key := range in.ClearPageCheckInFields {
-		if !clearablePageCheckInKeys[key] {
-			continue
-		}
-		if _, set := secrets[key]; set {
-			continue
-		}
-		if _, exists := old[key]; exists {
-			secrets[key] = []byte{}
-		}
-	}
-	if len(secrets) > 0 {
-		expected := make(map[string]uint64, len(secrets))
-		for name := range secrets {
+	if len(incomingSecrets) > 0 {
+		secretBytes := make(map[string][]byte, len(incomingSecrets))
+		expected := make(map[string]uint64, len(incomingSecrets))
+		for name, val := range incomingSecrets {
 			version, err := s.store.CredentialVersion(ctx, id, name)
 			if err != nil {
-				return storage.Account{}, err
+				return Summary{}, err
 			}
+			secretBytes[name] = []byte(val)
 			expected[name] = version
 		}
-		if err := s.store.PutCredentialsCAS(ctx, id, secrets, expected); err != nil {
-			return storage.Account{}, err
+		if err := s.store.PutCredentialsCAS(ctx, id, secretBytes, expected); err != nil {
+			return Summary{}, err
 		}
 	}
 	if s.scheduler != nil {
 		_ = s.scheduler.RescheduleAll(ctx)
 	}
-	return s.store.GetAccount(ctx, id)
+	updated, err := s.store.GetAccount(ctx, id)
+	if err != nil {
+		return Summary{}, err
+	}
+	return s.buildSummary(ctx, updated)
 }
 
 func (s *Service) Delete(ctx context.Context, id int64) error {
@@ -256,6 +308,7 @@ func (s *Service) Delete(ctx context.Context, id int64) error {
 	_ = s.store.ClearUsageSummaryCache(ctx, "")
 	return nil
 }
+
 func (s *Service) Probe(ctx context.Context, site provider.SiteType, base string) (provider.SiteCapabilities, error) {
 	p, err := s.registry.Get(site)
 	if err != nil {
@@ -267,30 +320,35 @@ func (s *Service) Probe(ctx context.Context, site provider.SiteType, base string
 	}
 	return prober.Probe(ctx, base)
 }
+
 func (s *Service) Logs(ctx context.Context, id int64) ([]storage.CheckInLog, error) {
 	if _, err := s.store.GetAccount(ctx, id); err != nil {
 		return nil, err
 	}
 	return s.store.RecentCheckInLogs(ctx, id, time.Now())
 }
+
 func (s *Service) Enqueue(ctx context.Context, id int64) (engine.Job, error) {
 	if s.runner == nil {
 		return engine.Job{}, errors.New("check-in engine is unavailable")
 	}
 	return s.runner.Enqueue(ctx, id)
 }
+
 func (s *Service) RunAll(ctx context.Context) ([]engine.Job, error) {
 	if s.runner == nil {
 		return nil, errors.New("check-in engine is unavailable")
 	}
 	return s.runner.RunAll(ctx)
 }
+
 func (s *Service) Job(id string) (engine.Job, bool) {
 	if s.runner == nil {
 		return engine.Job{}, false
 	}
 	return s.runner.GetJob(id)
 }
+
 func (s *Service) Jobs() []engine.Job {
 	if s.runner == nil {
 		return []engine.Job{}
@@ -328,9 +386,7 @@ func (s *Service) refresh(ctx context.Context, id int64, challengeSolver provide
 		return Cache{}, err
 	}
 	credentials := provider.Credentials(snapshot.Values)
-	credentials["auth_mode"] = []byte(account.AuthMode)
-	credentials["checkin_mode"] = []byte(account.CheckInMode)
-	// 即使后续用量接口失败，已轮换的双 Token 也必须通过 CAS 落库。
+	// 即使后续用量接口失败，已轮换的密钥与运行态也必须通过 CAS 落库。
 	defer func() {
 		flushCtx := ctx
 		cancel := func() {}
@@ -343,7 +399,21 @@ func (s *Service) refresh(ctx context.Context, id int64, challengeSolver provide
 			resultErr = fmt.Errorf("persist refreshed credentials: %w", err)
 		}
 	}()
-	session := provider.Session{Account: provider.SiteAccount{ID: id, Name: account.Name, SiteType: provider.SiteType(account.SiteType), BaseURL: account.BaseURL, Timezone: account.Timezone}, Credentials: credentials}
+	session := provider.Session{
+		Account: provider.SiteAccount{
+			ID:          id,
+			Name:        account.Name,
+			SiteType:    provider.SiteType(account.SiteType),
+			BaseURL:     account.BaseURL,
+			Timezone:    account.Timezone,
+			AuthMode:    account.AuthMode,
+			CheckInMode: account.CheckInMode,
+			Config:      account.Config,
+		},
+		Credentials:     credentials,
+		Runtime:         &snapshot.Runtime,
+		BrowserBaseline: &provider.BrowserActionBaseline{},
+	}
 	if refresher, ok := p.(provider.Refresher); ok && len(credentials["refresh_cookie"]) > 0 {
 		updated, refreshErr := runWithChallenge(ctx, session, snapshot, challengeSolver, func(callCtx context.Context) (provider.Credentials, error) {
 			return refresher.Refresh(callCtx, session)
@@ -352,7 +422,9 @@ func (s *Service) refresh(ctx context.Context, id int64, challengeSolver provide
 			return Cache{}, refreshErr
 		}
 		for name, value := range updated {
-			credentials[name] = append([]byte(nil), value...)
+			if storage.IsSecretKey(name) {
+				credentials[name] = append([]byte(nil), value...)
+			}
 		}
 	}
 	profile, err := runWithChallenge(ctx, session, snapshot, challengeSolver, func(callCtx context.Context) (provider.AccountProfile, error) {
@@ -431,11 +503,20 @@ func (s *Service) defaults(in Input) Input {
 	s.mu.RLock()
 	schedule := s.defaultSchedule
 	s.mu.RUnlock()
-	if in.AuthMode == "" {
-		in.AuthMode = "token"
-	}
-	if in.CheckInMode == "" {
-		in.CheckInMode = "api"
+	if spec, ok := SiteCapability(in.SiteType); ok {
+		if in.AuthMode == "" {
+			in.AuthMode = spec.DefaultAuthMode
+		}
+		if in.CheckInMode == "" {
+			in.CheckInMode = spec.DefaultCheckInMode
+		}
+	} else {
+		if in.AuthMode == "" {
+			in.AuthMode = "token"
+		}
+		if in.CheckInMode == "" {
+			in.CheckInMode = "api"
+		}
 	}
 	if in.CheckInAt == "" {
 		in.CheckInAt = schedule.CheckInAt
@@ -447,13 +528,6 @@ func (s *Service) defaults(in Input) Input {
 		in.Timezone = schedule.Timezone
 	}
 	return in
-}
-
-func defaultPageCheckInPath(site provider.SiteType) string {
-	if site == provider.SiteSub2API {
-		return "/dashboard"
-	}
-	return "/console"
 }
 
 func (s *Service) ApplySchedule(ctx context.Context, schedule config.ScheduleConfig, applyToAllAccounts bool) error {
@@ -477,7 +551,8 @@ func (s *Service) ApplySchedule(ctx context.Context, schedule config.ScheduleCon
 	}
 	return nil
 }
-func (s *Service) validate(ctx context.Context, in Input) error {
+
+func (s *Service) validate(ctx context.Context, in Input, cfg storage.AccountConfig, secrets map[string]string) error {
 	if strings.TrimSpace(in.Name) == "" || len(in.Name) > 100 {
 		return ErrInvalidAccount
 	}
@@ -512,101 +587,96 @@ func (s *Service) validate(ctx context.Context, in Input) error {
 	if _, err := time.LoadLocation(in.Timezone); err != nil {
 		return fmt.Errorf("invalid timezone")
 	}
-	if in.CheckInMode != "api" && in.CheckInMode != "login" && in.CheckInMode != "browser_action" {
-		return ErrInvalidAccount
-	}
-	if in.AuthMode != "token" && in.AuthMode != "password" && in.AuthMode != "cookie" && in.AuthMode != "oauth" {
-		return ErrInvalidAccount
-	}
-	if err := validatePageCheckInFields(in.BaseURL, in.Credentials); err != nil {
+	if err := ValidateCombination(in.SiteType, in.AuthMode, in.CheckInMode); err != nil {
 		return err
 	}
-	if in.SiteType == provider.SiteSub2API {
-		for _, key := range []string{"checkin_path", "checkin_page_path"} {
-			if path := strings.TrimSpace(in.Credentials[key]); path != "" && !validRelativePath(path) {
-				return errors.New("invalid check-in path")
+	if err := validateConfig(in.SiteType, in.BaseURL, cfg); err != nil {
+		return err
+	}
+	return ValidateSecretsForMode(in.SiteType, in.AuthMode, in.CheckInMode, cfg, secrets)
+}
+
+func validateConfig(site provider.SiteType, baseURL string, cfg storage.AccountConfig) error {
+	spec, _ := SiteCapability(site)
+	if cfg.UserID != "" {
+		if len([]rune(cfg.UserID)) > 128 || containsControl(cfg.UserID) {
+			return errors.New("invalid config.user_id")
+		}
+		if site == provider.SiteNewAPI {
+			if n, err := strconv.ParseInt(cfg.UserID, 10, 64); err != nil || n <= 0 {
+				return errors.New("newapi config.user_id must be a positive integer")
 			}
 		}
-		if in.AuthMode == "token" && strings.TrimSpace(in.Credentials["refresh_token"]) != "" {
-			return nil
+	}
+	if cfg.OAuthProvider != "" && !slices.Contains(spec.OAuthProviders, cfg.OAuthProvider) {
+		return errors.New("OAuth provider must be github or linuxdo")
+	}
+	if cfg.CheckIn.APIPath != "" {
+		if !spec.SupportsCustomAPIPath {
+			return fmt.Errorf("config.checkin.api_path is not supported for %s", site)
 		}
-		if in.AuthMode == "password" && in.Credentials["email"] != "" && in.Credentials["password"] != "" {
-			return nil
+		if !validRelativePath(cfg.CheckIn.APIPath) {
+			return errors.New("invalid config.checkin.api_path")
 		}
 	}
-	return validateSecrets(in.AuthMode, in.Credentials)
-}
-
-var clearablePageCheckInKeys = map[string]bool{
-	"checkin_response_url":              true,
-	"checkin_response_success_key":      true,
-	"checkin_success_selector":          true,
-	"checkin_already_selector":          true,
-	"checkin_path":                      true,
-	"challenge_success_selector":        true,
-	"browser_token_storage_key":         true,
-	"browser_session_token_storage_key": true,
-	"browser_user_storage_key":          true,
-	"browser_user_json_storage_key":     true,
-}
-
-func populatePageCheckInSummary(ctx context.Context, store *storage.Store, accountID int64, item *Summary) {
-	read := func(key string) string {
-		if rec, err := store.GetCredential(ctx, accountID, key); err == nil {
-			return strings.TrimSpace(string(rec.Value))
-		}
-		return ""
+	if cfg.CheckIn.PagePath != "" && !validRelativePath(cfg.CheckIn.PagePath) {
+		return errors.New("invalid config.checkin.page_path")
 	}
-	item.BrowserTokenStorageKey = read("browser_token_storage_key")
-	item.BrowserSessionTokenKey = read("browser_session_token_storage_key")
-	item.BrowserUserStorageKey = read("browser_user_storage_key")
-	item.BrowserUserJSONStorageKey = read("browser_user_json_storage_key")
-	item.CheckInPagePath = read("checkin_page_path")
-	item.CheckInResponseURL = read("checkin_response_url")
-	if item.CheckInResponseURL == "" && item.CheckInMode == "browser_action" {
-		item.CheckInResponseURL = read("checkin_path")
-	}
-	item.CheckInResponseSuccessKey = read("checkin_response_success_key")
-	item.ChallengeSuccessSelector = read("challenge_success_selector")
-	item.CheckInSuccessSelector = read("checkin_success_selector")
-	if item.CheckInSuccessSelector == "" && item.ChallengeSuccessSelector != "" {
-		// Preserve the effective selector for older clients without making the editor save a copy.
-		item.CheckInSuccessSelector = item.ChallengeSuccessSelector
-		item.CheckInSelectorInherited = true
-	}
-	item.CheckInAlreadySelector = read("checkin_already_selector")
-}
-
-func validatePageCheckInFields(baseURL string, creds map[string]string) error {
-	if path := strings.TrimSpace(creds["checkin_page_path"]); path != "" && !validRelativePath(path) {
-		return errors.New("invalid checkin_page_path")
-	}
-	if respURL := strings.TrimSpace(creds["checkin_response_url"]); respURL != "" {
+	if respURL := cfg.Verification.ResponseURL; respURL != "" {
 		if strings.HasPrefix(respURL, "/") {
 			if !validRelativePath(respURL) {
-				return errors.New("invalid checkin_response_url path")
+				return errors.New("invalid config.verification.response_url path")
 			}
 		} else {
 			base, errB := url.Parse(strings.TrimSpace(baseURL))
 			target, errT := url.Parse(respURL)
 			if errB != nil || errT != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" || target.User != nil || !strings.EqualFold(base.Scheme, target.Scheme) || !strings.EqualFold(base.Host, target.Host) {
-				return errors.New("checkin_response_url must share the account site origin")
+				return errors.New("config.verification.response_url must share the account site origin")
 			}
 		}
 	}
-	if key := strings.TrimSpace(creds["checkin_response_success_key"]); key != "" {
+	if key := cfg.Verification.ResponseSuccessKey; key != "" {
 		if len(key) > 128 || strings.ContainsAny(key, " \t\r\n") {
-			return errors.New("invalid checkin_response_success_key")
+			return errors.New("invalid config.verification.response_success_key")
 		}
 	}
-	for _, selKey := range []string{"checkin_success_selector", "checkin_already_selector"} {
-		if sel := strings.TrimSpace(creds[selKey]); sel != "" {
-			if len(sel) > 256 || strings.ContainsAny(sel, "\r\n") {
-				return fmt.Errorf("invalid %s", selKey)
-			}
+	selectors := map[string]string{
+		"config.verification.success_selector":           cfg.Verification.SuccessSelector,
+		"config.verification.already_selector":           cfg.Verification.AlreadySelector,
+		"config.verification.challenge_selector":         cfg.Verification.ChallengeSelector,
+		"config.verification.challenge_success_selector": cfg.Verification.ChallengeSuccessSelector,
+		"config.verification.challenge_token_selector":   cfg.Verification.ChallengeTokenSelector,
+		"config.login_selectors.username":                cfg.LoginSelectors.Username,
+		"config.login_selectors.password":                cfg.LoginSelectors.Password,
+		"config.login_selectors.otp":                     cfg.LoginSelectors.OTP,
+		"config.login_selectors.submit":                  cfg.LoginSelectors.Submit,
+	}
+	for field, sel := range selectors {
+		if sel != "" && (len(sel) > 256 || strings.ContainsAny(sel, "\r\n")) {
+			return fmt.Errorf("invalid %s", field)
+		}
+	}
+	spaKeys := map[string]string{
+		"config.browser_spa.local_token_key":   cfg.BrowserSPA.LocalTokenKey,
+		"config.browser_spa.session_token_key": cfg.BrowserSPA.SessionTokenKey,
+		"config.browser_spa.user_id_key":       cfg.BrowserSPA.UserIDKey,
+		"config.browser_spa.user_json_key":     cfg.BrowserSPA.UserJSONKey,
+	}
+	for field, key := range spaKeys {
+		if key != "" && (!utf8.ValidString(key) || len(key) > 128 || containsControl(key)) {
+			return fmt.Errorf("invalid %s", field)
 		}
 	}
 	return nil
+}
+
+func containsControl(value string) bool {
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func validRelativePath(path string) bool {
@@ -615,69 +685,6 @@ func validRelativePath(path string) bool {
 	}
 	u, err := url.Parse(path)
 	return err == nil && u.Host == "" && u.Scheme == "" && u.Fragment == "" && !strings.Contains(u.Path, "..") && !strings.Contains(u.Path, "\\") && !strings.HasPrefix(u.Path, "//")
-}
-func validateSecrets(mode string, values map[string]string) error {
-	get := func(keys ...string) string {
-		for _, key := range keys {
-			if strings.TrimSpace(values[key]) != "" {
-				return values[key]
-			}
-		}
-		return ""
-	}
-	switch mode {
-	case "token":
-		if get("pat", "access_token", "token") == "" {
-			return errors.New("access token is required")
-		}
-	case "password":
-		if get("username") == "" || get("password") == "" {
-			return errors.New("username and password are required")
-		}
-	case "cookie":
-		if get("cookie", "refresh_cookie", "new_api_refresh") == "" {
-			return errors.New("site cookie or refresh cookie is required")
-		}
-	case "oauth":
-		providerName := strings.ToLower(strings.TrimSpace(get("oauth_provider")))
-		if providerName != "github" && providerName != "linuxdo" {
-			return errors.New("OAuth provider must be github or linuxdo")
-		}
-		hasCookie := get("oauth_cookie") != ""
-		hasPassword := get("oauth_username") != "" && get("oauth_password") != ""
-		if !hasCookie && !hasPassword {
-			return errors.New("OAuth third-party cookie or username and password are required")
-		}
-	}
-	return nil
-}
-func cleanCredentials(values map[string]string) map[string][]byte {
-	out := map[string][]byte{}
-	for name, value := range values {
-		if strings.TrimSpace(value) != "" {
-			if name == "oauth_provider" {
-				out[name] = []byte(strings.ToLower(strings.TrimSpace(value)))
-			} else {
-				out[name] = []byte(value)
-			}
-		}
-	}
-	token := out["access_token"]
-	if len(token) == 0 {
-		token = out["pat"]
-	}
-	if len(token) == 0 {
-		token = out["token"]
-	}
-	if len(token) > 0 {
-		out["access_token"] = append([]byte(nil), token...)
-	}
-	if _, ok := out["new_api_refresh"]; ok {
-		if _, exists := out["refresh_cookie"]; !exists {
-			out["refresh_cookie"] = append([]byte(nil), out["new_api_refresh"]...)
-		}
-	}
-	return out
 }
 
 func runWithChallenge[T any](ctx context.Context, session provider.Session, snapshot *storage.CredentialSnapshot, solver provider.ChallengeSolver, call func(context.Context) (T, error)) (T, error) {
@@ -695,11 +702,13 @@ func runWithChallenge[T any](ctx context.Context, session provider.Session, snap
 	request := challenge.ChallengeRequest()
 	request.AccountID = session.Account.ID
 	if state := request.Metadata["state"]; state != "" {
-		session.Credentials["oauth_state"] = []byte(state)
+		session.EnsureRuntime().OAuthState = state
 	}
 	if rotated, ok := err.(interface{ RotatedCredentials() provider.Credentials }); ok {
 		for name, data := range rotated.RotatedCredentials() {
-			session.Credentials[name] = append([]byte(nil), data...)
+			if storage.IsSecretKey(name) {
+				session.Credentials[name] = append([]byte(nil), data...)
+			}
 		}
 	}
 	if err := snapshot.Flush(ctx); err != nil {

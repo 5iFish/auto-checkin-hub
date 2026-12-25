@@ -139,7 +139,9 @@ func TestNewAPIOperationsUseBoundProxy(t *testing.T) {
 	if err != nil || !capabilities.CheckIn {
 		t.Fatalf("probe through proxy failed: %+v %v", capabilities, err)
 	}
-	session := testSession(site.URL, provider.Credentials{"access_token": []byte("token"), "user_id": []byte("1"), "checkin_mode": []byte("api")})
+	session := testSession(site.URL, provider.Credentials{"access_token": []byte("token")})
+	session.Account.Config.UserID = "1"
+	session.Account.CheckInMode = "api"
 	profile, err := p.GetProfile(ctx, session)
 	if err != nil || profile.Username != "proxy-user" {
 		t.Fatalf("profile through proxy failed: %+v %v", profile, err)
@@ -191,13 +193,15 @@ func TestNewAPIOAuthReplayUsesBoundProxy(t *testing.T) {
 	p.OAuthEndpoints["github"] = OAuthEndpoint{AuthorizeURL: idp.URL + "/authorize", CookieDomain: "127.0.0.1"}
 	transport := mustProxyTransport(t, provider.ProxyConfig{URL: proxy.URL, Username: "user", Password: "pass"})
 	ctx := provider.ContextWithProxyTransport(context.Background(), transport)
-	session := testSession(site.URL, provider.Credentials{"auth_mode": []byte("oauth"), "oauth_provider": []byte("github"), "oauth_cookie": []byte("session=idp")})
-	credentials, err := p.oauthLogin(ctx, session)
+	session := testSession(site.URL, provider.Credentials{"oauth_cookie": []byte("session=idp")})
+	session.Account.AuthMode = "oauth"
+	session.Account.Config.OAuthProvider = "github"
+	outcome, err := p.oauthLogin(ctx, session)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(credentials["access_token"]) != "new-token" {
-		t.Fatalf("unexpected OAuth credentials: %#v", credentials)
+	if string(outcome.secrets["access_token"]) != "new-token" {
+		t.Fatalf("unexpected OAuth credentials: %#v", outcome)
 	}
 	if proxy.Requests() == 0 {
 		t.Fatal("bound HTTP proxy was never used for OAuth replay")
@@ -254,11 +258,11 @@ func TestNewAPIOAuthStateAndCallbackUseBoundProxy(t *testing.T) {
 	ctx := provider.ContextWithProxyTransport(context.Background(), transport)
 	p := New(nil)
 	session := testSession(site.URL, provider.Credentials{
-		"auth_mode":      []byte("oauth"),
-		"oauth_provider": []byte("linuxdo"),
 		"oauth_username": []byte("alice"),
 		"oauth_password": []byte("secret"),
 	})
+	session.Account.AuthMode = "oauth"
+	session.Account.Config.OAuthProvider = "linuxdo"
 
 	// Phase 1: fetch /api/status and /api/oauth/state (POST -> GET fallback), then emit ChallengeOAuth.
 	_, err := p.oauthLogin(ctx, session)
@@ -275,12 +279,12 @@ func TestNewAPIOAuthStateAndCallbackUseBoundProxy(t *testing.T) {
 
 	// Phase 2: exchange browser-solved OAuth code via /api/oauth/linuxdo through the same bound proxy.
 	solvedCtx := provider.ContextWithChallenge(ctx, provider.ChallengeSolution{Code: "browser-code"})
-	credentials, err := p.oauthLogin(solvedCtx, session)
+	outcome, err := p.oauthLogin(solvedCtx, session)
 	if err != nil {
 		t.Fatalf("OAuth callback exchange through proxy failed: %v", err)
 	}
-	if string(credentials["access_token"]) != "proxy-oauth-token" {
-		t.Fatalf("unexpected OAuth credentials: %#v", credentials)
+	if string(outcome.secrets["access_token"]) != "proxy-oauth-token" {
+		t.Fatalf("unexpected OAuth credentials: %#v", outcome)
 	}
 	if callbackCalls.Load() != 1 {
 		t.Fatalf("expected 1 callback call, got %d", callbackCalls.Load())

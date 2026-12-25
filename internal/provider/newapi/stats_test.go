@@ -59,7 +59,8 @@ func TestNewAPIUsageSummaryAggregationPaginationAndCost(t *testing.T) {
 	defer server.Close()
 
 	p := New(server.Client())
-	session := testSession(server.URL, provider.Credentials{"pat": []byte("pat-secret"), "user_id": []byte("42")})
+	session := testSession(server.URL, provider.Credentials{"access_token": []byte("pat-secret")})
+	session.Account.Config.UserID = "42"
 	summary, err := p.GetUsageSummary(context.Background(), session, provider.UsageWindowQuery{
 		Window:        "24h",
 		Start:         start.Unix(),
@@ -117,7 +118,9 @@ func TestNewAPIUsageSummaryTruncationAndMissingRatio(t *testing.T) {
 	defer server.Close()
 
 	p := New(server.Client())
-	summary, err := p.GetUsageSummary(context.Background(), testSession(server.URL, provider.Credentials{"access_token": []byte("tok"), "user_id": []byte("7")}), provider.UsageWindowQuery{
+	session := testSession(server.URL, provider.Credentials{"access_token": []byte("tok")})
+	session.Account.Config.UserID = "7"
+	summary, err := p.GetUsageSummary(context.Background(), session, provider.UsageWindowQuery{
 		Window:        "24h",
 		Start:         now.Add(-24 * time.Hour).Unix(),
 		End:           now.Unix(),
@@ -165,7 +168,9 @@ func TestNewAPIUsageStatsPopulates48BucketHealth(t *testing.T) {
 	defer server.Close()
 
 	p := New(server.Client())
-	stats, err := p.GetUsageStats(context.Background(), testSession(server.URL, provider.Credentials{"access_token": []byte("tok"), "user_id": []byte("42")}))
+	session := testSession(server.URL, provider.Credentials{"access_token": []byte("tok")})
+	session.Account.Config.UserID = "42"
+	stats, err := p.GetUsageStats(context.Background(), session)
 	if err != nil {
 		t.Fatalf("GetUsageStats failed: %v", err)
 	}

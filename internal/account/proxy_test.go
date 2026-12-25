@@ -72,7 +72,7 @@ func TestRefreshUsesAccountBoundProxy(t *testing.T) {
 	service := NewService(store, provider.NewRegistry(proxyCheckingProvider{target: target.URL}), nil, nil)
 	created, err := service.Create(ctx, Input{
 		Name: "proxied", SiteType: provider.SiteNewAPI, BaseURL: "https://site.example", ProxyID: proxyID,
-		Credentials: map[string]string{"access_token": "token"},
+		Secrets: map[string]string{"access_token": "token"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -123,7 +123,7 @@ func TestRefreshUnboundAccountIgnoresUnboundAndUnhealthyProxies(t *testing.T) {
 	service := NewService(store, provider.NewRegistry(proxyCheckingProvider{target: target.URL}), nil, nil)
 	unbound, err := service.Create(ctx, Input{
 		Name: "direct-acc", SiteType: provider.SiteNewAPI, BaseURL: "https://direct.example",
-		Credentials: map[string]string{"access_token": "token"},
+		Secrets: map[string]string{"access_token": "token"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -135,7 +135,7 @@ func TestRefreshUnboundAccountIgnoresUnboundAndUnhealthyProxies(t *testing.T) {
 
 	boundDisabled, err := service.Create(ctx, Input{
 		Name: "disabled-proxy-acc", SiteType: provider.SiteNewAPI, BaseURL: "https://disabled.example", ProxyID: disabledID,
-		Credentials: map[string]string{"access_token": "token"},
+		Secrets: map[string]string{"access_token": "token"},
 	})
 	if err != nil {
 		t.Fatal(err)

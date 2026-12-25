@@ -160,13 +160,13 @@ func TestNewAPIBrowserActionMinimalPathStratifiedEvidence(t *testing.T) {
 			defer server.Close()
 
 			p := New(server.Client())
-			// Minimal config: ONLY checkin_page_path!
+			// Minimal config: ONLY config.checkin.page_path!
 			session := testSession(server.URL, provider.Credentials{
-				"access_token":      []byte("tok"),
-				"user_id":           []byte("7"),
-				"checkin_mode":      []byte("browser_action"),
-				"checkin_page_path": []byte("/checkin"),
+				"access_token": []byte("tok"),
 			})
+			session.Account.CheckInMode = "browser_action"
+			session.Account.Config.UserID = "7"
+			session.Account.Config.CheckIn.PagePath = "/checkin"
 
 			_, err := p.CheckIn(context.Background(), session)
 			var challenge *ChallengeError
@@ -196,11 +196,11 @@ func TestNewAPIBrowserActionExpiredSessionProceedsToBrowserRelogin(t *testing.T)
 
 	p := New(server.Client())
 	session := testSession(server.URL, provider.Credentials{
-		"auth_mode":         []byte("cookie"),
-		"cookie":            []byte("session=expired"),
-		"checkin_mode":      []byte("browser_action"),
-		"checkin_page_path": []byte("/console"),
+		"cookie": []byte("session=expired"),
 	})
+	session.Account.AuthMode = "cookie"
+	session.Account.CheckInMode = "browser_action"
+	session.Account.Config.CheckIn.PagePath = "/console"
 	_, err := p.CheckIn(context.Background(), session)
 	var challenge *ChallengeError
 	if !errors.As(err, &challenge) || challenge.Challenge.Metadata["action"] != "browser_action" || challenge.Challenge.URL != server.URL+"/console" {

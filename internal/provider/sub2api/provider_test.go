@@ -25,7 +25,12 @@ func reply(w http.ResponseWriter, data any) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": data})
 }
 func testSession(base string, creds provider.Credentials) provider.Session {
-	return provider.Session{Account: provider.SiteAccount{ID: 1, Name: "test", SiteType: provider.SiteSub2API, BaseURL: base, Timezone: "UTC"}, Credentials: creds}
+	return provider.Session{
+		Account:         provider.SiteAccount{ID: 1, Name: "test", SiteType: provider.SiteSub2API, BaseURL: base, Timezone: "UTC"},
+		Credentials:     creds,
+		Runtime:         &provider.AccountRuntimeState{},
+		BrowserBaseline: &provider.BrowserActionBaseline{},
+	}
 }
 
 func TestProbeNewAndLegacyFallbacks(t *testing.T) {
@@ -148,11 +153,13 @@ func TestLegacyJWTReLoginAndProfileFallback(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			creds := provider.Credentials{"access_token": []byte("expired"), "auth_mode": []byte("password"), "email": []byte("user@example.test"), "password": []byte("secret")}
+			creds := provider.Credentials{"access_token": []byte("expired"), "username": []byte("user@example.test"), "password": []byte("secret")}
 			if haveRefresh {
 				creds["refresh_token"] = []byte("unused")
 			}
-			profile, err := New(server.Client()).GetProfile(context.Background(), testSession(server.URL, creds))
+			session := testSession(server.URL, creds)
+			session.Account.AuthMode = "password"
+			profile, err := New(server.Client()).GetProfile(context.Background(), session)
 			if err != nil || profile.Username != "legacy" || logins != 1 || (haveRefresh && refreshes != 1) {
 				t.Fatalf("profile=%+v login=%d refresh=%d err=%v", profile, logins, refreshes, err)
 			}
@@ -183,7 +190,10 @@ func TestPasswordTOTPAndTurnstileSolution(t *testing.T) {
 	}))
 	defer server.Close()
 	ctx := provider.ContextWithChallenge(context.Background(), provider.ChallengeSolution{Token: "solved-token"})
-	_, err := New(server.Client()).GetProfile(ctx, testSession(server.URL, provider.Credentials{"auth_mode": []byte("password"), "email": []byte("user@example.test"), "password": []byte("secret"), "totp_code": []byte("123456")}))
+	session := testSession(server.URL, provider.Credentials{"username": []byte("user@example.test"), "password": []byte("secret")})
+	session.Account.AuthMode = "password"
+	session.TOTPCode = "123456"
+	_, err := New(server.Client()).GetProfile(ctx, session)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,12 +252,13 @@ func TestAPIcheckinCustomPathAndDuplicate(t *testing.T) {
 	}))
 	defer server.Close()
 	p := New(server.Client())
-	session := testSession(server.URL, provider.Credentials{"access_token": []byte("token"), "checkin_path": []byte("/custom/checkin")})
+	session := testSession(server.URL, provider.Credentials{"access_token": []byte("token")})
+	session.Account.Config.CheckIn.APIPath = "/custom/checkin"
 	result, err := p.CheckIn(context.Background(), session)
 	if err != nil || !result.Succeeded || result.Reward != "0.125" {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
-	delete(session.Credentials, "last_checkin_date")
+	session.Runtime.LastCheckInDate = ""
 	result, err = p.CheckIn(context.Background(), session)
 	if err != nil || !result.Succeeded || posts != 1 || !strings.Contains(result.Message, "already") {
 		t.Fatalf("duplicate=%+v %v", result, err)
@@ -312,7 +323,9 @@ func TestLoginAndBrowserActionVerifyAllowance(t *testing.T) {
 					}
 				}))
 				defer server.Close()
-				session := testSession(server.URL, provider.Credentials{"access_token": []byte("old"), "auth_mode": []byte("password"), "checkin_mode": []byte(mode), "email": []byte("user@example.test"), "password": []byte("secret")})
+				session := testSession(server.URL, provider.Credentials{"access_token": []byte("old"), "username": []byte("user@example.test"), "password": []byte("secret")})
+				session.Account.AuthMode = "password"
+				session.Account.CheckInMode = mode
 				p := New(server.Client())
 				ctx := context.Background()
 				if mode == "browser_action" {

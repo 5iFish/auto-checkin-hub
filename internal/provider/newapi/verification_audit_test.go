@@ -50,9 +50,9 @@ func TestP0_1_ErrorClassificationAndSecondaryAlreadyVerify(t *testing.T) {
 				p := New(server.Client())
 				session := testSession(server.URL, provider.Credentials{
 					"access_token": []byte("tok"),
-					"user_id":      []byte("5"),
-					"checkin_mode": []byte("api"),
 				})
+				session.Account.Config.UserID = "5"
+				session.Account.CheckInMode = "api"
 				res, err := p.CheckIn(context.Background(), session)
 				if err == nil || res.Succeeded || res.Outcome == provider.CheckInOutcomeAlreadyCheckedIn {
 					t.Fatalf("expected failure for %s, got res=%+v err=%v", tc.name, res, err)
@@ -85,9 +85,9 @@ func TestP0_1_ErrorClassificationAndSecondaryAlreadyVerify(t *testing.T) {
 				p := New(server.Client())
 				session := testSession(server.URL, provider.Credentials{
 					"access_token": []byte("tok"),
-					"user_id":      []byte("5"),
-					"checkin_mode": []byte("api"),
 				})
+				session.Account.Config.UserID = "5"
+				session.Account.CheckInMode = "api"
 				res, err := p.CheckIn(context.Background(), session)
 				if getCalls != 2 {
 					t.Fatalf("expected 2 GET /api/user/checkin calls (pre-check + verify), got %d", getCalls)
@@ -124,7 +124,8 @@ func TestNewAPICheckInStatusMessagesDescribeCurrentState(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	session := testSession(server.URL, provider.Credentials{"user_id": []byte("5"), "access_token": []byte("token")})
+	session := testSession(server.URL, provider.Credentials{"access_token": []byte("token")})
+	session.Account.Config.UserID = "5"
 	res, err := New(server.Client()).CheckIn(context.Background(), session)
 	if err != nil || !res.Succeeded || res.Outcome != provider.CheckInOutcomeAlreadyCheckedIn || posts != 1 || res.Reward != "" {
 		t.Fatalf("expected confirmed duplicate after POST: result=%+v posts=%d err=%v", res, posts, err)
@@ -163,7 +164,8 @@ func TestNewAPICheckInStatusRejectsContradictoryData(t *testing.T) {
 					fmt.Fprint(w, envelopeJSON(data))
 				}))
 				defer server.Close()
-				session := testSession(server.URL, provider.Credentials{"user_id": []byte("5"), "access_token": []byte("token")})
+				session := testSession(server.URL, provider.Credentials{"access_token": []byte("token")})
+				session.Account.Config.UserID = "5"
 				res, err := New(server.Client()).CheckIn(context.Background(), session)
 				if err == nil || res.Succeeded || res.Outcome == provider.CheckInOutcomeAlreadyCheckedIn || res.Reward != "" || gets != failOnGET || posts != failOnGET-1 {
 					t.Fatalf("contradictory status: result=%+v gets=%d posts=%d err=%v", res, gets, posts, err)
@@ -320,16 +322,16 @@ func TestP0_4_LoginModeInvariants(t *testing.T) {
 			defer server.Close()
 
 			creds := provider.Credentials{
-				"auth_mode":    []byte("password"),
-				"checkin_mode": []byte("login"),
-				"username":     []byte("alice"),
-				"password":     []byte("pw"),
-			}
-			if tc.hasBaseline {
-				creds["access_token"] = []byte("old")
-				creds["user_id"] = []byte("9")
+				"username": []byte("alice"),
+				"password": []byte("pw"),
 			}
 			session := testSession(server.URL, creds)
+			session.Account.AuthMode = "password"
+			session.Account.CheckInMode = "login"
+			if tc.hasBaseline {
+				creds["access_token"] = []byte("old")
+				session.Account.Config.UserID = "9"
+			}
 			session.Account.Timezone = "Asia/Shanghai"
 
 			res, err := New(server.Client()).CheckIn(context.Background(), session)
@@ -363,7 +365,8 @@ func TestNewAPIAlreadyMessageWithPositiveQuotaIsVerifiedAsPriorCredit(t *testing
 				fmt.Fprintf(w, `{"success":true,"data":{"enabled":true,"stats":{"checked_in_today":%t}}}`, gets >= 2)
 			}))
 			defer server.Close()
-			s := testSession(server.URL, provider.Credentials{"user_id": []byte("5"), "access_token": []byte("token")})
+			s := testSession(server.URL, provider.Credentials{"access_token": []byte("token")})
+			s.Account.Config.UserID = "5"
 			res, err := New(server.Client()).CheckIn(context.Background(), s)
 			if err != nil || !res.Succeeded || res.Outcome != provider.CheckInOutcomeAlreadyCheckedIn || res.Reward != "" || gets != 2 {
 				t.Fatalf("duplicate positive quota must be verified, not credited: %+v gets=%d err=%v", res, gets, err)
@@ -407,7 +410,7 @@ func TestP0_4_And_P2_3_DailyCheckInLogMillisecondTimestampAndAmount(t *testing.T
 
 	_, s := oauthBrowserSession(server.URL)
 	s.Account.Timezone = "Asia/Shanghai"
-	s.Credentials["user_id"] = []byte("4")
+	s.Account.Config.UserID = "4"
 	// Use json.Marshal(oauthSession{...}) so field names match the struct tags (including expires).
 	encodedSession, err := json.Marshal(oauthSession{
 		AccountID: s.Account.ID,
@@ -421,7 +424,7 @@ func TestP0_4_And_P2_3_DailyCheckInLogMillisecondTimestampAndAmount(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Credentials["oauth_session"] = encodedSession
+	s.Runtime.OAuthSession = encodedSession
 
 	res, err := New(server.Client()).CheckIn(context.Background(), s)
 	if err != nil {
@@ -493,7 +496,9 @@ func TestP2_1_QuotaPerUnitFallbackWithoutHardcodedMillion(t *testing.T) {
 	defer server.Close()
 
 	p := New(server.Client())
-	session := testSession(server.URL, provider.Credentials{"access_token": []byte("tok"), "user_id": []byte("42"), "checkin_mode": []byte("api")})
+	session := testSession(server.URL, provider.Credentials{"access_token": []byte("tok")})
+	session.Account.Config.UserID = "42"
+	session.Account.CheckInMode = "api"
 	profile, err := p.GetProfile(context.Background(), session)
 	if err != nil {
 		t.Fatal(err)
@@ -537,7 +542,8 @@ func TestP2_3_FetchLogsRejectsUnfilteredTypeZeroAndOutOfWindow(t *testing.T) {
 			defer server.Close()
 
 			p := New(server.Client())
-			session := testSession(server.URL, provider.Credentials{"access_token": []byte("tok"), "user_id": []byte("1")})
+			session := testSession(server.URL, provider.Credentials{"access_token": []byte("tok")})
+			session.Account.Config.UserID = "1"
 			_, _, err := p.fetchLogs(context.Background(), session, "1", 2, now.Add(-time.Hour), now, 5)
 			if err == nil {
 				t.Fatalf("expected fetchLogs to reject %s", tc.name)
@@ -573,7 +579,8 @@ func TestNewAPIDuplicateVerificationPreservesRetryAndChallenge(t *testing.T) {
 				}
 			}))
 			defer server.Close()
-			s := testSession(server.URL, provider.Credentials{"user_id": []byte("5"), "access_token": []byte("token")})
+			s := testSession(server.URL, provider.Credentials{"access_token": []byte("token")})
+			s.Account.Config.UserID = "5"
 			res, err := New(server.Client()).CheckIn(context.Background(), s)
 			var retry interface{ RetryAfterDuration() time.Duration }
 			if res.Succeeded || gets != 2 || !errors.As(err, &retry) || retry.RetryAfterDuration() != 180*time.Second || errors.Is(err, provider.ErrChallengeRequired) != (status == http.StatusForbidden) {

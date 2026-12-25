@@ -118,10 +118,6 @@ func (c *Client) request(ctx context.Context, base, method, path, token string, 
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
-	} else if strings.Contains(path, "/api/user/") {
-		if pat := credentialFromContext(ctx, "pat"); pat != "" {
-			req.Header.Set("Authorization", "Bearer "+pat)
-		}
 	}
 	if userID != "" {
 		req.Header.Set("New-Api-User", userID)

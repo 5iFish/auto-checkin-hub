@@ -348,8 +348,6 @@ func (s *Service) collectAccountUsageSummary(ctx context.Context, acc storage.Ac
 		return provider.SiteUsageSummary{}, err
 	}
 	credentials := provider.Credentials(snapshot.Values)
-	credentials["auth_mode"] = []byte(acc.AuthMode)
-	credentials["checkin_mode"] = []byte(acc.CheckInMode)
 	defer func() {
 		if flushErr := snapshot.Flush(accountCtx); flushErr != nil && resultErr == nil {
 			result = provider.SiteUsageSummary{}
@@ -359,13 +357,18 @@ func (s *Service) collectAccountUsageSummary(ctx context.Context, acc storage.Ac
 
 	session := provider.Session{
 		Account: provider.SiteAccount{
-			ID:       acc.ID,
-			Name:     acc.Name,
-			SiteType: provider.SiteType(acc.SiteType),
-			BaseURL:  acc.BaseURL,
-			Timezone: acc.Timezone,
+			ID:          acc.ID,
+			Name:        acc.Name,
+			SiteType:    provider.SiteType(acc.SiteType),
+			BaseURL:     acc.BaseURL,
+			Timezone:    acc.Timezone,
+			AuthMode:    acc.AuthMode,
+			CheckInMode: acc.CheckInMode,
+			Config:      acc.Config,
 		},
-		Credentials: credentials,
+		Credentials:     credentials,
+		Runtime:         &snapshot.Runtime,
+		BrowserBaseline: &provider.BrowserActionBaseline{},
 	}
 	if refresher, ok := p.(provider.Refresher); ok && len(credentials["refresh_cookie"]) > 0 && len(credentials["access_token"]) == 0 {
 		updated, refreshErr := refresher.Refresh(accountCtx, session)
@@ -373,7 +376,9 @@ func (s *Service) collectAccountUsageSummary(ctx context.Context, acc storage.Ac
 			return provider.SiteUsageSummary{}, refreshErr
 		}
 		for name, value := range updated {
-			credentials[name] = append([]byte(nil), value...)
+			if storage.IsSecretKey(name) {
+				credentials[name] = append([]byte(nil), value...)
+			}
 		}
 	}
 

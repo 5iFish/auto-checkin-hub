@@ -175,7 +175,7 @@ func TestOptedInChallengeUsesVisionAndReturnsSession(t *testing.T) {
 		return llm.Decision{Action: llm.ActionClick, X: 100, Y: 100}, "deepseek", nil
 	}}
 	access := baseAccess(id, "waf")
-	access.CredentialValues = map[string][]byte{"challenge_auto_verify": []byte("true")}
+	access.AutoVerify = true
 	s := makeSolver(t, factory, vision, store, access, func(o *Options) { o.MaxSteps = 3 })
 	result, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{AccountID: id, Type: provider.ChallengeWAF, URL: "https://site.test/"})
 	if err != nil {
@@ -201,7 +201,7 @@ func TestOptedInChallengeFallsBackToManualWhenUnresolved(t *testing.T) {
 		return llm.Decision{Action: llm.ActionWait, WaitMS: 10}, "deepseek", nil
 	}}
 	access := baseAccess(id, "turnstile")
-	access.CredentialValues = map[string][]byte{"challenge_auto_verify": []byte("true")}
+	access.AutoVerify = true
 	s := makeSolver(t, factory, vision, store, access, func(o *Options) { o.MaxSteps = 2 })
 	_, err := s.Solve(context.Background(), provider.ChallengeRequest{AccountID: id, Type: provider.ChallengeTurnstile, URL: "https://site.test/"})
 	if !errors.Is(err, provider.ErrManualVerificationRequired) {
@@ -247,7 +247,7 @@ func TestOptedInLoginDefersLocalLoginUntilChallengeCleared(t *testing.T) {
 		return llm.Decision{Action: llm.ActionClick, X: 10, Y: 10}, "deepseek", nil
 	}}
 	access := baseAccess(id, "browser_action")
-	access.CredentialValues = map[string][]byte{"challenge_auto_verify": []byte("true")}
+	access.AutoVerify = true
 	access.Logins = []Login{{Input: browser.LoginInput{Origin: "https://site.test", Username: "u", Password: "p"}}}
 	s := makeSolver(t, factory, vision, store, access, func(o *Options) { o.MaxSteps = 4 })
 	// 本用例只验证先后顺序：挑战先交给视觉模型，解除后才提交本地登录。
@@ -273,7 +273,7 @@ func TestOptedInLoginNeverSubmitsWhileChallengeActive(t *testing.T) {
 		return llm.Decision{Action: llm.ActionWait, WaitMS: 10}, "deepseek", nil
 	}}
 	access := baseAccess(id, "browser_action")
-	access.CredentialValues = map[string][]byte{"challenge_auto_verify": []byte("true")}
+	access.AutoVerify = true
 	access.Logins = []Login{{Input: browser.LoginInput{Origin: "https://site.test", Username: "u", Password: "p"}}}
 	s := makeSolver(t, factory, vision, store, access, func(o *Options) { o.MaxSteps = 3 })
 	if _, err := s.Solve(context.Background(), provider.ChallengeRequest{AccountID: id, Type: provider.ChallengeWAF, URL: "https://site.test/console"}); err == nil {
@@ -336,7 +336,7 @@ func TestOptedInLoginDefersWhenSubmitLocked(t *testing.T) {
 		return llm.Decision{Action: llm.ActionClick, X: 10, Y: 10}, "deepseek", nil
 	}}
 	access := baseAccess(id, "browser_action")
-	access.CredentialValues = map[string][]byte{"challenge_auto_verify": []byte("true")}
+	access.AutoVerify = true
 	access.Logins = []Login{{Input: browser.LoginInput{Origin: "https://site.test", Username: "u", Password: "p"}}}
 	s := makeSolver(t, factory, vision, store, access, func(o *Options) { o.MaxSteps = 3 })
 	_, _ = s.Solve(context.Background(), provider.ChallengeRequest{AccountID: id, Type: provider.ChallengeWAF, URL: "https://site.test/console"})

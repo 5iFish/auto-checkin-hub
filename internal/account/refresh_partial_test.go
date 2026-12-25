@@ -10,6 +10,7 @@ import (
 
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 	"github.com/5iFish/auto-checkin-hub/internal/provider/newapi"
+	"github.com/5iFish/auto-checkin-hub/internal/storage"
 )
 
 func TestP1_5_RefreshPreservesCachedStatsAndModelsOnPartialFailure(t *testing.T) {
@@ -50,10 +51,11 @@ func TestP1_5_RefreshPreservesCachedStatsAndModelsOnPartialFailure(t *testing.T)
 	service := NewService(store, registry, nil, nil)
 
 	view, err := service.Create(ctx, Input{
-		Name:        "partial-refresh",
-		SiteType:    provider.SiteNewAPI,
-		BaseURL:     server.URL,
-		Credentials: map[string]string{"pat": "tok", "user_id": "7"},
+		Name:     "partial-refresh",
+		SiteType: provider.SiteNewAPI,
+		BaseURL:  server.URL,
+		Config:   &storage.AccountConfig{UserID: "7"},
+		Secrets:  map[string]string{"pat": "tok"},
 	})
 	if err != nil {
 		t.Fatal(err)

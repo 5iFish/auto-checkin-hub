@@ -17,16 +17,20 @@ import (
 // OAuthEndpoints 仅用于显式配置可信 IdP 或本地协议测试，绝不信任站点提供的 Cookie 目标域。
 type OAuthEndpoint struct{ AuthorizeURL string }
 
-func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (provider.Credentials, error) {
-	channel := strings.ToLower(credentialsValue(session, "oauth_provider"))
+func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (provider.Credentials, int64, error) {
+	channel := strings.ToLower(strings.TrimSpace(session.Account.Config.OAuthProvider))
 	if channel != "github" && channel != "linuxdo" {
-		return nil, errors.New("OAuth provider must be github or linuxdo")
+		return nil, 0, errors.New("OAuth provider must be github or linuxdo")
 	}
 	callbackPath := "/api/v1/auth/oauth/" + channel + "/callback"
 	solutionContext := ctx
 	ctx = siteChallengeContext(ctx, session)
-	if solution, ok := provider.ChallengeFromContext(solutionContext); ok && solution.Code != "" && credentialsValue(session, "oauth_state") != "" {
-		return p.oauthCallback(ctx, session, channel, callbackPath, solution.Code, credentialsValue(session, "oauth_state"))
+	savedState := ""
+	if session.Runtime != nil {
+		savedState = session.Runtime.OAuthState
+	}
+	if solution, ok := provider.ChallengeFromContext(solutionContext); ok && solution.Code != "" && savedState != "" {
+		return p.oauthCallback(ctx, session, channel, callbackPath, solution.Code, savedState)
 	}
 	body := map[string]string{}
 	addChallengeToken(ctx, body)
@@ -39,7 +43,7 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 		saveSiteOAuthCookies(session, response)
 	}
 	if isChallengeError(err) {
-		return nil, err
+		return nil, 0, err
 	}
 	authorizeURL, state := "", ""
 	if response != nil && response.StatusCode/100 == 3 {
@@ -47,33 +51,35 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 			authorizeURL = location.String()
 		}
 	} else if err != nil {
-		return nil, err
+		return nil, 0, err
 	} else {
 		wire := decodeMap(data)
 		authorizeURL = valueString(lookup(wire, "authorize_url", "authorization_url", "auth_url", "url", "redirect_url"))
 		state = valueString(lookup(wire, "state", "oauth_state", "flow_token"))
 	}
 	if authorizeURL == "" {
-		return nil, oauthChallenge(session, channel, session.Account.BaseURL+path, state, callbackPath)
+		return nil, 0, oauthChallenge(session, channel, session.Account.BaseURL+path, state, callbackPath)
 	}
 	target, parseErr := url.Parse(authorizeURL)
 	if parseErr != nil {
-		return nil, errors.New("invalid OAuth authorization URL")
+		return nil, 0, errors.New("invalid OAuth authorization URL")
 	}
 	if state == "" {
 		state = target.Query().Get("state")
 	}
 	if state == "" {
-		return nil, oauthChallenge(session, channel, session.Account.BaseURL+path, "", callbackPath)
+		return nil, 0, oauthChallenge(session, channel, session.Account.BaseURL+path, "", callbackPath)
 	}
-	session.Credentials["oauth_state"] = []byte(state)
+	if session.Runtime != nil {
+		session.Runtime.OAuthState = state
+	}
 	trusted, parseErr := url.Parse(p.oauthEndpoint(channel))
 	if parseErr != nil || !sameOrigin(target, trusted) || target.User != nil {
-		return nil, oauthChallenge(session, channel, session.Account.BaseURL+path, state, callbackPath)
+		return nil, 0, oauthChallenge(session, channel, session.Account.BaseURL+path, state, callbackPath)
 	}
 	cookie := credentialsValue(session, "oauth_cookie")
 	if cookie == "" {
-		return nil, oauthChallenge(session, channel, target.String(), state, callbackPath)
+		return nil, 0, oauthChallenge(session, channel, target.String(), state, callbackPath)
 	}
 	jar, _ := cookiejar.New(nil)
 	initialCookies := (&http.Request{Header: http.Header{"Cookie": []string{cookie}}}).Cookies()
@@ -81,7 +87,11 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 		ck.Path = "/"
 	}
 	jar.SetCookies(trusted, initialCookies)
-	if origin, parseErr := url.Parse(credentialsValue(session, "challenge_origin")); parseErr == nil && sameOrigin(origin, trusted) {
+	challengeOrigin := ""
+	if session.Runtime != nil {
+		challengeOrigin = session.Runtime.ChallengeOrigin
+	}
+	if origin, parseErr := url.Parse(challengeOrigin); parseErr == nil && sameOrigin(origin, trusted) {
 		if solution, ok := provider.ChallengeFromContext(solutionContext); ok {
 			// 兼容未提供带域 Cookie 的旧 Solver；OAuth code 模式的 Cookies 属于目标站。
 			if len(solution.CookieJar) == 0 && solution.Code == "" {
@@ -119,12 +129,12 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 	for hop := 0; hop < 6; hop++ {
 		req, requestErr := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 		if requestErr != nil {
-			return nil, errors.New("invalid OAuth redirect")
+			return nil, 0, errors.New("invalid OAuth redirect")
 		}
 		req.Header.Set("Accept", "text/html,application/json")
 		req.Header.Set("User-Agent", "AutoCheckinHub/3.0")
 		// 仅给挑战所属的 IdP 应用求解结果，不跨域转发站点的会话 Cookie。
-		if origin, parseErr := url.Parse(credentialsValue(session, "challenge_origin")); parseErr == nil && sameOrigin(origin, trusted) {
+		if origin, parseErr := url.Parse(challengeOrigin); parseErr == nil && sameOrigin(origin, trusted) {
 			if solution, ok := provider.ChallengeFromContext(solutionContext); ok {
 				solution.Cookies = nil
 				provider.ApplyChallengeHeaders(provider.ContextWithChallenge(ctx, solution), req.Header)
@@ -133,14 +143,14 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 		response, requestErr = client.Do(req)
 		if requestErr != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, 0, ctx.Err()
 			}
-			return nil, errors.New("OAuth provider request failed")
+			return nil, 0, errors.New("OAuth provider request failed")
 		}
 		page, readErr := io.ReadAll(io.LimitReader(response.Body, responseLimit+1))
 		_ = response.Body.Close()
 		if readErr != nil || len(page) > responseLimit {
-			return nil, errors.New("invalid OAuth provider response")
+			return nil, 0, errors.New("invalid OAuth provider response")
 		}
 		if isChallengeResponse(response, page) {
 			challenge := oauthChallenge(session, channel, target.String(), state, callbackPath)
@@ -148,48 +158,51 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (pr
 			if challenge.Challenge.Type == provider.ChallengeUnknown {
 				challenge.Challenge.Type = provider.ChallengeWAF
 			}
-			return nil, challenge
+			return nil, 0, challenge
 		}
 		if response.StatusCode/100 != 3 {
-			return nil, oauthChallenge(session, channel, target.String(), state, callbackPath)
+			return nil, 0, oauthChallenge(session, channel, target.String(), state, callbackPath)
 		}
 		next, locationErr := response.Location()
 		if locationErr != nil {
-			return nil, oauthChallenge(session, channel, target.String(), state, callbackPath)
+			return nil, 0, oauthChallenge(session, channel, target.String(), state, callbackPath)
 		}
 		base, _ := url.Parse(session.Account.BaseURL)
 		if sameOrigin(next, base) {
 			if next.Query().Get("state") != state || next.Query().Get("code") == "" {
-				return nil, oauthChallenge(session, channel, session.Account.BaseURL+callbackPath, state, callbackPath)
+				return nil, 0, oauthChallenge(session, channel, session.Account.BaseURL+callbackPath, state, callbackPath)
 			}
 			return p.oauthCallback(ctx, session, channel, callbackPath, next.Query().Get("code"), state)
 		}
 		if !sameOrigin(next, trusted) || next.User != nil {
-			return nil, oauthChallenge(session, channel, target.String(), state, callbackPath)
+			return nil, 0, oauthChallenge(session, channel, target.String(), state, callbackPath)
 		}
 		target = next
 	}
-	return nil, oauthChallenge(session, channel, target.String(), state, callbackPath)
+	return nil, 0, oauthChallenge(session, channel, target.String(), state, callbackPath)
 }
 
-func (p *Provider) oauthCallback(ctx context.Context, session provider.Session, channel, path, code, state string) (provider.Credentials, error) {
+func (p *Provider) oauthCallback(ctx context.Context, session provider.Session, channel, path, code, state string) (provider.Credentials, int64, error) {
 	if code == "" || state == "" {
-		return nil, errors.New("OAuth callback requires code and state")
+		return nil, 0, errors.New("OAuth callback requires code and state")
 	}
-	if solution, ok := provider.ChallengeFromContext(ctx); ok {
+	if solution, ok := provider.ChallengeFromContext(ctx); ok && session.Runtime != nil {
 		base, _ := url.Parse(session.Account.BaseURL)
 		for _, item := range solution.CookieJar {
 			if challengeCookieMatches(item, base) {
-				session.Credentials["oauth_site_cookie"] = []byte(mergeOAuthCookieHeader(credentialsValue(session, "oauth_site_cookie"), item.Name, item.Value))
+				session.Runtime.OAuthSiteCookie = mergeOAuthCookieHeader(session.Runtime.OAuthSiteCookie, item.Name, item.Value)
 			}
 		}
 		for name, value := range solution.Cookies {
 			if name != "" && value != "" {
-				session.Credentials["oauth_site_cookie"] = []byte(mergeOAuthCookieHeader(credentialsValue(session, "oauth_site_cookie"), name, value))
+				session.Runtime.OAuthSiteCookie = mergeOAuthCookieHeader(session.Runtime.OAuthSiteCookie, name, value)
 			}
 		}
 	}
-	cookie := credentialsValue(session, "oauth_site_cookie")
+	cookie := ""
+	if session.Runtime != nil {
+		cookie = session.Runtime.OAuthSiteCookie
+	}
 	query := url.Values{"code": []string{code}, "state": []string{state}}
 	data, response, err := p.client.request(ctx, session.Account.BaseURL, http.MethodGet, path+"?"+query.Encode(), "", cookie, nil)
 	if err != nil && unsupportedStatus(statusCode(err, response)) {
@@ -199,7 +212,7 @@ func (p *Provider) oauthCallback(ctx context.Context, session provider.Session, 
 		saveSiteOAuthCookies(session, response)
 	}
 	if isChallengeError(err) {
-		return nil, err
+		return nil, 0, err
 	}
 	if response != nil && response.StatusCode/100 == 3 {
 		location, parseErr := response.Location()
@@ -208,31 +221,36 @@ func (p *Provider) oauthCallback(ctx context.Context, session provider.Session, 
 			fragment, _ := url.ParseQuery(location.Fragment)
 			if fragment.Get("access_token") != "" {
 				raw, _ := json.Marshal(map[string]string{"access_token": fragment.Get("access_token"), "refresh_token": fragment.Get("refresh_token"), "expires_in": fragment.Get("expires_in")})
-				bundle, bundleErr := sessionBundle(raw, response)
-				if bundleErr == nil {
-					session.Credentials["oauth_state"] = nil
+				bundle, expiresAt, bundleErr := sessionBundle(raw, response)
+				if bundleErr == nil && session.Runtime != nil {
+					session.Runtime.OAuthState = ""
 				}
-				return bundle, bundleErr
+				return bundle, expiresAt, bundleErr
 			}
 			location.Fragment, location.RawQuery = "", ""
-			return nil, oauthChallenge(session, channel, location.String(), state, path)
+			return nil, 0, oauthChallenge(session, channel, location.String(), state, path)
 		}
-		return nil, oauthChallenge(session, channel, session.Account.BaseURL+path, state, path)
+		return nil, 0, oauthChallenge(session, channel, session.Account.BaseURL+path, state, path)
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	bundle, err := sessionBundle(data, response)
+	bundle, expiresAt, err := sessionBundle(data, response)
 	if err != nil {
-		return nil, oauthChallenge(session, channel, session.Account.BaseURL+path, state, path)
+		return nil, 0, oauthChallenge(session, channel, session.Account.BaseURL+path, state, path)
 	}
-	session.Credentials["oauth_state"] = nil
-	return bundle, nil
+	if session.Runtime != nil {
+		session.Runtime.OAuthState = ""
+	}
+	return bundle, expiresAt, nil
 }
 
 func saveSiteOAuthCookies(session provider.Session, response *http.Response) {
+	if session.Runtime == nil {
+		return
+	}
 	cookies := map[string]string{}
-	stored := (&http.Request{Header: http.Header{"Cookie": []string{credentialsValue(session, "oauth_site_cookie")}}}).Cookies()
+	stored := (&http.Request{Header: http.Header{"Cookie": []string{session.Runtime.OAuthSiteCookie}}}).Cookies()
 	for _, ck := range stored {
 		cookies[ck.Name] = ck.Value
 	}
@@ -247,14 +265,14 @@ func saveSiteOAuthCookies(session provider.Session, response *http.Response) {
 	for name, value := range cookies {
 		parts = append(parts, name+"="+value)
 	}
-	session.Credentials["oauth_site_cookie"] = []byte(strings.Join(parts, "; "))
+	session.Runtime.OAuthSiteCookie = strings.Join(parts, "; ")
 }
 
 func oauthChallenge(session provider.Session, channel, target, state, callbackPath string) *ChallengeError {
 	challenge := newChallenge(target, provider.ChallengeOAuth, nil, "OAuth authorization requires browser confirmation")
 	challenge.Challenge.Metadata = map[string]string{"action": "oauth", "provider": channel, "base_url": session.Account.BaseURL, "state": state, "callback_url": strings.TrimRight(session.Account.BaseURL, "/") + callbackPath}
-	if parsed, err := url.Parse(target); err == nil {
-		session.Credentials["challenge_origin"] = []byte(parsed.Scheme + "://" + parsed.Host)
+	if parsed, err := url.Parse(target); err == nil && session.Runtime != nil {
+		session.Runtime.ChallengeOrigin = parsed.Scheme + "://" + parsed.Host
 	}
 	return challenge
 }
@@ -268,9 +286,10 @@ func (p *Provider) oauthEndpoint(channel string) string {
 	}
 	return "https://github.com/login/oauth/authorize"
 }
+
 func siteChallengeContext(ctx context.Context, session provider.Session) context.Context {
-	if origin := credentialsValue(session, "challenge_origin"); origin != "" {
-		challengeURL, _ := url.Parse(origin)
+	if session.Runtime != nil && session.Runtime.ChallengeOrigin != "" {
+		challengeURL, _ := url.Parse(session.Runtime.ChallengeOrigin)
 		siteURL, _ := url.Parse(session.Account.BaseURL)
 		if !sameOrigin(challengeURL, siteURL) {
 			return provider.ContextWithChallenge(ctx, provider.ChallengeSolution{})
@@ -305,13 +324,4 @@ func mergeOAuthCookieHeader(raw, name, value string) string {
 		parts = append(parts, key+"="+item)
 	}
 	return strings.Join(parts, "; ")
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if value != "" {
-			return value
-		}
-	}
-	return ""
 }
