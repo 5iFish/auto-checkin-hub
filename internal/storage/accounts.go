@@ -14,27 +14,28 @@ import (
 var ErrAccountNotFound = errors.New("account not found")
 
 type Account struct {
-	ID                   int64      `json:"id"`
-	Name                 string     `json:"name"`
-	SiteType             string     `json:"site_type"`
-	BaseURL              string     `json:"base_url"`
-	Enabled              bool       `json:"enabled"`
-	AuthMode             string     `json:"auth_mode"`
-	CheckInMode          string     `json:"checkin_mode"`
-	CheckInAt            string     `json:"checkin_at"`
-	JitterMinutes        int        `json:"jitter_minutes"`
-	Timezone             string     `json:"timezone"`
-	ProxyID              int64      `json:"proxy_id,omitempty"`
-	ProxyName            string     `json:"proxy_name,omitempty"`
-	Status               string     `json:"status"`
-	LastError            string     `json:"last_error,omitempty"`
-	LastCheckInAt        *time.Time `json:"last_checkin_at,omitempty"`
-	LastAttemptAt        *time.Time `json:"last_attempt_at,omitempty"`
-	LastSuccessStartedAt *time.Time `json:"-"`
-	LastAttemptPlannedAt *time.Time `json:"-"`
-	PlannedAt            *time.Time `json:"planned_at,omitempty"`
-	CreatedAt            time.Time  `json:"created_at"`
-	UpdatedAt            time.Time  `json:"updated_at"`
+	ID                   int64         `json:"id"`
+	Name                 string        `json:"name"`
+	SiteType             string        `json:"site_type"`
+	BaseURL              string        `json:"base_url"`
+	Enabled              bool          `json:"enabled"`
+	AuthMode             string        `json:"auth_mode"`
+	CheckInMode          string        `json:"checkin_mode"`
+	CheckInAt            string        `json:"checkin_at"`
+	JitterMinutes        int           `json:"jitter_minutes"`
+	Timezone             string        `json:"timezone"`
+	ProxyID              int64         `json:"proxy_id,omitempty"`
+	ProxyName            string        `json:"proxy_name,omitempty"`
+	Config               AccountConfig `json:"config"`
+	Status               string        `json:"status"`
+	LastError            string        `json:"last_error,omitempty"`
+	LastCheckInAt        *time.Time    `json:"last_checkin_at,omitempty"`
+	LastAttemptAt        *time.Time    `json:"last_attempt_at,omitempty"`
+	LastSuccessStartedAt *time.Time    `json:"-"`
+	LastAttemptPlannedAt *time.Time    `json:"-"`
+	PlannedAt            *time.Time    `json:"planned_at,omitempty"`
+	CreatedAt            time.Time     `json:"created_at"`
+	UpdatedAt            time.Time     `json:"updated_at"`
 }
 
 type AccountInput struct {
@@ -48,6 +49,7 @@ type AccountInput struct {
 	JitterMinutes int
 	Timezone      string
 	ProxyID       int64
+	Config        AccountConfig
 }
 
 func proxyIDValue(id int64) any {
@@ -64,8 +66,12 @@ func (s *Store) CreateAccount(ctx context.Context, name, siteType, baseURL strin
 
 func (s *Store) CreateAccountWithOptions(ctx context.Context, in AccountInput) (int64, error) {
 	def := config.Default().Schedule
-	result, err := s.db.ExecContext(ctx, `INSERT INTO accounts(name,site_type,base_url,enabled,auth_mode,checkin_mode,checkin_at,jitter_minutes,timezone,proxy_id)
-		VALUES(?,?,?,?,?,?,?,?,?,?)`, in.Name, in.SiteType, in.BaseURL, in.Enabled, defaultValue(in.AuthMode, "token"), defaultValue(in.CheckInMode, "api"), defaultValue(in.CheckInAt, def.CheckInAt), in.JitterMinutes, defaultValue(in.Timezone, def.Timezone), proxyIDValue(in.ProxyID))
+	cfgJSON, err := json.Marshal(in.Config.Normalize())
+	if err != nil {
+		return 0, fmt.Errorf("encode account config: %w", err)
+	}
+	result, err := s.db.ExecContext(ctx, `INSERT INTO accounts(name,site_type,base_url,enabled,auth_mode,checkin_mode,checkin_at,jitter_minutes,timezone,proxy_id,config_json)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?)`, in.Name, in.SiteType, in.BaseURL, in.Enabled, defaultValue(in.AuthMode, "token"), defaultValue(in.CheckInMode, "api"), defaultValue(in.CheckInAt, def.CheckInAt), in.JitterMinutes, defaultValue(in.Timezone, def.Timezone), proxyIDValue(in.ProxyID), string(cfgJSON))
 	if err != nil {
 		return 0, fmt.Errorf("create account: %w", err)
 	}
@@ -73,7 +79,11 @@ func (s *Store) CreateAccountWithOptions(ctx context.Context, in AccountInput) (
 }
 
 func (s *Store) UpdateAccount(ctx context.Context, id int64, in AccountInput) error {
-	result, err := s.db.ExecContext(ctx, `UPDATE accounts SET name=?,site_type=?,base_url=?,enabled=?,auth_mode=?,checkin_mode=?,checkin_at=?,jitter_minutes=?,timezone=?,proxy_id=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`, in.Name, in.SiteType, in.BaseURL, in.Enabled, in.AuthMode, in.CheckInMode, in.CheckInAt, in.JitterMinutes, in.Timezone, proxyIDValue(in.ProxyID), id)
+	cfgJSON, err := json.Marshal(in.Config.Normalize())
+	if err != nil {
+		return fmt.Errorf("encode account config: %w", err)
+	}
+	result, err := s.db.ExecContext(ctx, `UPDATE accounts SET name=?,site_type=?,base_url=?,enabled=?,auth_mode=?,checkin_mode=?,checkin_at=?,jitter_minutes=?,timezone=?,proxy_id=?,config_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=?`, in.Name, in.SiteType, in.BaseURL, in.Enabled, in.AuthMode, in.CheckInMode, in.CheckInAt, in.JitterMinutes, in.Timezone, proxyIDValue(in.ProxyID), string(cfgJSON), id)
 	if err != nil {
 		return fmt.Errorf("update account: %w", err)
 	}
@@ -102,7 +112,7 @@ func (s *Store) DeleteAccount(ctx context.Context, id int64) error {
 	return nil
 }
 
-const accountSelect = `SELECT a.id,a.name,a.site_type,a.base_url,a.enabled,a.auth_mode,a.checkin_mode,a.checkin_at,a.jitter_minutes,a.timezone,a.status,a.last_error,a.last_checkin_at,a.last_attempt_at,a.last_attempt_planned_at,a.last_success_started_at,a.planned_at,a.proxy_id,COALESCE(p.name,''),a.created_at,a.updated_at FROM accounts a LEFT JOIN proxies p ON p.id=a.proxy_id`
+const accountSelect = `SELECT a.id,a.name,a.site_type,a.base_url,a.enabled,a.auth_mode,a.checkin_mode,a.checkin_at,a.jitter_minutes,a.timezone,COALESCE(a.config_json,'{}'),a.status,a.last_error,a.last_checkin_at,a.last_attempt_at,a.last_attempt_planned_at,a.last_success_started_at,a.planned_at,a.proxy_id,COALESCE(p.name,''),a.created_at,a.updated_at FROM accounts a LEFT JOIN proxies p ON p.id=a.proxy_id`
 
 func (s *Store) GetAccount(ctx context.Context, id int64) (Account, error) {
 	return scanAccount(s.db.QueryRowContext(ctx, accountSelect+` WHERE a.id=?`, id))
@@ -133,10 +143,11 @@ type rowScanner interface{ Scan(...any) error }
 func scanAccount(row rowScanner) (Account, error) {
 	var a Account
 	var enabled int
+	var rawConfig string
 	var last, lastAttempt, lastAttemptPlanned, successStart, planned sql.NullString
 	var proxyID sql.NullInt64
 	var created, updated string
-	err := row.Scan(&a.ID, &a.Name, &a.SiteType, &a.BaseURL, &enabled, &a.AuthMode, &a.CheckInMode, &a.CheckInAt, &a.JitterMinutes, &a.Timezone, &a.Status, &a.LastError, &last, &lastAttempt, &lastAttemptPlanned, &successStart, &planned, &proxyID, &a.ProxyName, &created, &updated)
+	err := row.Scan(&a.ID, &a.Name, &a.SiteType, &a.BaseURL, &enabled, &a.AuthMode, &a.CheckInMode, &a.CheckInAt, &a.JitterMinutes, &a.Timezone, &rawConfig, &a.Status, &a.LastError, &last, &lastAttempt, &lastAttemptPlanned, &successStart, &planned, &proxyID, &a.ProxyName, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Account{}, ErrAccountNotFound
 	}
@@ -144,6 +155,12 @@ func scanAccount(row rowScanner) (Account, error) {
 		return Account{}, fmt.Errorf("read account: %w", err)
 	}
 	a.Enabled = enabled != 0
+	if rawConfig != "" && rawConfig != "{}" {
+		if err := json.Unmarshal([]byte(rawConfig), &a.Config); err != nil {
+			return Account{}, fmt.Errorf("decode account config: %w", err)
+		}
+		a.Config = a.Config.Normalize()
+	}
 	if proxyID.Valid {
 		a.ProxyID = proxyID.Int64
 	}

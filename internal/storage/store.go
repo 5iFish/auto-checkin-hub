@@ -15,7 +15,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 6
+const schemaVersion = 7
 
 var ErrVersionConflict = errors.New("stale credential version")
 
@@ -67,6 +67,10 @@ func Open(dataDir string, vault *Vault) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := store.MigrateLegacyAccountData(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return store, nil
 }
 
@@ -93,6 +97,7 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		{version: 4, statements: schemaV4},
 		{version: 5, statements: schemaV5},
 		{version: 6, statements: schemaV6, apply: migrateLegacyBrowserFalseSuccess},
+		{version: 7, statements: schemaV7},
 	}
 	if len(migrations) == 0 || migrations[len(migrations)-1].version != schemaVersion {
 		return errors.New("schema migration list does not match schemaVersion")
@@ -186,6 +191,19 @@ var schemaV5 = []string{
 var schemaV6 = []string{
 	`ALTER TABLE accounts ADD COLUMN last_attempt_planned_at TEXT`,
 	`ALTER TABLE accounts ADD COLUMN last_success_started_at TEXT`,
+}
+
+// schemaV7 introduces structured plaintext account configuration (accounts.config_json)
+// and the encrypted account_runtime_states table so secrets, non-secret configuration,
+// and dynamic runtime session state are cleanly separated.
+var schemaV7 = []string{
+	`ALTER TABLE accounts ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'`,
+	`CREATE TABLE IF NOT EXISTS account_runtime_states (
+		account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+		ciphertext BLOB NOT NULL,
+		version INTEGER NOT NULL DEFAULT 1 CHECK(version > 0),
+		updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`,
 }
 
 // migrateLegacyBrowserFalseSuccess repairs only the exact legacy Sub2API

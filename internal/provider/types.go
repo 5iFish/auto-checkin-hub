@@ -3,6 +3,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -72,6 +73,159 @@ const (
 	SiteTypeSub2API          = SiteSub2API
 )
 
+// DefaultCheckInPagePath returns the canonical default browser_action page path
+// for a given site type.
+func DefaultCheckInPagePath(site SiteType) string {
+	if site == SiteSub2API {
+		return "/dashboard"
+	}
+	return "/console"
+}
+
+// CheckInConfig holds non-secret check-in routing paths for an account.
+type CheckInConfig struct {
+	APIPath  string `json:"api_path,omitempty"`
+	PagePath string `json:"page_path,omitempty"`
+}
+
+// VerificationConfig holds non-secret browser verification and challenge selectors.
+type VerificationConfig struct {
+	AutoVerify               bool   `json:"auto_verify,omitempty"`
+	ResponseURL              string `json:"response_url,omitempty"`
+	ResponseSuccessKey       string `json:"response_success_key,omitempty"`
+	SuccessSelector          string `json:"success_selector,omitempty"`
+	AlreadySelector          string `json:"already_selector,omitempty"`
+	ChallengeSelector        string `json:"challenge_selector,omitempty"`
+	ChallengeSuccessSelector string `json:"challenge_success_selector,omitempty"`
+	ChallengeTokenSelector   string `json:"challenge_token_selector,omitempty"`
+}
+
+// BrowserSPAConfig holds non-secret browser storage key names for SPA session injection.
+type BrowserSPAConfig struct {
+	LocalTokenKey   string `json:"local_token_key,omitempty"`
+	SessionTokenKey string `json:"session_token_key,omitempty"`
+	UserIDKey       string `json:"user_id_key,omitempty"`
+	UserJSONKey     string `json:"user_json_key,omitempty"`
+}
+
+// LoginSelectorsConfig holds optional custom CSS selectors for local browser login forms.
+type LoginSelectorsConfig struct {
+	Username string `json:"username,omitempty"`
+	Password string `json:"password,omitempty"`
+	OTP      string `json:"otp,omitempty"`
+	Submit   string `json:"submit,omitempty"`
+}
+
+// AccountConfig holds all non-secret structured per-account configuration stored
+// in plaintext JSON (accounts.config_json).
+type AccountConfig struct {
+	UserID         string               `json:"user_id,omitempty"`
+	OAuthProvider  string               `json:"oauth_provider,omitempty"`
+	CheckIn        CheckInConfig        `json:"checkin"`
+	Verification   VerificationConfig   `json:"verification"`
+	BrowserSPA     BrowserSPAConfig     `json:"browser_spa"`
+	LoginSelectors LoginSelectorsConfig `json:"login_selectors"`
+}
+
+// Normalize trims whitespace and canonicalizes case on all string fields.
+func (c AccountConfig) Normalize() AccountConfig {
+	c.UserID = strings.TrimSpace(c.UserID)
+	c.OAuthProvider = strings.ToLower(strings.TrimSpace(c.OAuthProvider))
+	c.CheckIn.APIPath = strings.TrimSpace(c.CheckIn.APIPath)
+	c.CheckIn.PagePath = strings.TrimSpace(c.CheckIn.PagePath)
+	c.Verification.ResponseURL = strings.TrimSpace(c.Verification.ResponseURL)
+	c.Verification.ResponseSuccessKey = strings.TrimSpace(c.Verification.ResponseSuccessKey)
+	c.Verification.SuccessSelector = strings.TrimSpace(c.Verification.SuccessSelector)
+	c.Verification.AlreadySelector = strings.TrimSpace(c.Verification.AlreadySelector)
+	c.Verification.ChallengeSelector = strings.TrimSpace(c.Verification.ChallengeSelector)
+	c.Verification.ChallengeSuccessSelector = strings.TrimSpace(c.Verification.ChallengeSuccessSelector)
+	c.Verification.ChallengeTokenSelector = strings.TrimSpace(c.Verification.ChallengeTokenSelector)
+	c.BrowserSPA.LocalTokenKey = strings.TrimSpace(c.BrowserSPA.LocalTokenKey)
+	c.BrowserSPA.SessionTokenKey = strings.TrimSpace(c.BrowserSPA.SessionTokenKey)
+	c.BrowserSPA.UserIDKey = strings.TrimSpace(c.BrowserSPA.UserIDKey)
+	c.BrowserSPA.UserJSONKey = strings.TrimSpace(c.BrowserSPA.UserJSONKey)
+	c.LoginSelectors.Username = strings.TrimSpace(c.LoginSelectors.Username)
+	c.LoginSelectors.Password = strings.TrimSpace(c.LoginSelectors.Password)
+	c.LoginSelectors.OTP = strings.TrimSpace(c.LoginSelectors.OTP)
+	c.LoginSelectors.Submit = strings.TrimSpace(c.LoginSelectors.Submit)
+	return c
+}
+
+// AccountRuntimeState holds encrypted runtime session & cache state stored in
+// account_runtime_states, cleanly decoupled from user secrets and config.
+type AccountRuntimeState struct {
+	OAuthSession    json.RawMessage   `json:"oauth_session,omitempty"`
+	OAuthState      string            `json:"oauth_state,omitempty"`
+	OAuthSiteCookie string            `json:"oauth_site_cookie,omitempty"`
+	BrowserCookies  []ChallengeCookie `json:"browser_cookies,omitempty"`
+	ResidentState   json.RawMessage   `json:"resident_state,omitempty"`
+	UpstreamUserID  string            `json:"upstream_user_id,omitempty"`
+	AccessExpiresAt int64             `json:"access_expires_at,omitempty"`
+	LastCheckInDate string            `json:"last_checkin_date,omitempty"`
+	LastCheckInPath string            `json:"last_checkin_path,omitempty"`
+	ChallengeOrigin string            `json:"challenge_origin,omitempty"`
+}
+
+// Clone returns a deep copy of the runtime state.
+func (s AccountRuntimeState) Clone() AccountRuntimeState {
+	out := s
+	if len(s.OAuthSession) > 0 {
+		out.OAuthSession = append(json.RawMessage(nil), s.OAuthSession...)
+	} else {
+		out.OAuthSession = nil
+	}
+	if len(s.ResidentState) > 0 {
+		out.ResidentState = append(json.RawMessage(nil), s.ResidentState...)
+	} else {
+		out.ResidentState = nil
+	}
+	if len(s.BrowserCookies) > 0 {
+		out.BrowserCookies = make([]ChallengeCookie, len(s.BrowserCookies))
+		copy(out.BrowserCookies, s.BrowserCookies)
+	} else {
+		out.BrowserCookies = nil
+	}
+	return out
+}
+
+// SensitiveValues returns sensitive runtime token/cookie values for error redaction.
+func (s *AccountRuntimeState) SensitiveValues() []string {
+	if s == nil {
+		return nil
+	}
+	var out []string
+	if s.OAuthSiteCookie != "" {
+		out = append(out, s.OAuthSiteCookie)
+	}
+	if s.OAuthState != "" {
+		out = append(out, s.OAuthState)
+	}
+	if len(s.OAuthSession) > 0 {
+		out = append(out, string(s.OAuthSession))
+		var parsed struct {
+			Cookie string `json:"Cookie"`
+		}
+		if json.Unmarshal(s.OAuthSession, &parsed) == nil && parsed.Cookie != "" {
+			out = append(out, parsed.Cookie)
+		}
+	}
+	for _, ck := range s.BrowserCookies {
+		if ck.Value != "" {
+			out = append(out, ck.Value)
+		}
+	}
+	return out
+}
+
+// BrowserActionBaseline holds ephemeral pre-action quota metrics for a single
+// browser_action execution. It lives strictly in memory and is never persisted.
+type BrowserActionBaseline struct {
+	Total       int64
+	QuotaBefore int64
+	CapturedAt  time.Time
+	Valid       bool
+}
+
 type SiteCapabilities struct {
 	CheckIn          bool     `json:"check_in"`
 	Usage            bool     `json:"usage"`
@@ -88,18 +242,45 @@ type SiteCapabilities struct {
 }
 
 type SiteAccount struct {
-	ID       int64    `json:"id,omitempty"`
-	Name     string   `json:"name"`
-	SiteType SiteType `json:"site_type"`
-	BaseURL  string   `json:"base_url"`
-	Timezone string   `json:"-"`
+	ID          int64         `json:"id,omitempty"`
+	Name        string        `json:"name"`
+	SiteType    SiteType      `json:"site_type"`
+	BaseURL     string        `json:"base_url"`
+	AuthMode    string        `json:"auth_mode,omitempty"`
+	CheckInMode string        `json:"checkin_mode,omitempty"`
+	Timezone    string        `json:"-"`
+	Config      AccountConfig `json:"config,omitempty"`
 }
 
 type Credentials map[string][]byte
 
 type Session struct {
-	Account     SiteAccount
-	Credentials Credentials
+	Account         SiteAccount
+	Credentials     Credentials
+	Runtime         *AccountRuntimeState
+	BrowserBaseline *BrowserActionBaseline
+	TOTPCode        string
+}
+
+// EnsureRuntime returns the session's runtime state pointer, allocating a new
+// in-memory state if nil.
+func (s *Session) EnsureRuntime() *AccountRuntimeState {
+	if s.Runtime == nil {
+		s.Runtime = &AccountRuntimeState{}
+	}
+	return s.Runtime
+}
+
+// EffectiveUserID returns the explicitly configured UserID if set, otherwise
+// falling back to the runtime-discovered UpstreamUserID.
+func (s Session) EffectiveUserID() string {
+	if id := strings.TrimSpace(s.Account.Config.UserID); id != "" {
+		return id
+	}
+	if s.Runtime != nil {
+		return strings.TrimSpace(s.Runtime.UpstreamUserID)
+	}
+	return ""
 }
 
 type AccountProfile struct {

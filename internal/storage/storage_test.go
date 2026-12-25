@@ -80,7 +80,7 @@ func TestMigrationsAreIdempotentAndEnableWALAndForeignKeys(t *testing.T) {
 	if err := migrate(ctx, store.db); err != nil {
 		t.Fatalf("second migration run failed: %v", err)
 	}
-	for _, table := range []string{"settings", "accounts", "credentials", "checkin_logs", "usage_cache", "llm_providers", "proxies", "notify_channels", "challenge_traces"} {
+	for _, table := range []string{"settings", "accounts", "credentials", "account_runtime_states", "checkin_logs", "usage_cache", "llm_providers", "proxies", "notify_channels", "challenge_traces"} {
 		var found int
 		if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&found); err != nil || found != 1 {
 			t.Errorf("table %s missing (found=%d, err=%v)", table, found, err)
@@ -104,23 +104,28 @@ func TestCredentialEncryptionAndVersionCAS(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := []byte("cookie=private")
-	version, err := store.PutCredential(ctx, accountID, "session", secret, 0)
+	version, err := store.PutCredential(ctx, accountID, "cookie", secret, 0)
 	if err != nil || version != 1 {
 		t.Fatalf("create credential: version=%d err=%v", version, err)
 	}
 	var raw []byte
-	if err := store.db.QueryRowContext(ctx, `SELECT ciphertext FROM credentials WHERE account_id=? AND name=?`, accountID, "session").Scan(&raw); err != nil {
+	if err := store.db.QueryRowContext(ctx, `SELECT ciphertext FROM credentials WHERE account_id=? AND name=?`, accountID, "cookie").Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
 	if bytes.Contains(raw, secret) {
 		t.Fatal("database contains plaintext credential")
 	}
-	record, err := store.GetCredential(ctx, accountID, "session")
+	record, err := store.GetCredential(ctx, accountID, "cookie")
 	if err != nil || record.Version != 1 || !bytes.Equal(record.Value, secret) {
 		t.Fatalf("read credential: record=%+v err=%v", record, err)
 	}
-	if _, err := store.PutCredential(ctx, accountID, "session", []byte("stale write"), 0); !errors.Is(err, ErrVersionConflict) {
+	if _, err := store.PutCredential(ctx, accountID, "cookie", []byte("stale write"), 0); !errors.Is(err, ErrVersionConflict) {
 		t.Fatalf("expected create CAS conflict, got %v", err)
+	}
+	for _, forbidden := range []string{"pat", "token", "email", "new_api_refresh", "totp_code", "checkin_page_path", "challenge_auto_verify", "browser_cookies", "browser_action_baseline", "auth_mode"} {
+		if _, err := store.PutCredential(ctx, accountID, forbidden, []byte("x"), 0); !errors.Is(err, ErrInvalidSecretKey) {
+			t.Fatalf("expected PutCredential(%q) to reject non-canonical key, got %v", forbidden, err)
+		}
 	}
 
 	var wg sync.WaitGroup
@@ -130,7 +135,7 @@ func TestCredentialEncryptionAndVersionCAS(t *testing.T) {
 		wg.Add(1)
 		go func(value string) {
 			defer wg.Done()
-			_, err := store.PutCredential(ctx, accountID, "session", []byte(value), 1)
+			_, err := store.PutCredential(ctx, accountID, "cookie", []byte(value), 1)
 			if err == nil {
 				mu.Lock()
 				wins++
@@ -144,7 +149,7 @@ func TestCredentialEncryptionAndVersionCAS(t *testing.T) {
 	if wins != 1 {
 		t.Fatalf("exactly one concurrent writer should win; got %d", wins)
 	}
-	updated, err := store.GetCredential(ctx, accountID, "session")
+	updated, err := store.GetCredential(ctx, accountID, "cookie")
 	if err != nil || updated.Version != 2 {
 		t.Fatalf("expected final version 2, got %+v err=%v", updated, err)
 	}
@@ -157,18 +162,18 @@ func TestCredentialCiphertextTamperingFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.PutCredential(ctx, accountID, "totp", []byte("secret"), 0); err != nil {
+	if _, err := store.PutCredential(ctx, accountID, "totp_secret", []byte("secret"), 0); err != nil {
 		t.Fatal(err)
 	}
 	var ciphertext []byte
-	if err := store.db.QueryRowContext(ctx, `SELECT ciphertext FROM credentials WHERE account_id=? AND name=?`, accountID, "totp").Scan(&ciphertext); err != nil {
+	if err := store.db.QueryRowContext(ctx, `SELECT ciphertext FROM credentials WHERE account_id=? AND name=?`, accountID, "totp_secret").Scan(&ciphertext); err != nil {
 		t.Fatal(err)
 	}
 	ciphertext[len(ciphertext)-1] ^= 0x80
-	if _, err := store.db.ExecContext(ctx, `UPDATE credentials SET ciphertext=? WHERE account_id=? AND name=?`, ciphertext, accountID, "totp"); err != nil {
+	if _, err := store.db.ExecContext(ctx, `UPDATE credentials SET ciphertext=? WHERE account_id=? AND name=?`, ciphertext, accountID, "totp_secret"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.GetCredential(ctx, accountID, "totp"); err == nil {
+	if _, err := store.GetCredential(ctx, accountID, "totp_secret"); err == nil {
 		t.Fatal("expected tampered credential to fail decryption")
 	}
 }

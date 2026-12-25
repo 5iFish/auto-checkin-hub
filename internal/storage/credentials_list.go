@@ -37,6 +37,11 @@ func (s *Store) ListCredentials(ctx context.Context, accountID int64) (map[strin
 }
 
 func (s *Store) PutCredentialsCAS(ctx context.Context, accountID int64, values map[string][]byte, expected map[string]uint64) error {
+	for name := range values {
+		if !IsSecretKey(name) {
+			return fmt.Errorf("%w: %s", ErrInvalidSecretKey, name)
+		}
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -46,6 +51,23 @@ func (s *Store) PutCredentialsCAS(ctx context.Context, accountID int64, values m
 		version, ok := expected[name]
 		if !ok {
 			return fmt.Errorf("missing expected credential version for %s", name)
+		}
+		if len(value) == 0 {
+			if version == 0 {
+				continue
+			}
+			result, err := tx.ExecContext(ctx, `DELETE FROM credentials WHERE account_id=? AND name=? AND version=?`, accountID, name, version)
+			if err != nil {
+				return err
+			}
+			affected, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected == 0 {
+				return ErrVersionConflict
+			}
+			continue
 		}
 		ciphertext, err := s.vault.Encrypt(value, []byte(fmt.Sprintf("account:%d:credential:%s", accountID, name)))
 		if err != nil {
@@ -75,6 +97,25 @@ func (s *Store) PutCredentialsCAS(ctx context.Context, accountID int64, values m
 		}
 	}
 	return tx.Commit()
+}
+
+func (s *Store) DeleteCredential(ctx context.Context, accountID int64, name string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM credentials WHERE account_id=? AND name=?`, accountID, name)
+	return err
+}
+
+func (s *Store) ListConfiguredSecrets(ctx context.Context, accountID int64) (map[string]bool, error) {
+	records, err := s.ListCredentials(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(records))
+	for name, record := range records {
+		if IsSecretKey(name) && len(record.Value) > 0 {
+			out[name] = true
+		}
+	}
+	return out, nil
 }
 
 func (s *Store) CredentialVersion(ctx context.Context, accountID int64, name string) (uint64, error) {

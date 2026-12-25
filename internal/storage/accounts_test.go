@@ -17,16 +17,16 @@ func TestAccountCRUDCheckInHistoryAndUsageCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := []byte("pat-secret")
-	version, err := store.PutCredential(ctx, id, "pat", secret, 0)
+	version, err := store.PutCredential(ctx, id, "access_token", secret, 0)
 	if err != nil || version != 1 {
 		t.Fatalf("write credential version=%d err=%v", version, err)
 	}
 	credentials, err := store.ListCredentials(ctx, id)
-	if err != nil || !bytes.Equal(credentials["pat"].Value, secret) {
+	if err != nil || !bytes.Equal(credentials["access_token"].Value, secret) {
 		t.Fatalf("read credentials=%+v err=%v", credentials, err)
 	}
 	var raw []byte
-	if err := store.db.QueryRowContext(ctx, `SELECT ciphertext FROM credentials WHERE account_id=? AND name='pat'`, id).Scan(&raw); err != nil {
+	if err := store.db.QueryRowContext(ctx, `SELECT ciphertext FROM credentials WHERE account_id=? AND name='access_token'`, id).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
 	if bytes.Contains(raw, secret) {
@@ -82,10 +82,10 @@ func TestCredentialCASBatchIsAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.PutCredentialsCAS(ctx, id, map[string][]byte{"a": []byte("one"), "b": []byte("two")}, map[string]uint64{"a": 0, "b": 0}); err != nil {
+	if err := store.PutCredentialsCAS(ctx, id, map[string][]byte{"access_token": []byte("one"), "refresh_token": []byte("two")}, map[string]uint64{"access_token": 0, "refresh_token": 0}); err != nil {
 		t.Fatal(err)
 	}
-	err = store.PutCredentialsCAS(ctx, id, map[string][]byte{"a": []byte("changed"), "b": []byte("stale")}, map[string]uint64{"a": 1, "b": 0})
+	err = store.PutCredentialsCAS(ctx, id, map[string][]byte{"access_token": []byte("changed"), "refresh_token": []byte("stale")}, map[string]uint64{"access_token": 1, "refresh_token": 0})
 	if !errors.Is(err, ErrVersionConflict) {
 		t.Fatalf("expected stale CAS error, got %v", err)
 	}
@@ -93,7 +93,7 @@ func TestCredentialCASBatchIsAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(values["a"].Value) != "one" || string(values["b"].Value) != "two" {
+	if string(values["access_token"].Value) != "one" || string(values["refresh_token"].Value) != "two" {
 		encoded, _ := json.Marshal(values)
 		t.Fatalf("failed transaction was not atomic: %s", encoded)
 	}

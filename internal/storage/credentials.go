@@ -18,9 +18,13 @@ type Credential struct {
 	UpdatedAt time.Time
 }
 
-// PutCredential encrypts a credential and atomically updates it only at expectedVersion.
-// Use expectedVersion=0 to create a credential that does not already exist.
+// PutCredential encrypts a canonical auth secret and atomically updates it only
+// at expectedVersion. Use expectedVersion=0 to create a secret that does not
+// already exist. Non-secret config and runtime state keys are rejected.
 func (s *Store) PutCredential(ctx context.Context, accountID int64, name string, value []byte, expectedVersion uint64) (uint64, error) {
+	if !IsSecretKey(name) {
+		return 0, fmt.Errorf("%w: %s", ErrInvalidSecretKey, name)
+	}
 	associatedData := []byte(fmt.Sprintf("account:%d:credential:%s", accountID, name))
 	ciphertext, err := s.vault.Encrypt(value, associatedData)
 	if err != nil {
