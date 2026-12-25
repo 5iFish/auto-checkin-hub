@@ -90,17 +90,26 @@ func TestUsageSummaryAPIEndpointsAuthCacheAndRefresh(t *testing.T) {
 	}
 	_ = json.Unmarshal(loginRes.Body.Bytes(), &login)
 	scheduleBefore := doRequest(handler, http.MethodGet, "/api/v1/settings", login.Token, nil)
-	if res := doRequest(handler, http.MethodGet, "/api/v1/preferences", login.Token, nil); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"retain_redacted_screenshots":false`) {
-		t.Fatalf("preferences should default to screenshots disabled: %d %s", res.Code, res.Body.String())
+	if res := doRequest(handler, http.MethodGet, "/api/v1/preferences", login.Token, nil); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"auto_refresh_seconds":0`) || strings.Contains(res.Body.String(), `"retain_redacted_screenshots"`) {
+		t.Fatalf("preferences should contain only auto_refresh_seconds: %d %s", res.Code, res.Body.String())
+	}
+	if res := doRequest(handler, http.MethodGet, "/api/v1/evidence-preferences", login.Token, nil); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"retain_redacted_screenshots":false`) {
+		t.Fatalf("evidence preferences should default to screenshots disabled: %d %s", res.Code, res.Body.String())
 	}
 	for _, seconds := range []int{0, 900, 1800, 3600, 7200} {
-		preferences := []byte(fmt.Sprintf(`{"retain_redacted_screenshots":true,"auto_refresh_seconds":%d}`, seconds))
+		preferences := []byte(fmt.Sprintf(`{"auto_refresh_seconds":%d}`, seconds))
 		if res := doRequest(handler, http.MethodPut, "/api/v1/preferences", login.Token, preferences); res.Code != http.StatusOK {
 			t.Fatalf("save preferences at %d seconds failed: %d %s", seconds, res.Code, res.Body.String())
 		}
 	}
-	if res := doRequest(handler, http.MethodGet, "/api/v1/preferences", login.Token, nil); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"auto_refresh_seconds":7200`) || !strings.Contains(res.Body.String(), `"retain_redacted_screenshots":true`) {
+	if res := doRequest(handler, http.MethodPut, "/api/v1/evidence-preferences", login.Token, []byte(`{"retain_redacted_screenshots":true}`)); res.Code != http.StatusOK {
+		t.Fatalf("save evidence preferences failed: %d %s", res.Code, res.Body.String())
+	}
+	if res := doRequest(handler, http.MethodGet, "/api/v1/preferences", login.Token, nil); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"auto_refresh_seconds":7200`) {
 		t.Fatalf("preferences did not persist: %d %s", res.Code, res.Body.String())
+	}
+	if res := doRequest(handler, http.MethodGet, "/api/v1/evidence-preferences", login.Token, nil); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `"retain_redacted_screenshots":true`) {
+		t.Fatalf("evidence preferences did not persist: %d %s", res.Code, res.Body.String())
 	}
 	if after := doRequest(handler, http.MethodGet, "/api/v1/settings", login.Token, nil); after.Code != http.StatusOK || scheduleBefore.Code != http.StatusOK || after.Body.String() != scheduleBefore.Body.String() {
 		t.Fatalf("dashboard preferences overwrote schedule settings: before=%s after=%s", scheduleBefore.Body.String(), after.Body.String())

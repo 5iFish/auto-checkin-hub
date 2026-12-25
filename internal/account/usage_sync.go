@@ -13,7 +13,6 @@ import (
 
 const (
 	dashboardPreferencesSetting = "dashboard_preferences"
-	syncControlInterval         = time.Second
 	syncFailureLogInterval      = 5 * time.Minute
 )
 
@@ -22,7 +21,7 @@ type scheduledSyncPreferences struct {
 }
 
 func (s *Service) RunScheduledSync(ctx context.Context) {
-	runScheduledSyncLoop(ctx, syncControlInterval, s.scheduledSyncInterval, s.SyncScheduledData)
+	runScheduledSyncLoop(ctx, s.syncNotify, s.scheduledSyncInterval, s.SyncScheduledData)
 }
 
 func (s *Service) scheduledSyncInterval(ctx context.Context) (time.Duration, error) {
@@ -45,10 +44,7 @@ func (s *Service) scheduledSyncInterval(ctx context.Context) (time.Duration, err
 	}
 }
 
-func runScheduledSyncLoop(ctx context.Context, controlInterval time.Duration, readInterval func(context.Context) (time.Duration, error), cycle func(context.Context, time.Duration) error) {
-	if controlInterval <= 0 {
-		controlInterval = syncControlInterval
-	}
+func runScheduledSyncLoop(ctx context.Context, notifyCh <-chan struct{}, readInterval func(context.Context) (time.Duration, error), cycle func(context.Context, time.Duration) error) {
 	interval, err := readInterval(ctx)
 	if err != nil {
 		log.Printf("read scheduled usage sync interval: %v", err)
@@ -58,8 +54,6 @@ func runScheduledSyncLoop(ctx context.Context, controlInterval time.Duration, re
 		nextRun = time.Now()
 	}
 
-	controlTicker := time.NewTicker(controlInterval)
-	defer controlTicker.Stop()
 	timer := time.NewTimer(time.Hour)
 	if !timer.Stop() {
 		<-timer.C
@@ -103,7 +97,11 @@ func runScheduledSyncLoop(ctx context.Context, controlInterval time.Duration, re
 				<-cycleDone
 			}
 			return
-		case <-controlTicker.C:
+		case _, ok := <-notifyCh:
+			if !ok {
+				notifyCh = nil
+				continue
+			}
 			updatedInterval, readErr := readInterval(ctx)
 			if readErr != nil {
 				if lastReadError.IsZero() || time.Since(lastReadError) >= syncFailureLogInterval {

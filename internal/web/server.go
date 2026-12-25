@@ -46,21 +46,30 @@ type updateScheduleRequest struct {
 	ApplyToAllAccounts bool   `json:"apply_to_all_accounts,omitempty"`
 }
 type Server struct {
-	config          config.Config
-	store           *storage.Store
-	auth            *auth.Authenticator
-	providers       map[provider.SiteType]provider.SiteProvider
-	accounts        *account.Service
-	notifications   *notify.Engine
-	browserSessions browserSessionManager
-	takeoverMu      sync.Mutex
-	takeoverTickets map[string]takeoverTicket
-	version         string
-	diagMu          sync.Mutex
-	diagProbeMu     sync.Mutex
-	diagCached      agentbrowser.Diagnostic
-	diagCachedBin   string
-	diagCachedAt    time.Time
+	config                      config.Config
+	store                       *storage.Store
+	auth                        *auth.Authenticator
+	providers                   map[provider.SiteType]provider.SiteProvider
+	accounts                    *account.Service
+	notifications               *notify.Engine
+	browserSessions             browserSessionManager
+	onEvidencePreferencesChange func(bool)
+	takeoverMu                  sync.Mutex
+	takeoverTickets             map[string]takeoverTicket
+	version                     string
+	diagMu                      sync.Mutex
+	diagProbeMu                 sync.Mutex
+	diagCached                  agentbrowser.Diagnostic
+	diagCachedBin               string
+	diagCachedAt                time.Time
+}
+
+type ServerOption func(*Server)
+
+func WithEvidencePreferencesCallback(fn func(bool)) ServerOption {
+	return func(s *Server) {
+		s.onEvidencePreferencesChange = fn
+	}
 }
 
 type browserSessionManager interface {
@@ -79,25 +88,37 @@ func New(cfg config.Config, store *storage.Store, authenticator *auth.Authentica
 	return NewWithAccounts(cfg, store, authenticator, providers, nil)
 }
 func NewWithAccounts(cfg config.Config, store *storage.Store, authenticator *auth.Authenticator, providers []provider.SiteProvider, accounts *account.Service, notifications ...*notify.Engine) http.Handler {
-	return newWithBrowserSessions(cfg, store, authenticator, providers, accounts, nil, notifications...)
+	return newWithBrowserSessions(cfg, store, authenticator, providers, accounts, nil, firstNotifier(notifications...))
 }
 
 func NewWithBrowserSessions(cfg config.Config, store *storage.Store, authenticator *auth.Authenticator, providers []provider.SiteProvider, accounts *account.Service, browserManager browserSessionManager, notifications ...*notify.Engine) http.Handler {
-	return newWithBrowserSessions(cfg, store, authenticator, providers, accounts, browserManager, notifications...)
+	return NewWithOptions(cfg, store, authenticator, providers, accounts, browserManager, firstNotifier(notifications...))
 }
 
-func newWithBrowserSessions(cfg config.Config, store *storage.Store, authenticator *auth.Authenticator, providers []provider.SiteProvider, accounts *account.Service, browserManager browserSessionManager, notifications ...*notify.Engine) http.Handler {
+func firstNotifier(notifications ...*notify.Engine) *notify.Engine {
+	if len(notifications) > 0 {
+		return notifications[0]
+	}
+	return nil
+}
+
+func NewWithOptions(cfg config.Config, store *storage.Store, authenticator *auth.Authenticator, providers []provider.SiteProvider, accounts *account.Service, browserManager browserSessionManager, notifier *notify.Engine, opts ...ServerOption) http.Handler {
+	return newWithBrowserSessions(cfg, store, authenticator, providers, accounts, browserManager, notifier, opts...)
+}
+
+func newWithBrowserSessions(cfg config.Config, store *storage.Store, authenticator *auth.Authenticator, providers []provider.SiteProvider, accounts *account.Service, browserManager browserSessionManager, notifier *notify.Engine, opts ...ServerOption) http.Handler {
 	registered := make(map[provider.SiteType]provider.SiteProvider, len(providers))
 	for _, p := range providers {
 		if p != nil {
 			registered[p.Type()] = p
 		}
 	}
-	var notifier *notify.Engine
-	if len(notifications) > 0 {
-		notifier = notifications[0]
-	}
 	s := &Server{config: cfg, store: store, auth: authenticator, providers: registered, accounts: accounts, notifications: notifier, browserSessions: browserManager, takeoverTickets: map[string]takeoverTicket{}, version: Version}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/health", s.health)
 	mux.HandleFunc("POST /api/v1/auth/login", s.login)
@@ -105,6 +126,8 @@ func newWithBrowserSessions(cfg config.Config, store *storage.Store, authenticat
 	mux.Handle("PUT /api/v1/settings", s.requireAuth(http.HandlerFunc(s.putSettings)))
 	mux.Handle("GET /api/v1/preferences", s.requireAuth(http.HandlerFunc(s.getPreferences)))
 	mux.Handle("PUT /api/v1/preferences", s.requireAuth(http.HandlerFunc(s.putPreferences)))
+	mux.Handle("GET /api/v1/evidence-preferences", s.requireAuth(http.HandlerFunc(s.getEvidencePreferences)))
+	mux.Handle("PUT /api/v1/evidence-preferences", s.requireAuth(http.HandlerFunc(s.putEvidencePreferences)))
 	mux.Handle("GET /api/v1/system/info", s.requireAuth(http.HandlerFunc(s.systemInfo)))
 	mux.Handle("GET /api/v1/browser/sessions", s.requireAuth(http.HandlerFunc(s.browserSessionStatus)))
 	mux.Handle("DELETE /api/v1/browser/sessions/{id}", s.requireAuth(http.HandlerFunc(s.resetBrowserSession)))
@@ -312,23 +335,24 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, settings)
 }
 
-const preferencesKey = "dashboard_preferences"
+const (
+	preferencesKey         = storage.DashboardPreferencesSettingKey
+	evidencePreferencesKey = storage.EvidencePreferencesSettingKey
+)
 
-type dashboardPreferences struct {
-	RetainRedactedScreenshots bool `json:"retain_redacted_screenshots"`
-	AutoRefreshSeconds        int  `json:"auto_refresh_seconds"`
-}
+type dashboardPreferences = storage.DashboardPreferences
+type evidencePreferences = storage.EvidencePreferences
 
 func (s *Server) screenshotsEnabled(ctx context.Context) bool {
-	p := dashboardPreferences{RetainRedactedScreenshots: s.config.Evidence.SaveScreenshots}
+	p := evidencePreferences{RetainRedactedScreenshots: s.config.Evidence.SaveScreenshots}
 	if s.store != nil {
-		if exists, err := s.store.GetSetting(ctx, preferencesKey, &p); err == nil && exists {
+		if exists, err := s.store.GetSetting(ctx, evidencePreferencesKey, &p); err == nil && exists {
 			return p.RetainRedactedScreenshots
 		}
 	}
 	return p.RetainRedactedScreenshots
 }
-func (p dashboardPreferences) validate() bool {
+func validateDashboardPreferences(p dashboardPreferences) bool {
 	switch p.AutoRefreshSeconds {
 	case 0, 900, 1800, 3600, 7200:
 		return true
@@ -337,7 +361,7 @@ func (p dashboardPreferences) validate() bool {
 	}
 }
 func (s *Server) getPreferences(w http.ResponseWriter, r *http.Request) {
-	p := dashboardPreferences{RetainRedactedScreenshots: s.config.Evidence.SaveScreenshots}
+	var p dashboardPreferences
 	if s.store != nil {
 		if _, err := s.store.GetSetting(r.Context(), preferencesKey, &p); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to read preferences")
@@ -348,7 +372,7 @@ func (s *Server) getPreferences(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) putPreferences(w http.ResponseWriter, r *http.Request) {
 	var p dashboardPreferences
-	if err := decodeJSON(w, r, &p); err != nil || !p.validate() {
+	if err := decodeJSON(w, r, &p); err != nil || !validateDashboardPreferences(p) {
 		writeError(w, http.StatusBadRequest, "invalid preferences")
 		return
 	}
@@ -359,6 +383,38 @@ func (s *Server) putPreferences(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.SetSetting(r.Context(), preferencesKey, p); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to save preferences")
 		return
+	}
+	if s.accounts != nil {
+		s.accounts.NotifySyncIntervalChanged()
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+func (s *Server) getEvidencePreferences(w http.ResponseWriter, r *http.Request) {
+	p := evidencePreferences{RetainRedactedScreenshots: s.config.Evidence.SaveScreenshots}
+	if s.store != nil {
+		if _, err := s.store.GetSetting(r.Context(), evidencePreferencesKey, &p); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to read evidence preferences")
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+func (s *Server) putEvidencePreferences(w http.ResponseWriter, r *http.Request) {
+	var p evidencePreferences
+	if err := decodeJSON(w, r, &p); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid evidence preferences")
+		return
+	}
+	if s.store == nil {
+		writeError(w, http.StatusServiceUnavailable, "storage is not configured")
+		return
+	}
+	if err := s.store.SetSetting(r.Context(), evidencePreferencesKey, p); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to save evidence preferences")
+		return
+	}
+	if s.onEvidencePreferencesChange != nil {
+		s.onEvidencePreferencesChange(p.RetainRedactedScreenshots)
 	}
 	writeJSON(w, http.StatusOK, p)
 }

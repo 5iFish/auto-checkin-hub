@@ -151,6 +151,10 @@ func run(configPath string) error {
 			log.Printf("close persistent browsers: %v", err)
 		}
 	}()
+	retainScreenshots, err := resolveEffectiveEvidenceScreenshots(context.Background(), store, cfg.Evidence.SaveScreenshots)
+	if err != nil {
+		return err
+	}
 	challengeSolver, err := solver.New(solver.Options{
 		Browser:                     browserManager,
 		Vision:                      vision,
@@ -158,7 +162,7 @@ func run(configPath string) error {
 		Resolve:                     solver.StoreResolver(store),
 		Persist:                     solver.StorePersister(store),
 		Timeout:                     cfg.Solver.Timeout,
-		SaveScreenshots:             cfg.Evidence.SaveScreenshots,
+		SaveScreenshots:             retainScreenshots,
 		ChallengeTraceRetentionDays: cfg.Evidence.ChallengeTraceRetentionDays,
 		ChallengeTraceMaxRows:       cfg.Evidence.ChallengeTraceMaxRows,
 	})
@@ -205,7 +209,7 @@ func run(configPath string) error {
 	accounts.SetChallengeSolver(challengeSolver)
 	server := &http.Server{
 		Addr:              cfg.Server.Addr,
-		Handler:           web.NewWithBrowserSessions(cfg, store, authenticator, registry.All(), accounts, browserManager, notifications),
+		Handler:           web.NewWithOptions(cfg, store, authenticator, registry.All(), accounts, browserManager, notifications, web.WithEvidencePreferencesCallback(challengeSolver.SetSaveScreenshots)),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
@@ -270,6 +274,21 @@ func run(configPath string) error {
 		log.Printf("HTTP server stopped gracefully")
 		return nil
 	}
+}
+
+func resolveEffectiveEvidenceScreenshots(ctx context.Context, store *storage.Store, fallback bool) (bool, error) {
+	if store == nil {
+		return fallback, nil
+	}
+	var saved storage.EvidencePreferences
+	found, err := store.GetSetting(ctx, storage.EvidencePreferencesSettingKey, &saved)
+	if err != nil {
+		return false, fmt.Errorf("load saved evidence preferences: %w", err)
+	}
+	if !found {
+		return fallback, nil
+	}
+	return saved.RetainRedactedScreenshots, nil
 }
 
 func resolveEffectiveSchedule(ctx context.Context, store *storage.Store, fallback config.ScheduleConfig) (config.ScheduleConfig, error) {

@@ -73,6 +73,10 @@
         <p class="lead">签到批次完成后推送汇总与奖励，重试耗尽推送异常告警。Webhook 地址和自定义 Header 均加密保存。</p>
         <p class="form-message" id="notify-message" role="status"></p><div id="notify-list" class="accounts-list"></div>
       </section>
+      <section id="evidence-panel" class="settings-section card">
+        <div class="section-heading"><div><p class="eyebrow">AUDIT &amp; EVIDENCE</p><h2>审计与证据</h2></div></div>
+        <div class="audit-setting"><p class="lead">记录步骤动作、模型、坐标、耗时和验证结果。不保存模型自由文本。</p><label class="switch-row"><input id="retain-audit-screenshots" type="checkbox"><span>保留脱敏截图</span></label><span id="audit-setting-status" role="status" aria-live="polite">读取实际设置中…</span></div>
+      </section>
     </section>
 
     <section id="accounts-panel" class="accounts-section tab-panel" aria-labelledby="accounts-title">
@@ -112,7 +116,7 @@
       <div class="section-heading"><div><p class="eyebrow">BROWSER EVIDENCE</p><h2>过程浏览器截图</h2></div></div>
       <p class="lead">按账号、运行轮次和步骤查看已采集的脱敏截图。展开步骤卡片可查看截图，点击图片可放大。截图仅通过已登录接口读取。</p>
       <form id="traces-filter" class="filter-row"><label class="field"><span>账号 ID（留空显示全部）</span><input name="account_id" type="number" min="1"></label><button class="button button-primary" type="submit">查询最近 100 步</button></form>
-      <div class="audit-setting"><p class="lead">记录步骤动作、模型、坐标、耗时和验证结果。不保存模型自由文本。</p><label class="switch-row"><input id="retain-audit-screenshots" type="checkbox"><span>保留脱敏截图</span></label><span id="audit-setting-status" role="status" aria-live="polite">读取实际设置中…</span></div>
+      <p class="lead">记录步骤动作、模型、坐标、耗时和验证结果，不保存模型自由文本。脱敏截图保留开关位于「系统设置 → 审计与证据」。</p>
       <p id="traces-message" class="form-message" role="status"></p><div id="traces-list" class="accounts-list"></div>
       <dialog id="trace-image-dialog" class="image-viewer"><button class="button button-quiet" type="button" data-close-image>关闭</button><img alt="放大的脱敏过程截图"></dialog>
     </section>

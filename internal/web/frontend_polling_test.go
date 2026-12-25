@@ -230,8 +230,10 @@ async function runScenario(name, fetchHandler, options = {}) {
     },
     window: null,
     fetch: (path, opts) => path === "/api/v1/preferences"
-      ? (() => { if (opts?.method === "PUT") options.preferencePuts = (options.preferencePuts || 0) + 1; return { ok: true, status: 200, json: async () => ({ retain_redacted_screenshots: false, auto_refresh_seconds: options.autoRefreshSeconds || 0 }) }; })()
-      : fetchHandler(path, opts, { timers, ctx }),
+      ? (() => { if (opts?.method === "PUT") options.preferencePuts = (options.preferencePuts || 0) + 1; return { ok: true, status: 200, json: async () => ({ auto_refresh_seconds: options.autoRefreshSeconds || 0 }) }; })()
+      : path === "/api/v1/evidence-preferences"
+        ? (() => { if (opts?.method === "PUT") options.evidencePreferencePuts = (options.evidencePreferencePuts || 0) + 1; return { ok: true, status: 200, json: async () => ({ retain_redacted_screenshots: Boolean(options.retainRedactedScreenshots) }) }; })()
+        : fetchHandler(path, opts, { timers, ctx }),
   };
   ctx.window = {
     innerWidth: 1280,

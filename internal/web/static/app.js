@@ -1609,13 +1609,13 @@
     const epoch = authEpoch;
     const token = sessionToken();
     try {
-      const [settings, system, preferences] = await Promise.all([api("/api/v1/settings"), api("/api/v1/system/info"), api("/api/v1/preferences")]);
+      const [settings, system, preferences, evidencePreferences] = await Promise.all([api("/api/v1/settings"), api("/api/v1/system/info"), api("/api/v1/preferences"), api("/api/v1/evidence-preferences")]);
       if (epoch !== authEpoch || token !== sessionToken()) return;
       schedule = settings;
       refreshIntervalSeconds = applyRefreshIntervalControl(Number(preferences.auto_refresh_seconds || 0));
       resetDashboardRefreshTimer();
       const auditToggle = document.querySelector("#retain-audit-screenshots");
-      auditToggle.checked = Boolean(preferences.retain_redacted_screenshots);
+      auditToggle.checked = Boolean(evidencePreferences.retain_redacted_screenshots);
       document.querySelector("#audit-setting-status").textContent = auditToggle.checked ? "已启用，后续仅保留脱敏成功的截图" : "已关闭，不保存新截图";
       settingsForm.elements.checkin_at.value = settings.checkin_at;
       settingsForm.elements.jitter_minutes.value = settings.jitter_minutes;
@@ -1670,7 +1670,10 @@
     dashboardRefreshTimer = null;
   }
   async function saveDashboardPreferences(patch) {
-    return api("/api/v1/preferences", { method: "PUT", body: JSON.stringify({ retain_redacted_screenshots: document.querySelector("#retain-audit-screenshots").checked, auto_refresh_seconds: refreshIntervalSeconds, ...patch }) });
+    return api("/api/v1/preferences", { method: "PUT", body: JSON.stringify({ auto_refresh_seconds: refreshIntervalSeconds, ...patch }) });
+  }
+  async function saveEvidencePreferences(patch) {
+    return api("/api/v1/evidence-preferences", { method: "PUT", body: JSON.stringify({ retain_redacted_screenshots: document.querySelector("#retain-audit-screenshots").checked, ...patch }) });
   }
 
   function defaultPageCheckInPath(siteType) {
@@ -2088,7 +2091,7 @@
   document.querySelector("#retain-audit-screenshots")?.addEventListener("change", async (event) => {
     const toggle = event.currentTarget, desired = toggle.checked, status = document.querySelector("#audit-setting-status");
     toggle.disabled = true; status.textContent = "保存中…";
-    try { const saved = await saveDashboardPreferences({ retain_redacted_screenshots: desired }); toggle.checked = saved.retain_redacted_screenshots; status.textContent = toggle.checked ? "已启用，后续仅保留脱敏成功的截图" : "已关闭，不保存新截图"; }
+    try { const saved = await saveEvidencePreferences({ retain_redacted_screenshots: desired }); toggle.checked = saved.retain_redacted_screenshots; status.textContent = toggle.checked ? "已启用，后续仅保留脱敏成功的截图" : "已关闭，不保存新截图"; }
     catch (error) { toggle.checked = !desired; status.textContent = `保存失败，已恢复原设置：${error.message}`; }
     finally { toggle.disabled = false; }
   });

@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/browser"
@@ -256,9 +257,25 @@ func defaultSolverTimeout() time.Duration {
 	return config.Default().Solver.Timeout
 }
 
-type Solver struct{ options Options }
+type Solver struct {
+	options                   Options
+	saveScreenshots           atomic.Bool
+	saveScreenshotsOverridden atomic.Bool
+}
 
 var _ provider.ChallengeSolver = (*Solver)(nil)
+
+func (s *Solver) SetSaveScreenshots(enabled bool) {
+	s.saveScreenshots.Store(enabled)
+	s.saveScreenshotsOverridden.Store(true)
+}
+
+func (s *Solver) SaveScreenshots() bool {
+	if s.saveScreenshotsOverridden.Load() {
+		return s.saveScreenshots.Load()
+	}
+	return s.options.SaveScreenshots
+}
 
 func New(options Options) (*Solver, error) {
 	if options.Browser == nil {
@@ -311,7 +328,9 @@ func New(options Options) (*Solver, error) {
 	if options.Resolve == nil {
 		options.Resolve = defaultAccess
 	}
-	return &Solver{options: options}, nil
+	s := &Solver{options: options}
+	s.SetSaveScreenshots(options.SaveScreenshots)
+	return s, nil
 }
 
 func defaultAccess(ctx context.Context, request provider.ChallengeRequest) (Access, error) {
@@ -1735,20 +1754,9 @@ func (s *Solver) trace(ctx context.Context, request provider.ChallengeRequest, a
 	}
 	// 不存 reason/text、页面 URL、响应正文、密码或 OTP；只保存结构化动作坐标与脱敏错误分类。
 	evidence := []byte(nil)
-	retainScreenshots := s.options.SaveScreenshots
-	var configured bool
-	var preference struct {
-		RetainRedactedScreenshots bool `json:"retain_redacted_screenshots"`
-	}
-	if exists, settingErr := s.options.Store.GetSetting(ctx, "dashboard_preferences", &preference); settingErr != nil {
-		return &auditError{settingErr}
-	} else if exists {
-		configured = true
-		retainScreenshots = preference.RetainRedactedScreenshots
-	}
 	// Persist only the screenshot returned by the existing redaction pipeline.
-	// Explicit saved preferences override the legacy environment default.
-	if retainScreenshots && len(image) > 0 && (configured || s.options.SaveScreenshots) {
+	// Runtime toggles update the in-memory atomic flag without querying SQLite per step.
+	if s.SaveScreenshots() && len(image) > 0 {
 		// Keep evidence within the storage/API limit. The browser has already
 		// applied its privacy overlay before producing this PNG. Decode and
 		// re-encode only pixels, then downsample if needed.

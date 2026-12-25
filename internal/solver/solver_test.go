@@ -324,29 +324,32 @@ func TestAuditMetadataOnlyStoresActionSpecificAllowlistedFields(t *testing.T) {
 	}
 }
 
-func TestScreenshotRetentionPreferenceOverridesLegacyDefault(t *testing.T) {
+func TestScreenshotRetentionUsesInMemoryAtomicToggle(t *testing.T) {
 	tests := []struct {
-		name          string
-		legacyEnabled bool
-		preference    *bool
-		wantSaved     bool
+		name           string
+		initialEnabled bool
+		toggleTo       *bool
+		wantSaved      bool
 	}{
 		{name: "default disabled"},
-		{name: "legacy explicit enabled", legacyEnabled: true, wantSaved: true},
-		{name: "saved off overrides legacy enabled", legacyEnabled: true, preference: boolPointer(false)},
-		{name: "saved on overrides legacy disabled", preference: boolPointer(true), wantSaved: true},
+		{name: "initial enabled", initialEnabled: true, wantSaved: true},
+		{name: "runtime toggle off overrides initial enabled", initialEnabled: true, toggleTo: boolPointer(false)},
+		{name: "runtime toggle on overrides initial disabled", toggleTo: boolPointer(true), wantSaved: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			store, id := testStore(t)
-			if tt.preference != nil {
-				if err := store.SetSetting(context.Background(), "dashboard_preferences", struct {
-					RetainRedactedScreenshots bool `json:"retain_redacted_screenshots"`
-				}{RetainRedactedScreenshots: *tt.preference}); err != nil {
-					t.Fatal(err)
-				}
+			// Even if a conflicting legacy setting exists in DB, trace() must rely solely on
+			// its in-memory atomic flag and never query SQLite per step.
+			if err := store.SetSetting(context.Background(), "dashboard_preferences", map[string]any{
+				"retain_redacted_screenshots": !tt.wantSaved,
+			}); err != nil {
+				t.Fatal(err)
 			}
-			s := &Solver{options: Options{Store: store, SaveScreenshots: tt.legacyEnabled, Now: time.Now}}
+			s := &Solver{options: Options{Store: store, SaveScreenshots: tt.initialEnabled, Now: time.Now}}
+			if tt.toggleTo != nil {
+				s.SetSaveScreenshots(*tt.toggleTo)
+			}
 			if err := s.trace(context.Background(), provider.ChallengeRequest{}, baseAccess(id, "turnstile"), 1, 1, "snapshot", "observed", "", time.Now(), nil, []byte("redacted-test-image"), nil); err != nil {
 				t.Fatal(err)
 			}

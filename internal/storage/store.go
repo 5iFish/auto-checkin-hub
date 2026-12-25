@@ -58,7 +58,12 @@ func Open(dataDir string, vault *Vault) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &Store{db: db, vault: vault}, nil
+	store := &Store{db: db, vault: vault}
+	if err := store.MigrateLegacySettings(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return store, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }

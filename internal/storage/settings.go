@@ -8,6 +8,19 @@ import (
 	"fmt"
 )
 
+const (
+	DashboardPreferencesSettingKey = "dashboard_preferences"
+	EvidencePreferencesSettingKey  = "evidence_preferences"
+)
+
+type DashboardPreferences struct {
+	AutoRefreshSeconds int `json:"auto_refresh_seconds"`
+}
+
+type EvidencePreferences struct {
+	RetainRedactedScreenshots bool `json:"retain_redacted_screenshots"`
+}
+
 func (s *Store) GetSetting(ctx context.Context, key string, target any) (bool, error) {
 	var raw string
 	err := s.db.QueryRowContext(ctx, `SELECT value_json FROM settings WHERE key = ?`, key).Scan(&raw)
@@ -33,4 +46,39 @@ func (s *Store) SetSetting(ctx context.Context, key string, value any) error {
 		return fmt.Errorf("write setting: %w", err)
 	}
 	return nil
+}
+
+// MigrateLegacySettings idempotently splits the legacy retain_redacted_screenshots
+// field out of settings["dashboard_preferences"] into settings["evidence_preferences"].
+func (s *Store) MigrateLegacySettings(ctx context.Context) error {
+	var rawDashboard map[string]json.RawMessage
+	exists, err := s.GetSetting(ctx, DashboardPreferencesSettingKey, &rawDashboard)
+	if err != nil || !exists {
+		return err
+	}
+	rawRetain, hasLegacyRetain := rawDashboard["retain_redacted_screenshots"]
+	if !hasLegacyRetain {
+		return nil
+	}
+	var existingEvidence EvidencePreferences
+	evidenceExists, err := s.GetSetting(ctx, EvidencePreferencesSettingKey, &existingEvidence)
+	if err != nil {
+		return err
+	}
+	if !evidenceExists {
+		var retain bool
+		if err := json.Unmarshal(rawRetain, &retain); err != nil {
+			return fmt.Errorf("decode legacy retain_redacted_screenshots: %w", err)
+		}
+		if err := s.SetSetting(ctx, EvidencePreferencesSettingKey, EvidencePreferences{RetainRedactedScreenshots: retain}); err != nil {
+			return err
+		}
+	}
+	var autoRefresh int
+	if rawRefresh, ok := rawDashboard["auto_refresh_seconds"]; ok {
+		if err := json.Unmarshal(rawRefresh, &autoRefresh); err != nil {
+			return fmt.Errorf("decode legacy auto_refresh_seconds: %w", err)
+		}
+	}
+	return s.SetSetting(ctx, DashboardPreferencesSettingKey, DashboardPreferences{AutoRefreshSeconds: autoRefresh})
 }

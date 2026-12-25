@@ -37,6 +37,30 @@ func TestResolveEffectiveSchedulePrefersDatabaseOverConfig(t *testing.T) {
 	}
 }
 
+func TestResolveEffectiveEvidenceScreenshots(t *testing.T) {
+	vault, err := storage.NewVault(bytes.Repeat([]byte{9}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(t.TempDir(), vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	got, err := resolveEffectiveEvidenceScreenshots(context.Background(), store, true)
+	if err != nil || !got {
+		t.Fatalf("expected fallback=true when unset: got=%v err=%v", got, err)
+	}
+	if err := store.SetSetting(context.Background(), storage.EvidencePreferencesSettingKey, storage.EvidencePreferences{RetainRedactedScreenshots: false}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = resolveEffectiveEvidenceScreenshots(context.Background(), store, true)
+	if err != nil || got {
+		t.Fatalf("expected DB evidence_preferences=false to override fallback=true: got=%v err=%v", got, err)
+	}
+}
+
 func TestEnvBoolDefaultStealth(t *testing.T) {
 	for value, want := range map[string]bool{"": true, "false": false, "0": false, "true": true, "off": false, " YES ": true} {
 		cfg, err := config.LoadWithEnvironment("", func(key string) (string, bool) {

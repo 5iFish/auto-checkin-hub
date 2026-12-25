@@ -40,9 +40,12 @@ func TestScheduledSyncIntervalReadsSavedPreference(t *testing.T) {
 func TestScheduledSyncLoopDisabledAndPeriodic(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	var calls atomic.Int32
+	var readCalls atomic.Int32
+	notifyCh := make(chan struct{}, 1)
 	done := make(chan struct{})
 	go func() {
-		runScheduledSyncLoop(ctx, time.Millisecond, func(context.Context) (time.Duration, error) {
+		runScheduledSyncLoop(ctx, notifyCh, func(context.Context) (time.Duration, error) {
+			readCalls.Add(1)
 			return 0, nil
 		}, func(context.Context, time.Duration) error {
 			calls.Add(1)
@@ -50,9 +53,12 @@ func TestScheduledSyncLoopDisabledAndPeriodic(t *testing.T) {
 		})
 		close(done)
 	}()
-	time.Sleep(30 * time.Millisecond)
+	time.Sleep(40 * time.Millisecond)
 	if calls.Load() != 0 {
 		t.Fatalf("disabled scheduler started %d sync cycles", calls.Load())
+	}
+	if got := readCalls.Load(); got != 1 {
+		t.Fatalf("event-driven idle scheduler should read interval once at startup, got %d reads", got)
 	}
 	cancel()
 	select {
@@ -65,7 +71,7 @@ func TestScheduledSyncLoopDisabledAndPeriodic(t *testing.T) {
 	periodicCtx, stopPeriodic := context.WithCancel(context.Background())
 	periodicDone := make(chan struct{})
 	go func() {
-		runScheduledSyncLoop(periodicCtx, time.Millisecond, func(context.Context) (time.Duration, error) {
+		runScheduledSyncLoop(periodicCtx, make(chan struct{}, 1), func(context.Context) (time.Duration, error) {
 			return 20 * time.Millisecond, nil
 		}, func(_ context.Context, interval time.Duration) error {
 			if interval != 20*time.Millisecond {
@@ -93,13 +99,20 @@ func TestScheduledSyncIntervalChangesCancelAndNeverOverlap(t *testing.T) {
 	var interval atomic.Int64
 	interval.Store(int64(30 * time.Millisecond))
 	started := make(chan int, 4)
+	notifyCh := make(chan struct{}, 1)
+	trigger := func() {
+		select {
+		case notifyCh <- struct{}{}:
+		default:
+		}
+	}
 	var active atomic.Int32
 	var maximum atomic.Int32
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	var runCount atomic.Int32
 	go func() {
-		runScheduledSyncLoop(ctx, time.Millisecond, func(context.Context) (time.Duration, error) {
+		runScheduledSyncLoop(ctx, notifyCh, func(context.Context) (time.Duration, error) {
 			return time.Duration(interval.Load()), nil
 		}, func(ctx context.Context, _ time.Duration) error {
 			current := active.Add(1)
@@ -117,10 +130,12 @@ func TestScheduledSyncIntervalChangesCancelAndNeverOverlap(t *testing.T) {
 		t.Fatalf("first cycle index = %d", first)
 	}
 	interval.Store(int64(10 * time.Millisecond))
+	trigger()
 	if second := receiveCycleIndex(t, started); second != 2 {
 		t.Fatalf("second cycle index = %d", second)
 	}
 	interval.Store(0)
+	trigger()
 	deadline := time.After(time.Second)
 	for active.Load() != 0 {
 		select {
@@ -151,7 +166,7 @@ func TestScheduledSyncLoopCancelsActiveCycleOnShutdown(t *testing.T) {
 	canceled := make(chan struct{}, 1)
 	done := make(chan struct{})
 	go func() {
-		runScheduledSyncLoop(ctx, time.Millisecond, func(context.Context) (time.Duration, error) {
+		runScheduledSyncLoop(ctx, make(chan struct{}, 1), func(context.Context) (time.Duration, error) {
 			return 5 * time.Millisecond, nil
 		}, func(ctx context.Context, _ time.Duration) error {
 			started <- struct{}{}

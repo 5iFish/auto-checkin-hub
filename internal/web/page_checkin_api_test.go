@@ -74,7 +74,7 @@ func TestPageCheckInAccountAPIAndDiagnostics(t *testing.T) {
 			t.Fatalf("system info must report %s, got %s", want, info.Body.String())
 		}
 	}
-	prefs := doRequest(handler, http.MethodGet, "/api/v1/preferences", login.Token, nil)
+	prefs := doRequest(handler, http.MethodGet, "/api/v1/evidence-preferences", login.Token, nil)
 	if prefs.Code != http.StatusOK || !strings.Contains(prefs.Body.String(), `"retain_redacted_screenshots":true`) {
 		t.Fatal("missing configured screenshot default")
 	}

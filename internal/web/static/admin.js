@@ -206,7 +206,7 @@
     const list = document.querySelector('#traces-list'); const message = document.querySelector('#traces-message');
     try {
       const data = await api(`challenge-traces?limit=100${id ? `&account_id=${encodeURIComponent(id)}` : ''}`);
-      const preferences = await api('preferences');
+      const evidencePreferences = await api('evidence-preferences');
       list.replaceChildren(); message.textContent = '';
       for (const trace of data.challenge_traces || []) {
         const meta = trace.metadata || {}; const card = el('details', undefined, 'account-card');
@@ -238,7 +238,7 @@
           const enlarge = () => { const dialog = document.querySelector('#trace-image-dialog'); dialog.querySelector('img').src = image.src; dialog.showModal(); };
           image.addEventListener('click', enlarge); image.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); enlarge(); } }); card.append(image);
         } else {
-          card.append(el('p', preferences.retain_redacted_screenshots ? '此步骤未采集或未能保存截图。' : '未开启脱敏截图保留，因此此步骤没有截图。', 'empty-state'));
+          card.append(el('p', evidencePreferences.retain_redacted_screenshots ? '此步骤未采集或未能保存截图。' : '未开启脱敏截图保留，因此此步骤没有截图。', 'empty-state'));
         }
         list.append(card);
       }

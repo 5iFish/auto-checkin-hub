@@ -71,6 +71,7 @@ type Service struct {
 	challengeSolver provider.ChallengeSolver
 	mu              sync.RWMutex
 	defaultSchedule config.ScheduleConfig
+	syncNotify      chan struct{}
 	syncLogMu       sync.Mutex
 	syncFailureLogs map[string]time.Time
 }
@@ -80,7 +81,26 @@ func NewService(store *storage.Store, registry *provider.Registry, runner *engin
 	if len(defaults) > 0 {
 		value = defaults[0]
 	}
-	return &Service{store: store, registry: registry, runner: runner, scheduler: scheduler, defaultSchedule: value}
+	return &Service{
+		store:           store,
+		registry:        registry,
+		runner:          runner,
+		scheduler:       scheduler,
+		defaultSchedule: value,
+		syncNotify:      make(chan struct{}, 1),
+	}
+}
+
+// NotifySyncIntervalChanged wakes the background usage sync loop to reload
+// dashboard_preferences immediately without polling SQLite.
+func (s *Service) NotifySyncIntervalChanged() {
+	if s == nil || s.syncNotify == nil {
+		return
+	}
+	select {
+	case s.syncNotify <- struct{}{}:
+	default:
+	}
 }
 
 func (s *Service) SetChallengeSolver(challengeSolver provider.ChallengeSolver) {
