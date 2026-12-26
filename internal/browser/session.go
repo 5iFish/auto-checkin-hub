@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,7 +23,44 @@ import (
 	"github.com/go-rod/rod/lib/proto"
 )
 
-func (m *Manager) openFresh(ctx context.Context, options OpenOptions) (Session, error) {
+const (
+	gracefulBrowserExitWait = 1500 * time.Millisecond
+	forceBrowserExitWait    = 5 * time.Second
+)
+
+type orphanProcessCloser struct {
+	pgid        int
+	userDataDir string
+	xvfbTmpDir  string
+	release     func()
+	mu          sync.Mutex
+	closed      bool
+}
+
+func (o *orphanProcessCloser) Close() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed {
+		return nil
+	}
+	if err := terminateBrowserProcess(o.pgid, o.userDataDir, 0, forceBrowserExitWait); err != nil {
+		return err
+	}
+	if o.xvfbTmpDir != "" {
+		_ = os.RemoveAll(o.xvfbTmpDir)
+		o.xvfbTmpDir = ""
+	}
+	o.closed = true
+	if o.release != nil {
+		o.release()
+	}
+	return nil
+}
+
+func (m *Manager) openFresh(launchCtx context.Context, options OpenOptions) (Session, error) {
+	if err := launchCtx.Err(); err != nil {
+		return nil, err
+	}
 	if len(options.AllowedOrigins) == 0 {
 		return nil, errors.New("浏览器需要明确的授权来源白名单")
 	}
@@ -48,21 +84,64 @@ func (m *Manager) openFresh(ctx context.Context, options OpenOptions) (Session, 
 	}
 	m.active[path] = true
 	m.mu.Unlock()
-	release := func() { m.mu.Lock(); delete(m.active, path); m.mu.Unlock() }
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			m.mu.Lock()
+			delete(m.active, path)
+			m.mu.Unlock()
+		})
+	}
 	if err := prepareProfileDirectory(path); err != nil {
 		release()
 		return nil, err
 	}
-	life, cancel := context.WithCancel(ctx)
+	// Run-time lifetime context is independent of launchCtx once startup succeeds,
+	// while launchCtx cancellation immediately cancels startup via AfterFunc.
+	life, cancel := context.WithCancel(context.Background())
+	stopLaunchWatch := context.AfterFunc(launchCtx, cancel)
+	if err := launchCtx.Err(); err != nil {
+		stopLaunchWatch()
+		cancel()
+		release()
+		return nil, err
+	}
+	var xvfbTmpDir string
+	if m.config.Headful && runtime.GOOS == "linux" {
+		if tmpDir, tmpErr := os.MkdirTemp("", "ach-xvfb-*"); tmpErr == nil {
+			xvfbTmpDir = tmpDir
+		} else {
+			log.Printf("browser xvfb_tmpdir_create_failed profile=%s reason=%v", filepath.Base(path), tmpErr)
+		}
+	}
 	var launch *launcher.Launcher
 	var bridge *proxyBridge
 	fail := func() {
+		stopLaunchWatch()
 		cancel()
+		var pgid int
 		if launch != nil {
-			launch.Kill()
+			pgid = launch.PID()
+		}
+		var termErr error
+		if pgid > 0 {
+			termErr = terminateBrowserProcess(pgid, path, 0, forceBrowserExitWait)
 		}
 		if bridge != nil {
 			_ = bridge.Close()
+		}
+		if termErr != nil {
+			log.Printf("browser launch_rollback_kill_failed profile=%s pgid=%d reason=%v", filepath.Base(path), pgid, termErr)
+			m.trackUnclosed(path, &orphanProcessCloser{
+				pgid:        pgid,
+				userDataDir: path,
+				xvfbTmpDir:  xvfbTmpDir,
+				release:     release,
+			})
+			return
+		}
+		if xvfbTmpDir != "" {
+			_ = os.RemoveAll(xvfbTmpDir)
 		}
 		release()
 	}
@@ -117,9 +196,16 @@ func (m *Manager) openFresh(ctx context.Context, options OpenOptions) (Session, 
 		fail()
 		return nil, ErrUnavailable
 	}
-	launch = buildLauncher(life, bin, path, m.config.Headful, m.config.Stealth, proxyURL)
+	launch = buildLauncher(launchCtx, bin, path, m.config.Headful, m.config.Stealth, proxyURL)
+	if xvfbTmpDir != "" {
+		launch.Env(envWithTempDir(os.Environ(), xvfbTmpDir)...)
+	}
 	endpoint, err := launch.Launch()
 	if err != nil {
+		if launchErr := launchCtx.Err(); launchErr != nil {
+			fail()
+			return nil, fmt.Errorf("启动浏览器超时或已取消: %w", launchErr)
+		}
 		if options.Proxy != nil {
 			// 启动失败可能只是 Profile 锁或浏览器自身问题；只有探测确认代理本身不可达时
 			// 才把它归为代理故障，避免误判后把代理标记为不健康。
@@ -135,6 +221,9 @@ func (m *Manager) openFresh(ctx context.Context, options OpenOptions) (Session, 
 	root := rod.New().NoDefaultDevice().Context(life).ControlURL(endpoint)
 	if err := root.Connect(); err != nil {
 		fail()
+		if launchErr := launchCtx.Err(); launchErr != nil {
+			return nil, fmt.Errorf("启动浏览器超时或已取消: %w", launchErr)
+		}
 		return nil, fmt.Errorf("连接浏览器失败: %w", err)
 	}
 	page, err := root.Page(proto.TargetCreateTarget{URL: "about:blank"})
@@ -154,6 +243,9 @@ func (m *Manager) openFresh(ctx context.Context, options OpenOptions) (Session, 
 		browser:         root,
 		page:            page,
 		launcher:        launch,
+		pgid:            launch.PID(),
+		userDataDir:     path,
+		xvfbTmpDir:      xvfbTmpDir,
 		bridge:          bridge,
 		cancel:          cancel,
 		release:         release,
@@ -168,20 +260,31 @@ func (m *Manager) openFresh(ctx context.Context, options OpenOptions) (Session, 
 		responses:       map[proto.NetworkRequestID]responseRecord{},
 	}
 	if err := s.startRequestGuard(life, options.Proxy); err != nil {
-		_ = s.Close()
+		stopLaunchWatch()
+		m.closeUnregisteredSession(path, s)
 		return nil, err
 	}
 	if err := (proto.NetworkEnable{}).Call(page); err != nil {
-		_ = s.Close()
+		stopLaunchWatch()
+		m.closeUnregisteredSession(path, s)
 		return nil, err
 	}
 	if err := s.cleanStaleCookies(life); err != nil {
-		_ = s.Close()
+		stopLaunchWatch()
+		m.closeUnregisteredSession(path, s)
 		return nil, err
 	}
 	if err := s.installStorageInjection(storagePlan); err != nil {
-		_ = s.Close()
+		stopLaunchWatch()
+		m.closeUnregisteredSession(path, s)
 		return nil, err
+	}
+	if !stopLaunchWatch() || launchCtx.Err() != nil {
+		m.closeUnregisteredSession(path, s)
+		if launchErr := launchCtx.Err(); launchErr != nil {
+			return nil, fmt.Errorf("启动浏览器超时或已取消: %w", launchErr)
+		}
+		return nil, context.Canceled
 	}
 	go page.EachEvent(func(e *proto.PageFrameNavigated) {
 		if e.Frame == nil || e.Frame.ID != page.FrameID {
@@ -303,10 +406,17 @@ type rodSession struct {
 	browser          *rod.Browser
 	page             *rod.Page
 	launcher         *launcher.Launcher
+	pgid             int
+	userDataDir      string
+	xvfbTmpDir       string
 	bridge           *proxyBridge
 	cancel           context.CancelFunc
 	release          func()
-	once             sync.Once
+	closeMu          sync.Mutex
+	closed           bool
+	gracefulClosed   bool
+	forcedOnce       bool
+	bridgeClosed     bool
 	options          OpenOptions
 	random           *rand.Rand
 	cdpEndpoint      string
@@ -986,58 +1096,56 @@ func (s *rodSession) cookiesLocked(ctx context.Context, urls []string) ([]Cookie
 }
 
 func (s *rodSession) Close() error {
-	var err error
-	s.once.Do(func() {
-		s.opMu.Lock()
-		s.invalidateAXRefsLocked()
-		s.discardStorageInjection()
-		s.opMu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		err = s.browser.Context(ctx).Close()
-		s.cancel()
-		stopped := true
-		if s.launcher != nil {
-			stopped = waitForBrowserExit(s.launcher.PID(), 5*time.Second)
-			if !stopped {
-				s.launcher.Kill()
-				stopped = waitForBrowserExit(s.launcher.PID(), 2*time.Second)
-				if !stopped {
-					err = errors.Join(err, errors.New("browser process did not exit after forced shutdown"))
-				}
-			}
-		}
-		if s.bridge != nil {
-			_ = s.bridge.Close()
-		}
-		if stopped {
-			s.release()
-		}
-	})
-	return err
-}
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.opMu.Lock()
+	s.invalidateAXRefsLocked()
+	s.discardStorageInjection()
+	s.opMu.Unlock()
 
-func waitForBrowserExit(pid int, timeout time.Duration) bool {
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	ticker := time.NewTicker(25 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		processRunning := runtime.GOOS == "linux" && pid > 0 && launcherProcessExists(pid)
-		if !processRunning {
-			return true
+	if !s.gracefulClosed {
+		s.gracefulClosed = true
+		if s.browser != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if closeErr := s.browser.Context(ctx).Close(); closeErr != nil {
+				log.Printf("browser graceful_close_warning profile=%s reason=%v", filepath.Base(s.userDataDir), closeErr)
+			}
+			cancel()
 		}
-		select {
-		case <-deadline.C:
-			return false
-		case <-ticker.C:
+		if s.cancel != nil {
+			s.cancel()
 		}
 	}
-}
 
-func launcherProcessExists(pid int) bool {
-	_, err := os.Stat(filepath.Join("/proc", strconv.Itoa(pid)))
-	return err == nil || !errors.Is(err, os.ErrNotExist)
+	pgid := s.pgid
+	if pgid <= 0 && s.launcher != nil {
+		pgid = s.launcher.PID()
+	}
+	gracefulWait := gracefulBrowserExitWait
+	if s.forcedOnce {
+		gracefulWait = 0
+	}
+	s.forcedOnce = true
+	if termErr := terminateBrowserProcess(pgid, s.userDataDir, gracefulWait, forceBrowserExitWait); termErr != nil {
+		return termErr
+	}
+
+	if s.bridge != nil && !s.bridgeClosed {
+		s.bridgeClosed = true
+		_ = s.bridge.Close()
+	}
+	if s.xvfbTmpDir != "" {
+		_ = os.RemoveAll(s.xvfbTmpDir)
+		s.xvfbTmpDir = ""
+	}
+	s.closed = true
+	if s.release != nil {
+		s.release()
+	}
+	return nil
 }
 
 func buildLauncher(ctx context.Context, bin, userDataDir string, headful, stealthMode bool, proxyURL string) *launcher.Launcher {

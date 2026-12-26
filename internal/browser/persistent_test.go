@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1098,4 +1099,178 @@ func (s *callbackCloseTestSession) Close() error {
 		return s.onClose()
 	}
 	return nil
+}
+
+func TestEvictionCloseFailureBlocksNewBrowserLaunchUntilRecovered(t *testing.T) {
+	manager := NewManager(Config{DataDir: t.TempDir()})
+	defer manager.Close()
+
+	var failClose atomic.Bool
+	failClose.Store(true)
+	resident1 := &callbackCloseTestSession{
+		retainedTestSession: retainedTestSession{alive: true},
+		onClose: func() error {
+			if failClose.Load() {
+				return errors.New("browser process did not exit after forced shutdown")
+			}
+			return nil
+		},
+	}
+	openedSecond := 0
+	second := &retainedTestSession{alive: true}
+	manager.openSession = func(_ context.Context, options OpenOptions) (Session, error) {
+		if options.AccountID == 201 {
+			return resident1, nil
+		}
+		openedSecond++
+		return second, nil
+	}
+
+	s1, err := manager.Open(context.Background(), persistentTestOptions(201))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.(interface{ PromoteResident(State) error }).PromoteResident(State{Challenge: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Evicting resident 201 fails -> Open for account 202 MUST fail and MUST NOT launch a second Chromium.
+	if _, err := manager.Open(context.Background(), persistentTestOptions(202)); err == nil {
+		t.Fatal("expected Open to fail when evicted resident process failed to exit")
+	}
+	if openedSecond != 0 {
+		t.Fatalf("second browser launched despite failed eviction close: count=%d", openedSecond)
+	}
+	// Repeating Open while still stuck must remain blocked.
+	if _, err := manager.Open(context.Background(), persistentTestOptions(202)); err == nil {
+		t.Fatal("expected repeated Open to remain blocked while stuck process has not exited")
+	}
+	if openedSecond != 0 {
+		t.Fatalf("second browser launched while unclosed session remained stuck: count=%d", openedSecond)
+	}
+
+	// Once the stuck process exits on retry, Open self-heals and launches account 202 cleanly.
+	failClose.Store(false)
+	s2, err := manager.Open(context.Background(), persistentTestOptions(202))
+	if err != nil {
+		t.Fatalf("expected Open to succeed after stuck process exited on retry: %v", err)
+	}
+	if openedSecond != 1 {
+		t.Fatalf("expected exactly 1 launch of account 202 after recovery, got %d", openedSecond)
+	}
+	if err := s2.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManagedSessionCloseFailureBlocksSlotUntilRetrySucceeds(t *testing.T) {
+	manager := NewManager(Config{DataDir: t.TempDir()})
+	defer manager.Close()
+
+	var failClose atomic.Bool
+	failClose.Store(true)
+	first := &callbackCloseTestSession{
+		retainedTestSession: retainedTestSession{alive: true},
+		onClose: func() error {
+			if failClose.Load() {
+				return errors.New("process group still alive")
+			}
+			return nil
+		},
+	}
+	second := &retainedTestSession{alive: true}
+	opens := 0
+	manager.openSession = func(context.Context, OpenOptions) (Session, error) {
+		opens++
+		if opens == 1 {
+			return first, nil
+		}
+		return second, nil
+	}
+
+	s1, err := manager.Open(context.Background(), persistentTestOptions(211))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.Close(); err == nil {
+		t.Fatal("expected managedSession.Close() to propagate underlying close failure")
+	}
+
+	// Slot must stay strictly blocked for both the same and any other account until Close succeeds.
+	if _, err := manager.Open(context.Background(), persistentTestOptions(211)); err == nil {
+		t.Fatal("same-account Open succeeded while previous browser process was still alive")
+	}
+	if _, err := manager.Open(context.Background(), persistentTestOptions(212)); err == nil {
+		t.Fatal("other-account Open succeeded while previous browser process was still alive")
+	}
+	if opens != 1 {
+		t.Fatalf("no new browser should have been launched while stuck, got opens=%d", opens)
+	}
+
+	// Once process exits, retryUnclosedSessions clears the slot and Open succeeds.
+	failClose.Store(false)
+	s2, err := manager.Open(context.Background(), persistentTestOptions(212))
+	if err != nil {
+		t.Fatalf("Open failed after stuck session exited: %v", err)
+	}
+	if opens != 2 {
+		t.Fatalf("expected 2 total opens after recovery, got %d", opens)
+	}
+	if err := s2.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOpenLaunchTimeoutAndCancelAbortsCleanlyAndReleasesSlot(t *testing.T) {
+	manager := NewManager(Config{
+		DataDir:       t.TempDir(),
+		LaunchTimeout: 60 * time.Millisecond,
+	})
+	defer manager.Close()
+
+	var blockLaunch atomic.Bool
+	blockLaunch.Store(true)
+	var observedLaunchCtx context.Context
+	manager.openSession = func(ctx context.Context, _ OpenOptions) (Session, error) {
+		observedLaunchCtx = ctx
+		if blockLaunch.Load() {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return &retainedTestSession{alive: true}, nil
+	}
+
+	// 1) LaunchTimeout aborts stalled launch and releases residentPending slot.
+	if _, err := manager.Open(context.Background(), persistentTestOptions(221)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on stalled launch, got %v", err)
+	}
+
+	// 2) Upstream ctx cancellation aborts promptly before LaunchTimeout and releases slot.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		cancel()
+	}()
+	if _, err := manager.Open(cancelCtx, persistentTestOptions(221)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected Canceled on canceled upstream ctx, got %v", err)
+	}
+
+	// 3) Slot is completely free for a subsequent normal launch.
+	blockLaunch.Store(false)
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	session, err := manager.Open(reqCtx, persistentTestOptions(221))
+	if err != nil {
+		t.Fatalf("subsequent Open failed after aborted launches: %v", err)
+	}
+	if observedLaunchCtx == nil || observedLaunchCtx.Err() == nil {
+		t.Fatal("expected launchCtx passed to openSession to be canceled once Open finishes")
+	}
+	// Canceling caller ctx after Open returns must not close the active session.
+	reqCancel()
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
 }

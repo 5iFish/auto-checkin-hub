@@ -107,6 +107,29 @@ const manualVerificationMessage = "网站交互验证待人工处理，签到结
 
 var browserJobSlot = make(chan struct{}, 1)
 
+// AcquireBrowserSlot acquires the process-wide single browser execution slot
+// shared between scheduled/manual check-ins and account refresh challenge solving.
+func AcquireBrowserSlot(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case browserJobSlot <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-browserJobSlot
+			return nil, err
+		}
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-browserJobSlot
+			})
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func NewRunner(store *storage.Store, registry *provider.Registry, options RunnerOptions) *Runner {
 	sleep := options.Sleeper
 	if sleep == nil {
@@ -259,22 +282,21 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 		plan := *account.PlannedAt
 		attemptedPlan = &plan
 	}
-	ownsBrowserSlot := false
+	var releaseBrowserSlot func()
 	acquireBrowser := func(ctx context.Context) error {
-		if ownsBrowserSlot {
+		if releaseBrowserSlot != nil {
 			return nil
 		}
-		select {
-		case browserJobSlot <- struct{}{}:
-			ownsBrowserSlot = true
-			return ctx.Err()
-		case <-ctx.Done():
-			return ctx.Err()
+		release, err := AcquireBrowserSlot(ctx)
+		if err != nil {
+			return err
 		}
+		releaseBrowserSlot = release
+		return nil
 	}
 	defer func() {
-		if ownsBrowserSlot {
-			<-browserJobSlot
+		if releaseBrowserSlot != nil {
+			releaseBrowserSlot()
 		}
 		if recover() != nil {
 			r.fail(jobID, account.ID, errors.New("check-in job panicked"), attemptedPlan)

@@ -706,7 +706,12 @@ func runWithChallenge[T any](ctx context.Context, session provider.Session, snap
 	if err := snapshot.Flush(ctx); err != nil {
 		return value, err
 	}
+	releaseBrowserSlot, slotErr := engine.AcquireBrowserSlot(ctx)
+	if slotErr != nil {
+		return value, slotErr
+	}
 	solution, solveErr := solver.Solve(ctx, request)
+	releaseBrowserSlot()
 	if solveErr != nil {
 		message := strings.ReplaceAll(summarizeSolveError(solveErr), "签到结果尚未确认", "刷新结果尚未确认")
 		if errors.Is(solveErr, provider.ErrManualVerificationRequired) {

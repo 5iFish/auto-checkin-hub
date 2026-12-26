@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -17,7 +18,10 @@ import (
 	"github.com/go-rod/rod/lib/proto"
 )
 
-const defaultNavigateTimeout = 30 * time.Second
+const (
+	defaultNavigateTimeout = 30 * time.Second
+	defaultLaunchTimeout   = 60 * time.Second
+)
 
 // maxResidentBrowsers caps total concurrent live Chromium processes globally
 // (across both normal and resident sessions) to protect 1.6 GiB hosts.
@@ -32,6 +36,8 @@ type Config struct {
 	Stealth bool
 	// NavigateTimeout 控制页面导航与 WaitLoad 的单次子超时；默认 30s。
 	NavigateTimeout time.Duration
+	// LaunchTimeout 控制浏览器启动与 CDP 就绪阶段超时；默认 60s。
+	LaunchTimeout time.Duration
 	// ResidentIdleTTL 控制空闲常驻浏览器的自动回收时长；0 表示关闭后台自动回收。
 	ResidentIdleTTL time.Duration
 	// Deprecated and ignored: resident sessions are promoted strictly on-demand
@@ -49,8 +55,8 @@ type Manager struct {
 	mu              sync.Mutex
 	active          map[string]bool
 	activeNormal    map[string]Session
-	closing         map[string]Session
-	unclosed        map[string]Session
+	closing         map[string]io.Closer
+	unclosed        map[string]io.Closer
 	resetting       map[string]bool
 	persistent      map[string]*persistentSession
 	openSession     func(context.Context, OpenOptions) (Session, error)
@@ -80,8 +86,8 @@ func NewManager(config Config) *Manager {
 		config:       config,
 		active:       map[string]bool{},
 		activeNormal: map[string]Session{},
-		closing:      map[string]Session{},
-		unclosed:     map[string]Session{},
+		closing:      map[string]io.Closer{},
+		unclosed:     map[string]io.Closer{},
 		resetting:    map[string]bool{},
 		persistent:   map[string]*persistentSession{},
 		maxResidents: maxResidentBrowsers,
@@ -125,6 +131,7 @@ func (m *Manager) runIdleReaper() {
 }
 
 func (m *Manager) reapIdleResidents() {
+	_ = m.retryUnclosedSessions()
 	ttl := m.config.ResidentIdleTTL
 	if ttl <= 0 {
 		return
@@ -190,9 +197,53 @@ func prepareProfileDirectory(path string) error {
 //   - Normal non-blocked sessions save their latest runtime_state and wait for
 //     Chromium exit on Close(); blocked sessions promote in-place via
 //     PromoteResident with zero process transfer or directory rename.
+func (m *Manager) trackUnclosed(path string, closer io.Closer) {
+	if path == "" || closer == nil {
+		return
+	}
+	m.mu.Lock()
+	m.unclosed[path] = closer
+	m.mu.Unlock()
+}
+
+func (m *Manager) retryUnclosedSessions() error {
+	type item struct {
+		path   string
+		closer io.Closer
+	}
+	m.mu.Lock()
+	if len(m.unclosed) == 0 {
+		m.mu.Unlock()
+		return nil
+	}
+	pending := make([]item, 0, len(m.unclosed))
+	for path, closer := range m.unclosed {
+		delete(m.unclosed, path)
+		m.closing[path] = closer
+		pending = append(pending, item{path: path, closer: closer})
+	}
+	m.mu.Unlock()
+
+	var combined error
+	for _, entry := range pending {
+		err := entry.closer.Close()
+		m.mu.Lock()
+		delete(m.closing, entry.path)
+		if err != nil {
+			m.unclosed[entry.path] = entry.closer
+			combined = errors.Join(combined, err)
+		}
+		m.mu.Unlock()
+	}
+	return combined
+}
+
 func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if err := m.retryUnclosedSessions(); err != nil {
+		return nil, fmt.Errorf("存在未退出的浏览器进程，已阻止新启动: %w", err)
 	}
 	storagePlan, err := normalizeStorageInjection(options)
 	if err != nil {
@@ -285,10 +336,16 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 		}
 	}
 
-	// Browser process lifetime is decoupled from the job ctx so in-place
-	// PromoteResident can keep the exact running Chromium alive after the job
-	// ends, while normal Close() explicitly shuts it down and waits for exit.
-	session, openErr := m.openSession(context.Background(), options)
+	// Bound only the Launch/connect phase with LaunchTimeout and upstream ctx;
+	// once openSession returns, the running Chromium lifetime is decoupled so
+	// PromoteResident can keep it alive beyond a single request ctx.
+	launchTimeout := m.config.LaunchTimeout
+	if launchTimeout <= 0 {
+		launchTimeout = defaultLaunchTimeout
+	}
+	launchCtx, launchCancel := context.WithTimeout(ctx, launchTimeout)
+	session, openErr := m.openSession(launchCtx, options)
+	launchCancel()
 	if openErr != nil {
 		m.releaseReservedBrowserSlot()
 		return nil, openErr
@@ -912,11 +969,11 @@ func (m *Manager) Close() error {
 		normals = append(normals, sess)
 	}
 	m.activeNormal = map[string]Session{}
-	unclosed := make([]Session, 0, len(m.unclosed))
+	unclosed := make([]io.Closer, 0, len(m.unclosed))
 	for _, sess := range m.unclosed {
 		unclosed = append(unclosed, sess)
 	}
-	m.unclosed = map[string]Session{}
+	m.unclosed = map[string]io.Closer{}
 	m.mu.Unlock()
 	var result error
 	for _, entry := range entries {
