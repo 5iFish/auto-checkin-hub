@@ -1,0 +1,408 @@
+package solver
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/5iFish/auto-checkin-hub/internal/browser"
+	"github.com/5iFish/auto-checkin-hub/internal/llm"
+	"github.com/5iFish/auto-checkin-hub/internal/provider"
+)
+
+type fsmTestSession struct {
+	states         []browser.State
+	observeIdx     int
+	snapshot       browser.Snapshot
+	actions        []llm.Decision
+	cookies        []browser.Cookie
+	promotedStates []browser.State
+}
+
+func (s *fsmTestSession) Navigate(context.Context, string) error             { return nil }
+func (s *fsmTestSession) SetCookies(context.Context, []browser.Cookie) error { return nil }
+func (s *fsmTestSession) Close() error                                       { return nil }
+
+func (s *fsmTestSession) Observe(context.Context, browser.Goal) (browser.State, error) {
+	if len(s.states) == 0 {
+		return browser.State{}, nil
+	}
+	idx := s.observeIdx
+	if idx >= len(s.states) {
+		idx = len(s.states) - 1
+	}
+	s.observeIdx++
+	return s.states[idx], nil
+}
+
+func (s *fsmTestSession) Snapshot(context.Context) (browser.Snapshot, error) {
+	if len(s.snapshot.Image) == 0 {
+		return browser.Snapshot{
+			Image:         []byte("fsm-snap"),
+			MIMEType:      "image/png",
+			Width:         800,
+			Height:        600,
+			SanitizedTree: "button[Verify]",
+			Refs:          []llm.SnapshotRef{{ID: "@e1", Role: "button", Name: "Verify"}},
+		}, nil
+	}
+	return s.snapshot, nil
+}
+
+func (s *fsmTestSession) Execute(_ context.Context, d llm.Decision) error {
+	s.actions = append(s.actions, d)
+	return nil
+}
+
+func (s *fsmTestSession) FillLogin(context.Context, browser.LoginInput) (bool, error) {
+	return false, nil
+}
+
+func (s *fsmTestSession) Cookies(context.Context, []string) ([]browser.Cookie, error) {
+	return append([]browser.Cookie(nil), s.cookies...), nil
+}
+
+func (s *fsmTestSession) PromoteResident(state browser.State) error {
+	s.promotedStates = append(s.promotedStates, state)
+	return nil
+}
+
+type fsmTestFactory struct {
+	session browser.Session
+}
+
+func (f fsmTestFactory) Open(context.Context, browser.OpenOptions) (browser.Session, error) {
+	return f.session, nil
+}
+
+type fsmTestVision struct {
+	decisions []llm.Decision
+	attempts  []int
+}
+
+func (v *fsmTestVision) Decide(_ context.Context, req llm.DecisionRequest) (llm.Decision, string, error) {
+	v.attempts = append(v.attempts, req.Attempt)
+	if len(v.decisions) == 0 {
+		return llm.Decision{Action: llm.ActionRetry}, "fsm-vlm", nil
+	}
+	idx := len(v.attempts) - 1
+	if idx >= len(v.decisions) {
+		idx = len(v.decisions) - 1
+	}
+	return v.decisions[idx], "fsm-vlm", nil
+}
+
+func TestFSMTurnstileWaitPreservesMonotonicStepsAndNoRepeatClick(t *testing.T) {
+	target := "https://example.com/app"
+	sess := &fsmTestSession{
+		states: []browser.State{
+			// Passive check (1): Turnstile present.
+			{URL: target, DocumentStatus: http.StatusForbidden, Challenge: true},
+			// Step 1 observe: interactive Turnstile ready to click.
+			{URL: target, DocumentStatus: http.StatusForbidden, Challenge: true},
+			// Step 2 observe #1..#3: verifying after click (must wait without VLM/click).
+			{URL: target, DocumentStatus: http.StatusForbidden, Challenge: true, ChallengePhase: "verifying"},
+			{URL: target, DocumentStatus: http.StatusForbidden, Challenge: true, ChallengePhase: "verifying"},
+			{URL: target, DocumentStatus: http.StatusForbidden, Challenge: true, ChallengePhase: "verifying"},
+			// Step 2 observe #4: cleared!
+			{URL: target, DocumentStatus: http.StatusOK, PageObserved: true},
+		},
+		cookies: []browser.Cookie{{Name: "cf_clearance", Value: "cleared-tok", Domain: "example.com", Path: "/"}},
+	}
+	vision := &fsmTestVision{
+		decisions: []llm.Decision{{Action: llm.ActionClickRef, Ref: "@e1"}},
+	}
+	var slept time.Duration
+	s, err := New(Options{
+		Browser:                fsmTestFactory{session: sess},
+		Vision:                 vision,
+		MaxSteps:               2, // Tight budget: waiting MUST NOT consume steps.
+		PassiveChecks:          1,
+		TurnstilePassiveChecks: 1,
+		PollInterval:           time.Millisecond,
+		Sleep: func(_ context.Context, d time.Duration) error {
+			slept += d
+			return nil
+		},
+		Resolve: func(context.Context, provider.ChallengeRequest) (Access, error) {
+			return Access{
+				AccountID:      42,
+				ProfileKey:     "acct:42",
+				AllowedOrigins: []string{"https://example.com"},
+				AutoVerify:     true,
+				Goal:           browser.Goal{Kind: string(provider.ChallengeTurnstile)},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	res, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{
+		Type: provider.ChallengeTurnstile,
+		URL:  target,
+	})
+	if err != nil {
+		t.Fatalf("SolveDetailed: %v", err)
+	}
+	if len(vision.attempts) != 1 || vision.attempts[0] != 1 {
+		t.Fatalf("expected exactly 1 VLM call at step 1, got %v", vision.attempts)
+	}
+	if len(sess.actions) != 1 {
+		t.Fatalf("expected exactly 1 click (no repeat clicks while verifying), got %d", len(sess.actions))
+	}
+	if slept < 3*challengeWaitIncrement {
+		t.Fatalf("expected at least 3 bounded wait increments (%v), got %v", 3*challengeWaitIncrement, slept)
+	}
+	if res.Solution.Cookies["cf_clearance"] != "cleared-tok" {
+		t.Fatalf("expected cf_clearance cookie returned, got %+v", res.Solution.Cookies)
+	}
+}
+
+func TestFSMTurnstileWaitTimeoutPromotesResident(t *testing.T) {
+	target := "https://example.com/app"
+	sess := &fsmTestSession{
+		states: []browser.State{
+			{URL: target, DocumentStatus: http.StatusForbidden, Challenge: true, ChallengePhase: "verifying"},
+		},
+	}
+	vision := &fsmTestVision{}
+	var slept time.Duration
+	s, err := New(Options{
+		Browser:                fsmTestFactory{session: sess},
+		Vision:                 vision,
+		MaxSteps:               2,
+		PassiveChecks:          1,
+		TurnstilePassiveChecks: 1,
+		PollInterval:           time.Millisecond,
+		Sleep: func(_ context.Context, d time.Duration) error {
+			slept += d
+			return nil
+		},
+		Resolve: func(context.Context, provider.ChallengeRequest) (Access, error) {
+			return Access{
+				AccountID:      7,
+				ProfileKey:     "acct:7",
+				AllowedOrigins: []string{"https://example.com"},
+				AutoVerify:     true,
+				Goal:           browser.Goal{Kind: string(provider.ChallengeTurnstile)},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = s.SolveDetailed(context.Background(), provider.ChallengeRequest{
+		Type: provider.ChallengeTurnstile,
+		URL:  target,
+	})
+	if !errors.Is(err, provider.ErrManualVerificationRequired) {
+		t.Fatalf("expected ErrManualVerificationRequired, got %v", err)
+	}
+	if slept != defaultChallengeWaitTimeout {
+		t.Fatalf("expected exact bounded timeout %v, got %v", defaultChallengeWaitTimeout, slept)
+	}
+	if len(vision.attempts) != 0 {
+		t.Fatalf("expected 0 VLM calls while verifying, got %d", len(vision.attempts))
+	}
+	if len(sess.promotedStates) != 1 || !sess.promotedStates[0].Challenge {
+		t.Fatalf("expected blocked Turnstile session to be promoted resident, got %+v", sess.promotedStates)
+	}
+}
+
+func TestFSM401ChallengeClearanceReturnsCookiesWithoutAutoVerify(t *testing.T) {
+	target := "https://example.com/api/user/self"
+	sess := &fsmTestSession{
+		states: []browser.State{
+			{URL: target, DocumentStatus: http.StatusUnauthorized, PageObserved: true},
+		},
+		cookies: []browser.Cookie{{Name: "cf_clearance", Value: "waf-ok", Domain: "example.com", Path: "/"}},
+	}
+	s, err := New(Options{
+		Browser:                fsmTestFactory{session: sess},
+		Vision:                 nil,
+		MaxSteps:               3,
+		PassiveChecks:          1,
+		TurnstilePassiveChecks: 1,
+		PollInterval:           time.Millisecond,
+		Sleep:                  func(context.Context, time.Duration) error { return nil },
+		Resolve: func(context.Context, provider.ChallengeRequest) (Access, error) {
+			return Access{
+				AccountID:      11,
+				ProfileKey:     "acct:11",
+				AllowedOrigins: []string{"https://example.com"},
+				AutoVerify:     false,
+				Goal:           browser.Goal{Kind: string(provider.ChallengeWAF)},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	res, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{
+		Type: provider.ChallengeWAF,
+		URL:  target,
+	})
+	if err != nil {
+		t.Fatalf("expected 401 clearance to return cookies cleanly, got %v", err)
+	}
+	if res.Solution.Cookies["cf_clearance"] != "waf-ok" {
+		t.Fatalf("expected cf_clearance cookie returned, got %+v", res.Solution.Cookies)
+	}
+}
+
+func TestFSMStaticRetryLoopEarlyStopsAsPermanent(t *testing.T) {
+	target := "https://example.com/checkin"
+	sess := &fsmTestSession{
+		states: []browser.State{
+			{URL: target, DocumentStatus: http.StatusOK, Ready: true, PageObserved: true},
+		},
+	}
+	vision := &fsmTestVision{
+		decisions: []llm.Decision{{Action: llm.ActionRetry}},
+	}
+	s, err := New(Options{
+		Browser:                fsmTestFactory{session: sess},
+		Vision:                 vision,
+		MaxSteps:               10,
+		PassiveChecks:          0,
+		TurnstilePassiveChecks: 0,
+		PollInterval:           time.Millisecond,
+		Sleep:                  func(context.Context, time.Duration) error { return nil },
+		Resolve: func(context.Context, provider.ChallengeRequest) (Access, error) {
+			return Access{
+				AccountID:      19,
+				ProfileKey:     "acct:19",
+				AllowedOrigins: []string{"https://example.com"},
+				Goal:           browser.Goal{Kind: "browser_action"},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = s.SolveDetailed(context.Background(), provider.ChallengeRequest{
+		URL: target,
+	})
+	var classified *ClassifiedError
+	if !errors.As(err, &classified) || classified.Category != "static_retry_loop" || !classified.NonRetryable() {
+		t.Fatalf("expected permanent static_retry_loop error, got %v", err)
+	}
+	if len(vision.attempts) != maxConsecutiveStaticRetries {
+		t.Fatalf("expected early stop at %d VLM calls, got %d (%v)", maxConsecutiveStaticRetries, len(vision.attempts), vision.attempts)
+	}
+}
+
+func TestFSMAutoVerifyGateFailClosedVsEnabled(t *testing.T) {
+	target := "https://example.com/app"
+	// AutoVerify=false must fail closed without calling VLM and promote resident.
+	sessBlocked := &fsmTestSession{
+		states: []browser.State{
+			{URL: target, DocumentStatus: http.StatusForbidden, Challenge: true},
+		},
+	}
+	visionBlocked := &fsmTestVision{
+		decisions: []llm.Decision{{Action: llm.ActionClickRef, Ref: "@e1"}},
+	}
+	sBlocked, err := New(Options{
+		Browser:                fsmTestFactory{session: sessBlocked},
+		Vision:                 visionBlocked,
+		MaxSteps:               3,
+		PassiveChecks:          1,
+		TurnstilePassiveChecks: 1,
+		PollInterval:           time.Millisecond,
+		Sleep:                  func(context.Context, time.Duration) error { return nil },
+		Resolve: func(context.Context, provider.ChallengeRequest) (Access, error) {
+			return Access{
+				AccountID:      21,
+				ProfileKey:     "acct:21",
+				AllowedOrigins: []string{"https://example.com"},
+				AutoVerify:     false,
+				Goal:           browser.Goal{Kind: string(provider.ChallengeTurnstile)},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = sBlocked.SolveDetailed(context.Background(), provider.ChallengeRequest{
+		Type: provider.ChallengeTurnstile,
+		URL:  target,
+	})
+	if !errors.Is(err, provider.ErrManualVerificationRequired) {
+		t.Fatalf("expected ErrManualVerificationRequired when auto_verify=false, got %v", err)
+	}
+	if len(visionBlocked.attempts) != 0 {
+		t.Fatalf("auto_verify=false must not call VLM, got %d calls", len(visionBlocked.attempts))
+	}
+	if len(sessBlocked.promotedStates) != 1 {
+		t.Fatalf("expected blocked session promoted resident, got %d", len(sessBlocked.promotedStates))
+	}
+}
+
+func TestFSMTurnstileStateResetsAcrossSubsequentChallenges(t *testing.T) {
+	target := "https://example.com/checkin"
+	sess := &fsmTestSession{
+		states: []browser.State{
+			// Passive check (1): initial Turnstile challenge.
+			{URL: target, DocumentStatus: http.StatusOK, Challenge: true},
+			// Step 1: initial Turnstile challenge -> click @e1 (arms turnstileWaitState).
+			{URL: target, DocumentStatus: http.StatusOK, Challenge: true},
+			// Step 2: challenge cleared -> non-challenge page -> click @e1 (must reset turnstileWaitState).
+			{URL: target, DocumentStatus: http.StatusOK, Ready: true, PageObserved: true},
+			// Step 3: a second Turnstile challenge appears -> must call VLM immediately, NOT enter 75s wait.
+			{URL: target, DocumentStatus: http.StatusOK, Challenge: true},
+			// Step 4: verified check-in completed!
+			{URL: target, DocumentStatus: http.StatusOK, Completed: true, Outcome: provider.CheckInOutcomeSucceeded, EvidenceLevel: provider.EvidenceNetwork},
+		},
+		cookies: []browser.Cookie{{Name: "session", Value: "ok", Domain: "example.com", Path: "/"}},
+	}
+	vision := &fsmTestVision{
+		decisions: []llm.Decision{
+			{Action: llm.ActionClickRef, Ref: "@e1"},
+			{Action: llm.ActionClickRef, Ref: "@e1"},
+			{Action: llm.ActionClickRef, Ref: "@e1"},
+		},
+	}
+	var slept time.Duration
+	s, err := New(Options{
+		Browser:                fsmTestFactory{session: sess},
+		Vision:                 vision,
+		MaxSteps:               5,
+		PassiveChecks:          1,
+		TurnstilePassiveChecks: 1,
+		PollInterval:           time.Millisecond,
+		Sleep: func(_ context.Context, d time.Duration) error {
+			slept += d
+			return nil
+		},
+		Resolve: func(context.Context, provider.ChallengeRequest) (Access, error) {
+			return Access{
+				AccountID:      25,
+				ProfileKey:     "acct:25",
+				AllowedOrigins: []string{"https://example.com"},
+				AutoVerify:     true,
+				Goal:           browser.Goal{Kind: "browser_action"},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	res, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{
+		URL: target,
+	})
+	if err != nil {
+		t.Fatalf("SolveDetailed: %v", err)
+	}
+	if !res.Solution.ActionCompleted || res.Solution.ActionOutcome != provider.CheckInOutcomeSucceeded {
+		t.Fatalf("expected succeeded check-in, got %+v", res.Solution)
+	}
+	if len(vision.attempts) != 3 || vision.attempts[0] != 1 || vision.attempts[1] != 2 || vision.attempts[2] != 3 {
+		t.Fatalf("expected strictly monotonic VLM attempts [1 2 3], got %v", vision.attempts)
+	}
+	if slept >= challengeWaitIncrement {
+		t.Fatalf("expected no stale Turnstile wait on second challenge, got slept=%v", slept)
+	}
+}
