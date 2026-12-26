@@ -168,15 +168,18 @@ func TestNewAPIBrowserActionMinimalPathStratifiedEvidence(t *testing.T) {
 			session.Account.Config.UserID = "7"
 			session.Account.Config.CheckIn.PagePath = "/checkin"
 
-			_, err := p.CheckIn(context.Background(), session)
-			var challenge *ChallengeError
-			if !errors.As(err, &challenge) || challenge.Challenge.URL != server.URL+"/checkin" || challenge.Challenge.Metadata["action"] != "browser_action" {
-				t.Fatalf("expected browser_action challenge targeting /checkin, got %v", err)
+			baseline, err := p.CaptureBrowserBaseline(context.Background(), session)
+			if err != nil || baseline == nil || !baseline.Valid {
+				t.Fatalf("expected valid in-memory baseline, got baseline=%+v err=%v", baseline, err)
+			}
+			req, err := p.BuildBrowserCheckInRequest(context.Background(), session, baseline)
+			if err != nil || req.URL != server.URL+"/checkin" || req.Metadata["action"] != "browser_action" {
+				t.Fatalf("expected browser_action request targeting /checkin, got req=%+v err=%v", req, err)
 			}
 
 			afterPhase = true
 			ctx := provider.ContextWithChallenge(context.Background(), tc.solution)
-			res, err := p.CheckIn(ctx, session)
+			res, err := p.ReconcileBrowserCheckIn(ctx, session, baseline, tc.solution)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -201,9 +204,22 @@ func TestNewAPIBrowserActionExpiredSessionProceedsToBrowserRelogin(t *testing.T)
 	session.Account.AuthMode = "cookie"
 	session.Account.CheckInMode = "browser_action"
 	session.Account.Config.CheckIn.PagePath = "/console"
+	baseline, err := p.CaptureBrowserBaseline(context.Background(), session)
+	if err != nil || baseline != nil {
+		t.Fatalf("expired cookie session should proceed with nil baseline for browser relogin, got baseline=%+v err=%v", baseline, err)
+	}
+	req, err := p.BuildBrowserCheckInRequest(context.Background(), session, baseline)
+	if err != nil || req.Metadata["action"] != "browser_action" || req.URL != server.URL+"/console" {
+		t.Fatalf("expected browser_action request targeting /console, got req=%+v err=%v", req, err)
+	}
+}
+
+func TestNewAPICheckInRejectsBrowserActionDirectCall(t *testing.T) {
+	p := New(nil)
+	session := testSession("https://site.test", provider.Credentials{"access_token": []byte("tok")})
+	session.Account.CheckInMode = "browser_action"
 	_, err := p.CheckIn(context.Background(), session)
-	var challenge *ChallengeError
-	if !errors.As(err, &challenge) || challenge.Challenge.Metadata["action"] != "browser_action" || challenge.Challenge.URL != server.URL+"/console" {
-		t.Fatalf("expired cookie session should proceed to browser_action relogin, got %v", err)
+	if err == nil || errors.Is(err, provider.ErrChallengeRequired) {
+		t.Fatalf("CheckIn must reject browser_action instead of returning ErrChallengeRequired, got %v", err)
 	}
 }

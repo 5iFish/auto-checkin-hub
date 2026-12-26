@@ -31,10 +31,9 @@ func envelopeJSON(data any) string {
 }
 func testSession(base string, creds provider.Credentials) provider.Session {
 	return provider.Session{
-		Account:         provider.SiteAccount{ID: 1, Name: "test", SiteType: provider.SiteNewAPI, BaseURL: base, Timezone: "UTC"},
-		Credentials:     creds,
-		Runtime:         &provider.AccountRuntimeState{},
-		BrowserBaseline: &provider.BrowserActionBaseline{},
+		Account:     provider.SiteAccount{ID: 1, Name: "test", SiteType: provider.SiteNewAPI, BaseURL: base, Timezone: "UTC"},
+		Credentials: creds,
+		Runtime:     &provider.AccountRuntimeState{},
 	}
 }
 

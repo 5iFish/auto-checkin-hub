@@ -122,15 +122,18 @@ func TestSub2APIBrowserActionMinimalPathStratifiedEvidence(t *testing.T) {
 			session.Account.CheckInMode = "browser_action"
 			session.Account.Config.CheckIn.PagePath = "/dashboard"
 
-			_, err := p.CheckIn(context.Background(), session)
-			var challenge *ChallengeError
-			if !errors.As(err, &challenge) || challenge.Challenge.URL != server.URL+"/dashboard" || challenge.Challenge.Metadata["action"] != "browser_action" {
-				t.Fatalf("expected browser_action challenge targeting /dashboard, got %v", err)
+			baseline, err := p.CaptureBrowserBaseline(context.Background(), session)
+			if err != nil || baseline == nil || !baseline.Valid {
+				t.Fatalf("expected valid in-memory baseline, got baseline=%+v err=%v", baseline, err)
+			}
+			req, err := p.BuildBrowserCheckInRequest(context.Background(), session, baseline)
+			if err != nil || req.URL != server.URL+"/dashboard" || req.Metadata["action"] != "browser_action" {
+				t.Fatalf("expected browser_action request targeting /dashboard, got req=%+v err=%v", req, err)
 			}
 
 			afterPhase = true
 			ctx := provider.ContextWithChallenge(context.Background(), tc.solution)
-			res, err := p.CheckIn(ctx, session)
+			res, err := p.ReconcileBrowserCheckIn(ctx, session, baseline, tc.solution)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -138,5 +141,15 @@ func TestSub2APIBrowserActionMinimalPathStratifiedEvidence(t *testing.T) {
 				t.Fatalf("got %+v, want succeeded=%v outcome=%q evidence=%q", res, tc.wantSucceeded, tc.wantOutcome, tc.wantEvidence)
 			}
 		})
+	}
+}
+
+func TestSub2APICheckInRejectsBrowserActionDirectCall(t *testing.T) {
+	p := New(nil)
+	session := testSession("https://site.test", provider.Credentials{"access_token": []byte("tok")})
+	session.Account.CheckInMode = "browser_action"
+	_, err := p.CheckIn(context.Background(), session)
+	if err == nil || errors.Is(err, provider.ErrChallengeRequired) {
+		t.Fatalf("CheckIn must reject browser_action instead of returning ErrChallengeRequired, got %v", err)
 	}
 }

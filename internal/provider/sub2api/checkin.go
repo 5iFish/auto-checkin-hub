@@ -11,31 +11,14 @@ import (
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
+	"github.com/5iFish/auto-checkin-hub/internal/provider/common"
 )
+
+var _ provider.BrowserCheckInProvider = (*Provider)(nil)
 
 var defaultCheckinPaths = []string{"/api/v1/user/checkin", "/api/v1/checkin", "/api/v1/users/checkin", "/api/user/checkin"}
 
-func (p *Provider) CheckIn(ctx context.Context, session provider.Session) (provider.CheckInResult, error) {
-	if session.Credentials == nil {
-		return provider.CheckInResult{}, errors.New("Sub2API credentials are missing")
-	}
-	var result provider.CheckInResult
-	var err error
-	switch session.Account.CheckInMode {
-	case "login":
-		result, err = p.checkInByLogin(ctx, session)
-	case "browser_action":
-		result, err = p.checkInByBrowserAction(ctx, session)
-	case "", "api":
-		result, err = p.checkInByAPI(ctx, session)
-	default:
-		return result, errors.New("unsupported check-in mode")
-	}
-	if err == nil && result.Succeeded && (result.Outcome == "" || result.Outcome == provider.CheckInOutcomeSucceeded || result.Outcome == provider.CheckInOutcomeAlreadyCheckedIn) {
-		if session.Runtime != nil {
-			session.Runtime.LastCheckInDate = time.Now().UTC().Format(time.RFC3339)
-		}
-	}
+func annotateChallengeError(err error, session provider.Session) {
 	var challenge *ChallengeError
 	if errors.As(err, &challenge) {
 		if challenge.Challenge.Metadata == nil {
@@ -47,6 +30,30 @@ func (p *Provider) CheckIn(ctx context.Context, session provider.Session) (provi
 			session.Runtime.ChallengeOrigin = target.Scheme + "://" + target.Host
 		}
 	}
+}
+
+func (p *Provider) CheckIn(ctx context.Context, session provider.Session) (provider.CheckInResult, error) {
+	if session.Credentials == nil {
+		return provider.CheckInResult{}, errors.New("Sub2API credentials are missing")
+	}
+	var result provider.CheckInResult
+	var err error
+	switch session.Account.CheckInMode {
+	case "login":
+		result, err = p.checkInByLogin(ctx, session)
+	case "browser_action":
+		return provider.CheckInResult{}, errors.New("browser_action check-in must use explicit BrowserCheckInProvider pipeline")
+	case "", "api":
+		result, err = p.checkInByAPI(ctx, session)
+	default:
+		return result, errors.New("unsupported check-in mode")
+	}
+	if err == nil && result.Succeeded && (result.Outcome == "" || result.Outcome == provider.CheckInOutcomeSucceeded || result.Outcome == provider.CheckInOutcomeAlreadyCheckedIn) {
+		if session.Runtime != nil {
+			session.Runtime.LastCheckInDate = time.Now().UTC().Format(time.RFC3339)
+		}
+	}
+	annotateChallengeError(err, session)
 	return result, err
 }
 
@@ -63,7 +70,7 @@ func (p *Provider) checkInByAPI(ctx context.Context, session provider.Session) (
 	}
 	paths := defaultCheckinPaths
 	if custom := strings.TrimSpace(session.Account.Config.CheckIn.APIPath); custom != "" {
-		if !validCheckinPath(custom) {
+		if !common.ValidRelativePath(custom) {
 			return provider.CheckInResult{}, errors.New("invalid custom check-in path")
 		}
 		paths = []string{custom}
@@ -151,12 +158,12 @@ func (p *Provider) checkInByAPI(ctx context.Context, session provider.Session) (
 			return provider.CheckInResult{}, err
 		}
 		message := valueString(lookupShallow(result, "message", "msg", "detail"))
-		if hasCheckInFailureMessage(message) {
+		if common.HasCheckInFailureMessage(message) {
 			return provider.CheckInResult{}, errors.New("Sub2API check-in rejected")
 		}
 		reward := lookupShallow(result, "reward", "reward_amount", "quota_awarded", "amount", "credits", "bonus", "points")
 		hasPositiveReward := reward != nil && valueFloat(reward) > 0
-		if isAlreadyCheckedInMessage(message) {
+		if common.IsAlreadyCheckedInMessage(message) {
 			return p.confirmAlreadyCheckedIn(ctx, session, path, statusPath, hasStatusEndpoint, quotaBefore)
 		}
 		if !hasPositiveSub2APICheckInProof(result, hasPositiveReward, message, session.Account.Timezone) {
@@ -229,7 +236,7 @@ func hasPositiveSub2APICheckInProof(result map[string]any, hasPositiveReward boo
 	if dateVal := valueString(lookupShallow(result, "checkin_date", "check_in_date", "date")); dateVal != "" {
 		return sameLocalDay(dateVal, time.Now(), timezone)
 	}
-	return hasCheckInSuccessMessage(message)
+	return common.HasCheckInSuccessMessage(message)
 }
 
 func isExplicitTrue(val any) bool {
@@ -260,14 +267,7 @@ func shallowEnabled(object map[string]any) any {
 }
 
 func validCheckinPath(path string) bool {
-	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.ContainsAny(path, "\\\r\n") {
-		return false
-	}
-	parsed, err := url.Parse(path)
-	if err != nil || parsed.Host != "" || parsed.Scheme != "" || parsed.Fragment != "" {
-		return false
-	}
-	return !strings.Contains(parsed.Path, "..") && !strings.Contains(parsed.Path, "\\") && !strings.HasPrefix(parsed.Path, "//")
+	return common.ValidRelativePath(path)
 }
 func checkedIn(object map[string]any) bool {
 	keys := []string{"checked_in_today", "already_checked_in", "checked_in", "is_checked_in", "signed_today", "claimed_today"}
@@ -374,76 +374,83 @@ func sameLocalDay(value string, now time.Time, timezone string) bool {
 	return false
 }
 
-func (p *Provider) checkInByBrowserAction(ctx context.Context, session provider.Session) (provider.CheckInResult, error) {
-	solution, solved := provider.ChallengeFromContext(ctx)
-	var baseline provider.BrowserActionBaseline
-	if session.BrowserBaseline != nil {
-		baseline = *session.BrowserBaseline
-	}
-	hasBaseline := baseline.Valid && !baseline.CapturedAt.IsZero() && time.Since(baseline.CapturedAt) <= 10*time.Minute
-
-	if solved && (solution.ActionCompleted || solution.ActionExecuted || solution.ActionOutcome != "") {
-		return p.reconcileBrowserAction(ctx, session, solution, baseline, hasBaseline)
-	}
-
+func resolveBrowserCheckInPagePath(session provider.Session) (string, error) {
 	path := strings.TrimSpace(session.Account.Config.CheckIn.PagePath)
 	if path == "" {
 		path = provider.DefaultCheckInPagePath(provider.SiteSub2API)
 	}
-	if !validCheckinPath(path) {
-		return provider.CheckInResult{}, errors.New("invalid check-in page path")
+	if !common.ValidRelativePath(path) {
+		return "", errors.New("invalid check-in page path")
+	}
+	return path, nil
+}
+
+// CaptureBrowserBaseline captures an optional in-memory Tier-3 allowance
+// baseline before executing a browser_action check-in. Real WAF/Turnstile/OAuth
+// or login challenges propagate uniformly via ErrChallengeRequired so the
+// Runner's challenge recovery middleware resolves them consistently with NewAPI.
+func (p *Provider) CaptureBrowserBaseline(ctx context.Context, session provider.Session) (*provider.BrowserActionBaseline, error) {
+	if session.Credentials == nil {
+		return nil, errors.New("Sub2API credentials are missing")
+	}
+	if _, err := resolveBrowserCheckInPagePath(session); err != nil {
+		return nil, err
+	}
+	if _, err := normalizeBaseURL(session.Account.BaseURL); err != nil {
+		return nil, err
+	}
+	before, err := p.GetProfile(ctx, session)
+	if err != nil {
+		annotateChallengeError(err, session)
+		if isChallengeError(err) || !common.CanReloginInBrowser(session) {
+			return nil, err
+		}
+		return nil, nil
+	}
+	return &provider.BrowserActionBaseline{
+		Total:       profileTotal(before),
+		QuotaBefore: before.Quota,
+		CapturedAt:  time.Now().UTC(),
+		Valid:       true,
+	}, nil
+}
+
+// BuildBrowserCheckInRequest builds the explicit browser_action goal request
+// targeting the account's configured check-in page.
+func (p *Provider) BuildBrowserCheckInRequest(_ context.Context, session provider.Session, baseline *provider.BrowserActionBaseline) (provider.ChallengeRequest, error) {
+	path, err := resolveBrowserCheckInPagePath(session)
+	if err != nil {
+		return provider.ChallengeRequest{}, err
 	}
 	base, err := normalizeBaseURL(session.Account.BaseURL)
 	if err != nil {
-		return provider.CheckInResult{}, err
+		return provider.ChallengeRequest{}, err
 	}
-	target := base + path
-	challenge := newChallenge(target, provider.ChallengeUnknown, nil, "打开账号页面，完成验证并点击每日签到或领取福利按钮，然后按分层证据核验结果。")
-
-	// A site login or verification during the optional Tier 3 preflight belongs
-	// to this page action. The solver returns here after any local login.
-	before, err := p.GetProfile(ctx, session)
 	baselineMeta := ""
-	if err != nil {
-		var verification *ChallengeError
-		if errors.As(err, &verification) && verification.Challenge.Metadata["action"] != "oauth" {
-			challenge.Challenge.Type = verification.Challenge.Type
-			challenge.RetryAfter = verification.RetryAfter
-		} else if isChallengeError(err) || !canReloginInBrowser(session) {
-			return provider.CheckInResult{}, err
-		}
-		if session.BrowserBaseline != nil {
-			*session.BrowserBaseline = provider.BrowserActionBaseline{}
-		}
-	} else {
-		total := profileTotal(before)
-		baselineMeta = strconv.FormatInt(total, 10)
-		if session.BrowserBaseline != nil {
-			*session.BrowserBaseline = provider.BrowserActionBaseline{
-				Total:       total,
-				QuotaBefore: before.Quota,
-				CapturedAt:  time.Now().UTC(),
-				Valid:       true,
-			}
-		}
+	if baseline != nil && baseline.Valid {
+		baselineMeta = strconv.FormatInt(baseline.Total, 10)
 	}
-	challenge.Challenge.Metadata = map[string]string{
+	req := newChallenge(base+path, provider.ChallengeUnknown, nil, "打开账号页面，完成验证并点击每日签到或领取福利按钮，然后按分层证据核验结果。").Challenge
+	req.AccountID = session.Account.ID
+	req.Metadata = map[string]string{
 		"action":       "browser_action",
 		"verification": "stratified_evidence",
 		"baseline":     baselineMeta,
 		"checkin_path": session.Account.Config.CheckIn.APIPath,
+		"account_id":   strconv.FormatInt(session.Account.ID, 10),
+		"base_url":     base,
 	}
-	return provider.CheckInResult{}, challenge
+	return req, nil
 }
 
-func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.Session, solution provider.ChallengeSolution, baseline provider.BrowserActionBaseline, hasBaseline bool) (provider.CheckInResult, error) {
+// ReconcileBrowserCheckIn reconciles browser solver stratified evidence with
+// the optional in-memory pre-action allowance baseline.
+func (p *Provider) ReconcileBrowserCheckIn(ctx context.Context, session provider.Session, baseline *provider.BrowserActionBaseline, solution provider.ChallengeSolution) (provider.CheckInResult, error) {
 	now := time.Now().UTC()
 	var delta int64
 	var deltaKnown bool
-	var quotaBefore, quotaAfter *int64
-	if hasBaseline {
-		qb := baseline.QuotaBefore
-		quotaBefore = &qb
+	var quotaAfter *int64
+	if common.BaselineFresh(baseline, now, common.DefaultBaselineMaxAge) {
 		if after, err := p.GetProfile(ctx, session); err == nil {
 			delta = profileTotal(after) - baseline.Total
 			deltaKnown = true
@@ -451,101 +458,21 @@ func (p *Provider) reconcileBrowserAction(ctx context.Context, session provider.
 			quotaAfter = &qa
 		}
 	}
-
-	// Tier 1 / Tier 2 verified already checked in.
-	if solution.ActionOutcome == provider.CheckInOutcomeAlreadyCheckedIn {
-		level := solution.EvidenceLevel
-		if level == "" {
-			level = provider.EvidenceDOMState
+	res := common.ReconcileBrowserAction(common.ReconcileInput{
+		Solution:           solution,
+		Baseline:           baseline,
+		AfterQuota:         quotaAfter,
+		Delta:              delta,
+		DeltaKnown:         deltaKnown,
+		Now:                now,
+		FormatReward:       moneyString,
+		QuotaDeltaSummary:  "allowance increased after browser check-in action",
+		NoEvidenceFallback: "no verified network, DOM state, or allowance increase evidence observed",
+	})
+	if res.Succeeded && (res.Outcome == "" || res.Outcome == provider.CheckInOutcomeSucceeded || res.Outcome == provider.CheckInOutcomeAlreadyCheckedIn) {
+		if session.Runtime != nil {
+			session.Runtime.LastCheckInDate = now.Format(time.RFC3339)
 		}
-		return provider.CheckInResult{
-			Succeeded:       true,
-			Outcome:         provider.CheckInOutcomeAlreadyCheckedIn,
-			EvidenceLevel:   level,
-			EvidenceSummary: solution.EvidenceSummary,
-			Message:         "already checked in today",
-			QuotaBefore:     quotaBefore,
-			QuotaAfter:      quotaAfter,
-			CheckedAt:       now,
-		}, nil
 	}
-
-	// Tier 1 (network) or Tier 2 (dom_state) verified success — works even when
-	// balance/subscription allowance does not change immediately.
-	if solution.ActionOutcome == provider.CheckInOutcomeSucceeded &&
-		(solution.EvidenceLevel == provider.EvidenceNetwork || solution.EvidenceLevel == provider.EvidenceDOMState) {
-		reward := ""
-		if deltaKnown && delta > 0 {
-			reward = moneyString(delta)
-		}
-		return provider.CheckInResult{
-			Succeeded:       true,
-			Outcome:         provider.CheckInOutcomeSucceeded,
-			EvidenceLevel:   solution.EvidenceLevel,
-			EvidenceSummary: solution.EvidenceSummary,
-			Message:         "browser action check-in succeeded",
-			Reward:          reward,
-			QuotaBefore:     quotaBefore,
-			QuotaAfter:      quotaAfter,
-			CheckedAt:       now,
-		}, nil
-	}
-
-	if solution.ActionOutcome == provider.CheckInOutcomeFailed {
-		return provider.CheckInResult{
-			Succeeded:       false,
-			Outcome:         provider.CheckInOutcomeFailed,
-			EvidenceLevel:   provider.EvidenceNone,
-			EvidenceSummary: solution.EvidenceSummary,
-			Message:         "browser action check-in failed",
-			QuotaBefore:     quotaBefore,
-			QuotaAfter:      quotaAfter,
-			CheckedAt:       now,
-		}, nil
-	}
-
-	// Tier 3 (auxiliary quota/subscription allowance delta): requires an actual
-	// check-in action executed in the browser AND a positive allowance delta.
-	if solution.ActionExecuted && deltaKnown && delta > 0 {
-		return provider.CheckInResult{
-			Succeeded:       true,
-			Outcome:         provider.CheckInOutcomeSucceeded,
-			EvidenceLevel:   provider.EvidenceQuotaDelta,
-			EvidenceSummary: "allowance increased after browser check-in action",
-			Message:         "browser action check-in succeeded",
-			Reward:          moneyString(delta),
-			QuotaBefore:     quotaBefore,
-			QuotaAfter:      quotaAfter,
-			CheckedAt:       now,
-		}, nil
-	}
-
-	summary := solution.EvidenceSummary
-	if summary == "" {
-		summary = "no verified network, DOM state, or allowance increase evidence observed"
-	}
-	return provider.CheckInResult{
-		Succeeded:       false,
-		Outcome:         provider.CheckInOutcomeUnknown,
-		EvidenceLevel:   provider.EvidenceNone,
-		EvidenceSummary: summary,
-		Message:         "browser action completed but no verified check-in evidence was observed",
-		QuotaBefore:     quotaBefore,
-		QuotaAfter:      quotaAfter,
-		CheckedAt:       now,
-	}, nil
-}
-
-func canReloginInBrowser(session provider.Session) bool {
-	switch session.Account.AuthMode {
-	case "password":
-		return credentialsValue(session, "username") != "" && credentialsValue(session, "password") != ""
-	case "oauth":
-		return strings.TrimSpace(session.Account.Config.OAuthProvider) != "" &&
-			(credentialsValue(session, "oauth_cookie") != "" || (credentialsValue(session, "oauth_username") != "" && credentialsValue(session, "oauth_password") != ""))
-	case "cookie":
-		return credentialsValue(session, "cookie") != ""
-	default:
-		return false
-	}
+	return res, nil
 }

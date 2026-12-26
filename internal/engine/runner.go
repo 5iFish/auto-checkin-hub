@@ -341,18 +341,189 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 			CheckInMode: account.CheckInMode,
 			Config:      account.Config,
 		},
-		Credentials:     creds,
-		Runtime:         &snapshot.Runtime,
-		BrowserBaseline: &provider.BrowserActionBaseline{},
+		Credentials: creds,
+		Runtime:     &snapshot.Runtime,
 	}
-	// Keep the proxy/manual context separate from one-use browser callbacks.
-	baseCtx := ctx
-	flush := func() error {
-		// A cancelled network call may still have rotated credentials.
-		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
-		defer cancel()
-		return snapshot.Flush(saveCtx)
+	rc := &accountRunContext{
+		jobID:          jobID,
+		account:        account,
+		attemptedPlan:  attemptedPlan,
+		startedAt:      startedAt,
+		wallStart:      wallStart,
+		baseCtx:        ctx,
+		provider:       p,
+		snapshot:       snapshot,
+		session:        session,
+		acquireBrowser: acquireBrowser,
 	}
+	r.runAccount(rc)
+}
+
+type accountRunContext struct {
+	jobID          string
+	account        storage.Account
+	attemptedPlan  *time.Time
+	startedAt      time.Time
+	wallStart      time.Time
+	baseCtx        context.Context
+	provider       provider.SiteProvider
+	snapshot       *storage.CredentialSnapshot
+	session        provider.Session
+	acquireBrowser func(context.Context) error
+	attempts       int
+}
+
+func (rc *accountRunContext) flush() error {
+	// A cancelled network call may still have rotated credentials.
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(rc.baseCtx), 5*time.Second)
+	defer cancel()
+	return rc.snapshot.Flush(saveCtx)
+}
+
+type recoveryOutcome struct {
+	manualVerification bool
+	challenge          provider.ChallengeRequest
+	errorCategory      string
+	auditRecorded      bool
+	casConflict        bool
+	fatalErr           error
+	lastErr            error
+}
+
+// runAccount dispatches explicitly by checkin_mode:
+//   - browser_action (when provider implements BrowserCheckInProvider) runs the
+//     explicit 3-step pipeline: CaptureBrowserBaseline -> Solver -> ReconcileBrowserCheckIn.
+//   - api / login runs the HTTP CheckIn pipeline with ErrChallengeRequired
+//     reserved strictly for genuine WAF/Turnstile/OAuth/login interruptions.
+func (r *Runner) runAccount(rc *accountRunContext) {
+	if rc.account.CheckInMode == "browser_action" {
+		if bp, ok := rc.provider.(provider.BrowserCheckInProvider); ok {
+			r.runBrowserCheckInPipeline(rc, bp)
+			return
+		}
+	}
+	r.runHTTPCheckInPipeline(rc)
+}
+
+func (r *Runner) runHTTPCheckInPipeline(rc *accountRunContext) {
+	result, outcome := runWithChallengeRecovery(r, rc, func(ctx context.Context) (provider.CheckInResult, error) {
+		return rc.provider.CheckIn(ctx, rc.session)
+	})
+	if r.handleRecoveryTerminal(rc, outcome) {
+		return
+	}
+	r.finishCheckInResult(rc, result)
+}
+
+func (r *Runner) runBrowserCheckInPipeline(rc *accountRunContext, bp provider.BrowserCheckInProvider) {
+	// Stage 1: Capture optional pure in-memory Tier-3 baseline. Any genuine
+	// WAF/Turnstile/OAuth/login challenge during preflight is resolved via the
+	// shared challenge recovery middleware without consuming Stage 2's budget.
+	baseline, outcome := runWithChallengeRecovery(r, rc, func(ctx context.Context) (*provider.BrowserActionBaseline, error) {
+		return bp.CaptureBrowserBaseline(ctx, rc.session)
+	})
+	if r.handleRecoveryTerminal(rc, outcome) {
+		return
+	}
+
+	// Stage 2: Build explicit browser_action goal request and run the Solver.
+	req, err := bp.BuildBrowserCheckInRequest(rc.baseCtx, rc.session, baseline)
+	if err != nil {
+		r.finishFailure(rc, err, classifyErrorLabel(err))
+		return
+	}
+	req.AccountID = rc.account.ID
+	if r.solver == nil {
+		r.finishManualVerification(rc.jobID, rc.account, rc.attemptedPlan, max(rc.attempts, 1), req, "challenge_required", false, rc.wallStart)
+		return
+	}
+	if err := rc.acquireBrowser(rc.baseCtx); err != nil {
+		r.fail(rc.jobID, rc.account.ID, err, rc.attemptedPlan)
+		return
+	}
+	solution, solveOutcome := r.solveBrowserActionStep(rc, req)
+	if r.handleRecoveryTerminal(rc, solveOutcome) {
+		return
+	}
+	if err := rc.snapshot.Reload(rc.baseCtx); err != nil {
+		r.fail(rc.jobID, rc.account.ID, errors.New("failed to reload browser credentials"), rc.attemptedPlan)
+		return
+	}
+
+	// Stage 3: Reconcile stratified evidence against the pure in-memory baseline.
+	reconcileCtx := provider.ContextWithChallenge(rc.baseCtx, solution)
+	result, err := bp.ReconcileBrowserCheckIn(reconcileCtx, rc.session, baseline, solution)
+	if saveErr := rc.flush(); saveErr != nil {
+		r.fail(rc.jobID, rc.account.ID, errors.New("failed to save rotated credentials (CAS conflict)"), rc.attemptedPlan)
+		return
+	}
+	if err != nil {
+		r.finishFailure(rc, err, classifyErrorLabel(err))
+		return
+	}
+	r.finishCheckInResult(rc, result)
+}
+
+func (r *Runner) solveBrowserActionStep(rc *accountRunContext, req provider.ChallengeRequest) (provider.ChallengeSolution, recoveryOutcome) {
+	var lastErr error
+	var lastCategory string
+	timeoutRetries := 0
+	for retry := 0; retry <= maxRetries; retry++ {
+		rc.attempts++
+		r.updateJob(rc.jobID, func(j *Job) { j.Attempts = rc.attempts })
+		solveStart := time.Now()
+		solution, solveErr := r.solver.Solve(rc.baseCtx, req)
+		if solveErr == nil {
+			if solution.ActionOutcome == "" && solution.EvidenceLevel == provider.EvidenceNone {
+				log.Printf("checkin page_observed job=%s account=%d attempt=%d duration_ms=%d business_confirmation=pending evidence=none", rc.jobID, rc.account.ID, rc.attempts, time.Since(solveStart).Milliseconds())
+			} else {
+				log.Printf("checkin solve_ok job=%s account=%d attempt=%d duration_ms=%d outcome=%s evidence=%s", rc.jobID, rc.account.ID, rc.attempts, time.Since(solveStart).Milliseconds(), solution.ActionOutcome, solution.EvidenceLevel)
+			}
+			return solution, recoveryOutcome{}
+		}
+		if errors.Is(solveErr, provider.ErrManualVerificationRequired) {
+			audited := false
+			var auditState interface{ AuditRecorded() bool }
+			if errors.As(solveErr, &auditState) {
+				audited = auditState.AuditRecorded()
+			}
+			return provider.ChallengeSolution{}, recoveryOutcome{
+				manualVerification: true,
+				challenge:          req,
+				errorCategory:      classifyErrorLabel(solveErr),
+				auditRecorded:      audited,
+			}
+		}
+		lastCategory = classifyErrorLabel(solveErr)
+		lastErr = sanitizedSolverError{cause: solveErr, summary: summarizeSolveError(solveErr)}
+		log.Printf("checkin solve_failed job=%s account=%d attempt=%d duration_ms=%d category=%s", rc.jobID, rc.account.ID, rc.attempts, time.Since(solveStart).Milliseconds(), lastCategory)
+		if hasNonRetryableCause(solveErr) || rc.baseCtx.Err() != nil {
+			break
+		}
+		if isTimeoutError(solveErr) {
+			timeoutRetries++
+			if timeoutRetries > maxTimeoutRetries {
+				log.Printf("checkin timeout_retry_budget_exhausted job=%s account=%d attempts=%d duration_ms=%d", rc.jobID, rc.account.ID, rc.attempts, time.Since(rc.wallStart).Milliseconds())
+				break
+			}
+		}
+		if retry == maxRetries {
+			break
+		}
+		delay := retryDelay(retry+1, solveErr, r.random)
+		if sleepErr := r.sleep(rc.baseCtx, delay); sleepErr != nil {
+			if lastErr == nil {
+				lastErr = sleepErr
+			}
+			break
+		}
+	}
+	return provider.ChallengeSolution{}, recoveryOutcome{lastErr: lastErr, errorCategory: lastCategory}
+}
+
+func runWithChallengeRecovery[T any](r *Runner, rc *accountRunContext, op func(context.Context) (T, error)) (T, recoveryOutcome) {
+	var zero T
+	ctx := rc.baseCtx
 	var lastErr error
 	var lastCategory string
 	var lastSolverErr error
@@ -360,16 +531,18 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 	lastSolverKey := ""
 	timeoutRetries := 0
 	solvedChallengeKey := ""
+
 	for retry := 0; retry <= maxRetries; retry++ {
-		r.updateJob(jobID, func(j *Job) { j.Attempts = retry + 1 })
-		attemptOAuthState := snapshot.Runtime.OAuthState
+		rc.attempts++
+		r.updateJob(rc.jobID, func(j *Job) { j.Attempts = rc.attempts })
+		attemptOAuthState := rc.snapshot.Runtime.OAuthState
 		attemptStart := time.Now()
-		result, runErr := p.CheckIn(ctx, session)
+		value, runErr := op(ctx)
 		var rotated interface{ RotatedCredentials() provider.Credentials }
 		if errors.As(runErr, &rotated) {
-			for name, value := range rotated.RotatedCredentials() {
+			for name, v := range rotated.RotatedCredentials() {
 				if storage.IsSecretKey(name) {
-					session.Credentials[name] = append([]byte(nil), value...)
+					rc.session.Credentials[name] = append([]byte(nil), v...)
 				}
 			}
 		}
@@ -379,108 +552,26 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 		}
 		if errors.Is(runErr, provider.ErrChallengeRequired) && errors.As(runErr, &challengeErr) {
 			challenge = challengeErr.ChallengeRequest()
-			challenge.AccountID = account.ID
+			challenge.AccountID = rc.account.ID
 			if state := challenge.Metadata["state"]; state != "" {
 				if solution, ok := provider.ChallengeFromContext(ctx); ok && solution.Code != "" && attemptOAuthState != "" && state != attemptOAuthState {
 					// The provider consumed a one-use code while rotating to a new OAuth state.
 					// Never carry the old code into a challenge for the new flow.
-					ctx = baseCtx
+					ctx = rc.baseCtx
 				}
-				snapshot.Runtime.OAuthState = state
+				rc.snapshot.Runtime.OAuthState = state
 			}
 		}
-		if solution, ok := provider.ChallengeFromContext(ctx); ok && solution.Code != "" && (snapshot.Runtime.OAuthState == "" || snapshot.Runtime.OAuthState != attemptOAuthState) {
+		if solution, ok := provider.ChallengeFromContext(ctx); ok && solution.Code != "" && (rc.snapshot.Runtime.OAuthState == "" || rc.snapshot.Runtime.OAuthState != attemptOAuthState) {
 			// Once the provider consumes this stage and clears or rotates state,
 			// discard its one-use code before the next attempt.
-			ctx = baseCtx
+			ctx = rc.baseCtx
 		}
-		if saveErr := flush(); saveErr != nil {
-			r.fail(jobID, account.ID, errors.New("failed to save rotated credentials (CAS conflict)"), attemptedPlan)
-			return
+		if saveErr := rc.flush(); saveErr != nil {
+			return zero, recoveryOutcome{casConflict: true}
 		}
 		if runErr == nil {
-			result.Message = redactMessage(result.Message, creds, &snapshot.Runtime)
-			result.EvidenceSummary = redactMessage(result.EvidenceSummary, creds, &snapshot.Runtime)
-			outcome := resolveCheckInOutcome(result)
-			already := outcome == provider.CheckInOutcomeAlreadyCheckedIn
-			status, jobStatus := "failed", JobFailed
-			switch outcome {
-			case provider.CheckInOutcomeSucceeded:
-				status, jobStatus = "succeeded", JobSucceeded
-			case provider.CheckInOutcomeAlreadyCheckedIn:
-				status, jobStatus = "already_checked_in", JobAlreadyCheckedIn
-			case provider.CheckInOutcomeUnknown:
-				status, jobStatus = "unknown", JobUnknown
-			default:
-				status, jobStatus = "failed", JobFailed
-			}
-			quotaBefore := result.QuotaBefore
-			quotaAfter := result.QuotaAfter
-			if outcome == provider.CheckInOutcomeSucceeded || outcome == provider.CheckInOutcomeAlreadyCheckedIn {
-				refreshedProfile, refreshErr := r.refreshUsageCacheAfterCheckIn(ctx, account, p, session)
-				if refreshErr != nil {
-					log.Printf("post-checkin usage refresh failed for account %d (%s): %v", account.ID, account.Name, redactMessage(refreshErr.Error(), creds, &snapshot.Runtime))
-				} else if refreshedProfile != nil && quotaAfter == nil {
-					q := refreshedProfile.Quota
-					quotaAfter = &q
-				}
-				// Refresh may rotate a cookie/token before a later profile request fails;
-				// flush on every terminal refresh outcome, not only successful profiles.
-				if flushErr := flush(); flushErr != nil {
-					log.Printf("post-checkin credential flush warning for account %d: %v", account.ID, flushErr)
-				}
-			}
-			logMessage := result.Message
-			if result.EvidenceLevel != "" && result.EvidenceLevel != provider.EvidenceNone && !strings.Contains(logMessage, "["+string(result.EvidenceLevel)+"]") {
-				if logMessage != "" {
-					logMessage += " [" + string(result.EvidenceLevel) + "]"
-				} else {
-					logMessage = "[" + string(result.EvidenceLevel) + "]"
-				}
-			}
-			checked := result.CheckedAt
-			if checked.IsZero() {
-				checked = r.now().UTC()
-			}
-			record := storage.CheckInRecord{
-				StartedAt:       &startedAt,
-				AttemptedPlanAt: attemptedPlan,
-				Status:          status,
-				Outcome:         string(outcome),
-				Message:         logMessage,
-				Reward:          result.Reward,
-				QuotaBefore:     quotaBefore,
-				QuotaAfter:      quotaAfter,
-				EvidenceLevel:   string(result.EvidenceLevel),
-				CheckedInAt:     checked,
-			}
-			saveCtx, saveCancel := r.terminalContext()
-			saveErr := r.store.SaveCheckInRecord(saveCtx, account.ID, record)
-			saveCancel()
-			if saveErr != nil {
-				log.Printf("checkin job=%s account=%d persist result failed: %v", jobID, account.ID, saveErr)
-				r.fail(jobID, account.ID, errors.New("failed to store check-in result"), attemptedPlan)
-				return
-			}
-			r.updateJob(jobID, func(j *Job) {
-				j.Outcome = outcome
-				j.EvidenceLevel = result.EvidenceLevel
-				j.EvidenceSummary = result.EvidenceSummary
-				j.Reward = result.Reward
-				j.Already = already
-			})
-			errText := ""
-			if jobStatus == JobUnknown || jobStatus == JobFailed {
-				errText = logMessage
-				if jobStatus == JobUnknown {
-					alertCtx, alertCancel := r.terminalContext()
-					r.notifyAlert(alertCtx, account, logMessage)
-					alertCancel()
-				}
-			}
-			log.Printf("checkin done job=%s account=%d status=%s outcome=%s evidence=%s attempts=%d duration_ms=%d", jobID, account.ID, jobStatus, outcome, result.EvidenceLevel, retry+1, time.Since(wallStart).Milliseconds())
-			r.finish(jobID, jobStatus, logMessage, errText)
-			return
+			return value, recoveryOutcome{}
 		}
 		lastErr = runErr
 		lastCategory = classifyErrorLabel(runErr)
@@ -490,8 +581,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 		timedOut := isTimeoutError(runErr)
 		if errors.Is(runErr, provider.ErrChallengeRequired) {
 			if challengeErr == nil {
-				r.finishManualVerification(jobID, account, attemptedPlan, retry+1, provider.ChallengeRequest{}, lastCategory, false, wallStart)
-				return
+				return zero, recoveryOutcome{manualVerification: true, errorCategory: lastCategory}
 			}
 			challengeKey := strings.Join([]string{string(challenge.Type), challenge.Metadata["action"], challenge.Metadata["provider"], challenge.Metadata["callback_url"]}, "|")
 			if lastSolverKey != "" && lastSolverKey != challengeKey {
@@ -499,13 +589,11 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 			}
 			challengeAttemptKey := challengeKey + "|" + challenge.Metadata["state"]
 			if challengeAttemptKey == solvedChallengeKey {
-				r.finishManualVerification(jobID, account, attemptedPlan, retry+1, challenge, lastCategory, false, wallStart)
-				return
+				return zero, recoveryOutcome{manualVerification: true, challenge: challenge, errorCategory: lastCategory}
 			}
 			if retry == maxRetries {
 				if lastSolverErr == nil && (challenge.Type == provider.ChallengeWAF || challenge.Type == provider.ChallengeTurnstile) {
-					r.finishManualVerification(jobID, account, attemptedPlan, retry+1, challenge, lastCategory, false, wallStart)
-					return
+					return zero, recoveryOutcome{manualVerification: true, challenge: challenge, errorCategory: lastCategory}
 				}
 				if lastSolverErr != nil {
 					lastErr, lastCategory = lastSolverErr, lastSolverCategory
@@ -513,12 +601,10 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 				break
 			}
 			if r.solver == nil {
-				r.finishManualVerification(jobID, account, attemptedPlan, retry+1, challenge, lastCategory, false, wallStart)
-				return
+				return zero, recoveryOutcome{manualVerification: true, challenge: challenge, errorCategory: lastCategory}
 			}
-			if err := acquireBrowser(ctx); err != nil {
-				r.fail(jobID, account.ID, err, attemptedPlan)
-				return
+			if err := rc.acquireBrowser(ctx); err != nil {
+				return zero, recoveryOutcome{fatalErr: err}
 			}
 			solveStart := time.Now()
 			solution, solveErr := r.solver.Solve(ctx, challenge)
@@ -530,12 +616,16 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 					if errors.As(solveErr, &auditState) {
 						audited = auditState.AuditRecorded()
 					}
-					r.finishManualVerification(jobID, account, attemptedPlan, retry+1, challenge, classifyErrorLabel(solveErr), audited, wallStart)
-					return
+					return zero, recoveryOutcome{
+						manualVerification: true,
+						challenge:          challenge,
+						errorCategory:      classifyErrorLabel(solveErr),
+						auditRecorded:      audited,
+					}
 				}
 				lastCategory = classifyErrorLabel(solveErr)
 				lastSolverErr, lastSolverCategory, lastSolverKey = sanitizedSolverError{cause: solveErr, summary: summarizeSolveError(solveErr)}, lastCategory, challengeKey
-				log.Printf("checkin solve_failed job=%s account=%d attempt=%d duration_ms=%d category=%s", jobID, account.ID, retry+1, time.Since(solveStart).Milliseconds(), lastCategory)
+				log.Printf("checkin solve_failed job=%s account=%d attempt=%d duration_ms=%d category=%s", rc.jobID, rc.account.ID, rc.attempts, time.Since(solveStart).Milliseconds(), lastCategory)
 				lastErr = lastSolverErr
 				if hasNonRetryableCause(solveErr) {
 					break
@@ -546,20 +636,19 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 				lastSolverErr, lastSolverCategory, lastSolverKey = nil, "", ""
 				solvedChallengeKey = challengeKey + "|" + challenge.Metadata["state"]
 				if solution.ActionOutcome == "" && solution.EvidenceLevel == provider.EvidenceNone {
-					log.Printf("checkin page_observed job=%s account=%d attempt=%d duration_ms=%d business_confirmation=pending evidence=none", jobID, account.ID, retry+1, time.Since(solveStart).Milliseconds())
+					log.Printf("checkin page_observed job=%s account=%d attempt=%d duration_ms=%d business_confirmation=pending evidence=none", rc.jobID, rc.account.ID, rc.attempts, time.Since(solveStart).Milliseconds())
 				} else {
-					log.Printf("checkin solve_ok job=%s account=%d attempt=%d duration_ms=%d outcome=%s evidence=%s", jobID, account.ID, retry+1, time.Since(solveStart).Milliseconds(), solution.ActionOutcome, solution.EvidenceLevel)
+					log.Printf("checkin solve_ok job=%s account=%d attempt=%d duration_ms=%d outcome=%s evidence=%s", rc.jobID, rc.account.ID, rc.attempts, time.Since(solveStart).Milliseconds(), solution.ActionOutcome, solution.EvidenceLevel)
 				}
-				if err := snapshot.Reload(ctx); err != nil {
-					r.fail(jobID, account.ID, errors.New("failed to reload browser credentials"), attemptedPlan)
-					return
+				if err := rc.snapshot.Reload(ctx); err != nil {
+					return zero, recoveryOutcome{fatalErr: errors.New("failed to reload browser credentials")}
 				}
 				ctx = provider.ContextWithChallenge(ctx, solution)
 				continue
 			}
 		} else {
 			lastSolverErr, lastSolverCategory, lastSolverKey = nil, "", ""
-			log.Printf("checkin attempt_failed job=%s account=%d attempt=%d duration_ms=%d category=%s", jobID, account.ID, retry+1, time.Since(attemptStart).Milliseconds(), lastCategory)
+			log.Printf("checkin attempt_failed job=%s account=%d attempt=%d duration_ms=%d category=%s", rc.jobID, rc.account.ID, rc.attempts, time.Since(attemptStart).Milliseconds(), lastCategory)
 		}
 		if ctx.Err() != nil {
 			if lastErr == nil {
@@ -570,7 +659,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 		if timedOut {
 			timeoutRetries++
 			if timeoutRetries > maxTimeoutRetries {
-				log.Printf("checkin timeout_retry_budget_exhausted job=%s account=%d attempts=%d duration_ms=%d", jobID, account.ID, retry+1, time.Since(wallStart).Milliseconds())
+				log.Printf("checkin timeout_retry_budget_exhausted job=%s account=%d attempts=%d duration_ms=%d", rc.jobID, rc.account.ID, rc.attempts, time.Since(rc.wallStart).Milliseconds())
 				break
 			}
 		}
@@ -585,30 +674,138 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 			break
 		}
 	}
+	return zero, recoveryOutcome{lastErr: lastErr, errorCategory: lastCategory}
+}
+
+func (r *Runner) handleRecoveryTerminal(rc *accountRunContext, outcome recoveryOutcome) bool {
+	if outcome.casConflict {
+		r.fail(rc.jobID, rc.account.ID, errors.New("failed to save rotated credentials (CAS conflict)"), rc.attemptedPlan)
+		return true
+	}
+	if outcome.fatalErr != nil {
+		r.fail(rc.jobID, rc.account.ID, outcome.fatalErr, rc.attemptedPlan)
+		return true
+	}
+	if outcome.manualVerification {
+		r.finishManualVerification(rc.jobID, rc.account, rc.attemptedPlan, max(rc.attempts, 1), outcome.challenge, outcome.errorCategory, outcome.auditRecorded, rc.wallStart)
+		return true
+	}
+	if outcome.lastErr != nil {
+		r.finishFailure(rc, outcome.lastErr, outcome.errorCategory)
+		return true
+	}
+	return false
+}
+
+func (r *Runner) finishCheckInResult(rc *accountRunContext, result provider.CheckInResult) {
+	result.Message = redactMessage(result.Message, rc.session.Credentials, &rc.snapshot.Runtime)
+	result.EvidenceSummary = redactMessage(result.EvidenceSummary, rc.session.Credentials, &rc.snapshot.Runtime)
+	outcome := resolveCheckInOutcome(result)
+	already := outcome == provider.CheckInOutcomeAlreadyCheckedIn
+	status, jobStatus := "failed", JobFailed
+	switch outcome {
+	case provider.CheckInOutcomeSucceeded:
+		status, jobStatus = "succeeded", JobSucceeded
+	case provider.CheckInOutcomeAlreadyCheckedIn:
+		status, jobStatus = "already_checked_in", JobAlreadyCheckedIn
+	case provider.CheckInOutcomeUnknown:
+		status, jobStatus = "unknown", JobUnknown
+	default:
+		status, jobStatus = "failed", JobFailed
+	}
+	quotaBefore := result.QuotaBefore
+	quotaAfter := result.QuotaAfter
+	if outcome == provider.CheckInOutcomeSucceeded || outcome == provider.CheckInOutcomeAlreadyCheckedIn {
+		refreshedProfile, refreshErr := r.refreshUsageCacheAfterCheckIn(rc.baseCtx, rc.account, rc.provider, rc.session)
+		if refreshErr != nil {
+			log.Printf("post-checkin usage refresh failed for account %d (%s): %v", rc.account.ID, rc.account.Name, redactMessage(refreshErr.Error(), rc.session.Credentials, &rc.snapshot.Runtime))
+		} else if refreshedProfile != nil && quotaAfter == nil {
+			q := refreshedProfile.Quota
+			quotaAfter = &q
+		}
+		// Refresh may rotate a cookie/token before a later profile request fails;
+		// flush on every terminal refresh outcome, not only successful profiles.
+		if flushErr := rc.flush(); flushErr != nil {
+			log.Printf("post-checkin credential flush warning for account %d: %v", rc.account.ID, flushErr)
+		}
+	}
+	logMessage := result.Message
+	if result.EvidenceLevel != "" && result.EvidenceLevel != provider.EvidenceNone && !strings.Contains(logMessage, "["+string(result.EvidenceLevel)+"]") {
+		if logMessage != "" {
+			logMessage += " [" + string(result.EvidenceLevel) + "]"
+		} else {
+			logMessage = "[" + string(result.EvidenceLevel) + "]"
+		}
+	}
+	checked := result.CheckedAt
+	if checked.IsZero() {
+		checked = r.now().UTC()
+	}
+	record := storage.CheckInRecord{
+		StartedAt:       &rc.startedAt,
+		AttemptedPlanAt: rc.attemptedPlan,
+		Status:          status,
+		Outcome:         string(outcome),
+		Message:         logMessage,
+		Reward:          result.Reward,
+		QuotaBefore:     quotaBefore,
+		QuotaAfter:      quotaAfter,
+		EvidenceLevel:   string(result.EvidenceLevel),
+		CheckedInAt:     checked,
+	}
+	saveCtx, saveCancel := r.terminalContext()
+	saveErr := r.store.SaveCheckInRecord(saveCtx, rc.account.ID, record)
+	saveCancel()
+	if saveErr != nil {
+		log.Printf("checkin job=%s account=%d persist result failed: %v", rc.jobID, rc.account.ID, saveErr)
+		r.fail(rc.jobID, rc.account.ID, errors.New("failed to store check-in result"), rc.attemptedPlan)
+		return
+	}
+	r.updateJob(rc.jobID, func(j *Job) {
+		j.Outcome = outcome
+		j.EvidenceLevel = result.EvidenceLevel
+		j.EvidenceSummary = result.EvidenceSummary
+		j.Reward = result.Reward
+		j.Already = already
+	})
+	errText := ""
+	if jobStatus == JobUnknown || jobStatus == JobFailed {
+		errText = logMessage
+		if jobStatus == JobUnknown {
+			alertCtx, alertCancel := r.terminalContext()
+			r.notifyAlert(alertCtx, rc.account, logMessage)
+			alertCancel()
+		}
+	}
+	log.Printf("checkin done job=%s account=%d status=%s outcome=%s evidence=%s attempts=%d duration_ms=%d", rc.jobID, rc.account.ID, jobStatus, outcome, result.EvidenceLevel, rc.attempts, time.Since(rc.wallStart).Milliseconds())
+	r.finish(rc.jobID, jobStatus, logMessage, errText)
+}
+
+func (r *Runner) finishFailure(rc *accountRunContext, lastErr error, lastCategory string) {
 	message := "check-in failed after retries"
 	if lastErr != nil {
-		message = redactMessage(lastErr.Error(), creds, &snapshot.Runtime)
+		message = redactMessage(lastErr.Error(), rc.session.Credentials, &rc.snapshot.Runtime)
 		if len(message) > 300 {
 			message = message[:300]
 		}
 	}
 	saveCtx, saveCancel := r.terminalContext()
-	if err := r.store.SaveCheckInRecord(saveCtx, account.ID, storage.CheckInRecord{
-		AttemptedPlanAt: attemptedPlan,
+	if err := r.store.SaveCheckInRecord(saveCtx, rc.account.ID, storage.CheckInRecord{
+		AttemptedPlanAt: rc.attemptedPlan,
 		Status:          "failed",
 		Outcome:         "failed",
 		Message:         message,
 		CheckedInAt:     r.now().UTC(),
 	}); err != nil {
-		log.Printf("checkin job=%s account=%d persist failure log failed: %v", jobID, account.ID, err)
-		if statusErr := r.store.SetAccountStatus(saveCtx, account.ID, "failed", message); statusErr != nil {
-			log.Printf("checkin job=%s account=%d fallback set failed status failed: %v", jobID, account.ID, statusErr)
+		log.Printf("checkin job=%s account=%d persist failure log failed: %v", rc.jobID, rc.account.ID, err)
+		if statusErr := r.store.SetAccountStatus(saveCtx, rc.account.ID, "failed", message); statusErr != nil {
+			log.Printf("checkin job=%s account=%d fallback set failed status failed: %v", rc.jobID, rc.account.ID, statusErr)
 		}
 	}
-	r.notifyAlert(saveCtx, account, message)
+	r.notifyAlert(saveCtx, rc.account, message)
 	saveCancel()
-	log.Printf("checkin done job=%s account=%d status=%s duration_ms=%d category=%s", jobID, account.ID, JobFailed, time.Since(wallStart).Milliseconds(), lastCategory)
-	r.finish(jobID, JobFailed, "", message)
+	log.Printf("checkin done job=%s account=%d status=%s duration_ms=%d category=%s", rc.jobID, rc.account.ID, JobFailed, time.Since(rc.wallStart).Milliseconds(), lastCategory)
+	r.finish(rc.jobID, JobFailed, "", message)
 }
 
 func (r *Runner) finishManualVerification(jobID string, account storage.Account, attemptedPlan *time.Time, attempts int, challenge provider.ChallengeRequest, errorCategory string, auditRecorded bool, wallStart time.Time) {
@@ -694,15 +891,8 @@ func (r *Runner) refreshUsageCacheAfterCheckIn(ctx context.Context, account stor
 	if err != nil {
 		usage = provider.UsageSnapshot{Quota: profile.Quota, UsedQuota: profile.UsedQuota, FetchedAt: time.Now().UTC()}
 	}
-	merged := map[string]any{}
-	if _, ok, readErr := r.store.GetUsageCache(refreshCtx, account.ID, &merged); readErr != nil || !ok || merged == nil {
-		merged = map[string]any{}
-	}
 	now := time.Now().UTC()
-	merged["profile"] = &profile
-	merged["usage"] = &usage
-	merged["refreshed_at"] = now
-	if err := r.store.SaveUsageCache(refreshCtx, account.ID, merged, now); err != nil {
+	if err := r.store.MergeUsageCacheProfile(refreshCtx, account.ID, &profile, &usage, now); err != nil {
 		return &profile, err
 	}
 	return &profile, nil

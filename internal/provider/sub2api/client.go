@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
+	"github.com/5iFish/auto-checkin-hub/internal/provider/common"
 )
 
 const responseLimit = 2 << 20
@@ -140,17 +141,17 @@ func (c *Client) request(ctx context.Context, base, method, path, token, cookie 
 		}
 		message := "Sub2API request rejected (HTTP " + strconv.Itoa(status) + ")"
 		switch {
-		case res.StatusCode == http.StatusUnauthorized || containsAny(text, "token_expired", "invalid_token", "unauthorized", "expired", "revoked", "已失效", "已过期", "未授权"):
+		case res.StatusCode == http.StatusUnauthorized || common.ContainsAny(text, "token_expired", "invalid_token", "unauthorized", "expired", "revoked", "已失效", "已过期", "未授权"):
 			status, message = http.StatusUnauthorized, "authentication rejected"
-		case res.StatusCode == http.StatusForbidden || containsAny(text, "forbidden", "禁止访问"):
+		case res.StatusCode == http.StatusForbidden || common.ContainsAny(text, "forbidden", "禁止访问"):
 			status, message = http.StatusForbidden, "access forbidden"
 		case res.StatusCode == http.StatusTooManyRequests:
 			status, message = http.StatusTooManyRequests, "rate limited"
 		case res.StatusCode >= 500:
 			status, message = res.StatusCode, "Sub2API upstream error (HTTP "+strconv.Itoa(res.StatusCode)+")"
-		case containsAny(text, "invalid", "turnstile", "captcha"):
+		case common.ContainsAny(text, "invalid", "turnstile", "captcha"):
 			// Keep rejection status/message; never reclassify challenge/validation errors as already checked in.
-		case isAlreadyCheckedInMessage(text):
+		case common.IsAlreadyCheckedInMessage(text):
 			status, message = http.StatusConflict, "already checked in today"
 		}
 		return nil, res, &HTTPError{StatusCode: status, Message: message, RetryAfter: retryAfter(res)}
@@ -299,82 +300,12 @@ func extractSub2APIErrorText(obj map[string]any) string {
 	return strings.Join(parts, " ")
 }
 
-func containsAny(text string, needles ...string) bool {
-	for _, needle := range needles {
-		if strings.Contains(text, needle) {
-			return true
-		}
-	}
-	return false
-}
-
 func isAlreadyCheckedInMessage(text string) bool {
-	lower := strings.ToLower(strings.TrimSpace(text))
-	if lower == "" || hasCheckInFailureMessage(lower) || (isInstructionalSub2APICheckInMessage(lower) && !hasExplicitSub2APICurrentState(lower)) {
-		return false
-	}
-	if containsAny(lower,
-		"not checked in", "haven't checked in", "have not checked in", "not yet checked in",
-		"not signed in", "尚未签到", "还未签到", "未签到", "未完成签到", "未能签到", "签到失败",
-		"expired", "revoked", "unauthorized", "forbidden", "invalid", "turnstile", "captcha",
-		"已失效", "已过期",
-	) {
-		return false
-	}
-	return containsAny(lower,
-		"already claimed", "already claimed today", "\u4eca\u65e5\u5df2\u9886\u53d6", "\u672c\u8f6e\u5df2\u9886\u53d6",
-		"already checked in",
-		"checked in today",
-		"今日已签到",
-		"今天已签到",
-		"今天已经签到",
-		"本轮已签到",
-		"本轮已完成签到",
-		"本周期已签到",
-		"请勿重复签到",
-	)
-}
-
-func hasExplicitSub2APICurrentState(lower string) bool {
-	if containsAny(lower, "\u5982\u679c", "\u82e5\u672c\u8f6e", "\u82e5\u60a8", "\u5982\u9700", "if you", "if the", "when you", "after a successful", "after you claim") {
-		return false
-	}
-	return containsAny(lower, "already checked in", "checked in today", "already claimed", "already claimed today", "\u4eca\u65e5\u5df2\u9886\u53d6", "\u672c\u8f6e\u5df2\u9886\u53d6", "\u4eca\u65e5\u5df2\u7b7e\u5230", "\u4eca\u5929\u5df2\u7b7e\u5230", "\u672c\u8f6e\u5df2\u7b7e\u5230")
-}
-
-func isInstructionalSub2APICheckInMessage(lower string) bool {
-	return containsAny(lower,
-		"\u9886\u53d6\u6210\u529f\u540e", "\u7b7e\u5230\u6210\u529f\u540e", "\u6253\u5361\u6210\u529f\u540e", "\u6210\u529f\u540e\u53ef", "\u6ee1\u8db3\u6761\u4ef6", "\u6761\u4ef6\u6ee1\u8db3", "\u5373\u53ef\u7b7e\u5230", "\u7b7e\u5230\u89c4\u5219", "\u9886\u53d6\u89c4\u5219", "\u9886\u53d6\u8bf4\u660e", "\u6d3b\u52a8\u8bf4\u660e", "\u4e0d\u53ef\u91cd\u590d\u7b7e\u5230", "\u7981\u6b62\u91cd\u590d\u7b7e\u5230", "\u8bf7\u52ff\u91cd\u590d\u7b7e\u5230", "\u5982\u679c", "\u82e5\u672c\u8f6e", "\u82e5\u60a8", "\u5982\u9700", "if you", "if the", "when you", "after a successful", "after you claim", "check-in rules", "claim rules")
-}
-
-func hasCheckInFailureMessage(text string) bool {
-	lower := strings.ToLower(strings.TrimSpace(text))
-	if lower == "" {
-		return false
-	}
-	if isInstructionalSub2APICheckInMessage(lower) && !hasExplicitSub2APICurrentState(lower) {
-		return true
-	}
-	return containsAny(lower,
-		"if ", "when ", "after a successful", "after you claim", "check-in rules", "claim rules", "not claimed", "not yet claimed", "\u672a\u9886\u53d6", "\u5c1a\u672a\u9886\u53d6", "\u8fd8\u672a\u9886\u53d6", "\u672a\u80fd\u9886\u53d6",
-		"not checked in", "not yet checked in", "not signed in", "\u672a\u7b7e\u5230", "\u5c1a\u672a\u7b7e\u5230", "\u8fd8\u672a\u7b7e\u5230", "\u672a\u5b8c\u6210\u7b7e\u5230",
-		"failed", "fail", "error", "denied", "rejected", "disabled", "expired", "revoked",
-		"unauthorized", "forbidden", "invalid", "not enabled", "not checked in",
-		"失败", "错误", "拒绝", "未开启", "关闭", "无效", "无法", "异常", "未满足", "不足", "请先",
-	)
+	return common.IsAlreadyCheckedInMessage(text)
 }
 
 func hasCheckInSuccessMessage(text string) bool {
-	lower := strings.ToLower(strings.TrimSpace(text))
-	if lower == "" || hasCheckInFailureMessage(lower) || isInstructionalSub2APICheckInMessage(lower) {
-		return false
-	}
-	return containsAny(lower,
-		"签到成功", "打卡成功", "领取成功", "奖励已发放", "签到奖励已到账",
-		"check-in succeeded", "check-in successful", "checked in successfully",
-		"checkin succeeded", "checkin successful", "successfully checked in",
-		"reward claimed", "claimed successfully",
-	)
+	return common.HasCheckInSuccessMessage(text)
 }
 
 func unwrap(raw []byte) json.RawMessage {
@@ -394,12 +325,9 @@ func isChallengeResponse(res *http.Response, raw []byte) bool {
 	if strings.EqualFold(res.Header.Get("Cf-Mitigated"), "challenge") {
 		return true
 	}
-	if looksLikeHTML(raw) {
-		text := strings.ToLower(string(raw[:min(len(raw), 16<<10)]))
-		for _, marker := range []string{"cf-chl", "challenge-platform", "turnstile", "aliyun_waf", "aliyuncaptcha", "acw_sc__v2", "captcha"} {
-			if strings.Contains(text, marker) {
-				return true
-			}
+	if common.LooksLikeHTML(raw) {
+		if common.IsWAFChallengeHTML(raw) {
+			return true
 		}
 		return res.StatusCode == http.StatusForbidden
 	}
@@ -411,8 +339,7 @@ func isChallengeResponse(res *http.Response, raw []byte) bool {
 }
 
 func looksLikeHTML(raw []byte) bool {
-	text := strings.ToLower(strings.TrimSpace(string(raw)))
-	return strings.HasPrefix(text, "<!doctype html") || strings.HasPrefix(text, "<html") || strings.Contains(text[:min(len(text), 256)], "<head")
+	return common.LooksLikeHTML(raw)
 }
 
 func statusCode(err error, res *http.Response) int {

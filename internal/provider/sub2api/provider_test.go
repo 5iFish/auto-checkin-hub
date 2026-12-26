@@ -26,10 +26,9 @@ func reply(w http.ResponseWriter, data any) {
 }
 func testSession(base string, creds provider.Credentials) provider.Session {
 	return provider.Session{
-		Account:         provider.SiteAccount{ID: 1, Name: "test", SiteType: provider.SiteSub2API, BaseURL: base, Timezone: "UTC"},
-		Credentials:     creds,
-		Runtime:         &provider.AccountRuntimeState{},
-		BrowserBaseline: &provider.BrowserActionBaseline{},
+		Account:     provider.SiteAccount{ID: 1, Name: "test", SiteType: provider.SiteSub2API, BaseURL: base, Timezone: "UTC"},
+		Credentials: creds,
+		Runtime:     &provider.AccountRuntimeState{},
 	}
 }
 
@@ -329,13 +328,21 @@ func TestLoginAndBrowserActionVerifyAllowance(t *testing.T) {
 				p := New(server.Client())
 				ctx := context.Background()
 				if mode == "browser_action" {
-					_, err := p.CheckIn(ctx, session)
-					var challenge *ChallengeError
-					if !errors.As(err, &challenge) || challenge.Challenge.Metadata["action"] != "browser_action" {
-						t.Fatalf("expected browser action: %v", err)
+					baseline, err := p.CaptureBrowserBaseline(ctx, session)
+					if err != nil || baseline == nil || !baseline.Valid {
+						t.Fatalf("expected valid baseline: baseline=%+v err=%v", baseline, err)
+					}
+					req, err := p.BuildBrowserCheckInRequest(ctx, session, baseline)
+					if err != nil || req.Metadata["action"] != "browser_action" {
+						t.Fatalf("expected browser action request: req=%+v err=%v", req, err)
 					}
 					credited = true
-					ctx = provider.ContextWithChallenge(ctx, provider.ChallengeSolution{ActionExecuted: true, ActionOutcome: provider.CheckInOutcomeUnknown})
+					sol := provider.ChallengeSolution{ActionExecuted: true, ActionOutcome: provider.CheckInOutcomeUnknown}
+					result, err := p.ReconcileBrowserCheckIn(provider.ContextWithChallenge(ctx, sol), session, baseline, sol)
+					if err != nil || result.Succeeded != (kind != "no_change") {
+						t.Fatalf("result=%+v err=%v", result, err)
+					}
+					return
 				}
 				result, err := p.CheckIn(ctx, session)
 				if err != nil || result.Succeeded != (kind != "no_change") {

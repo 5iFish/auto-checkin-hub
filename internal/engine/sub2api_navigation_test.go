@@ -39,9 +39,9 @@ func (b *claimBrowser) Open(_ context.Context, opts browser.OpenOptions) (browse
 
 func (b *claimBrowser) Navigate(_ context.Context, target string) error {
 	b.history = append(b.history, target)
-	b.state = browser.State{URL: target, Ready: true}
+	b.state = browser.State{URL: target, Ready: true, PageObserved: true, DocumentStatus: http.StatusOK}
 	if !b.signedIn {
-		b.state.URL, b.state.LoginRequired = b.site+"/login", true
+		b.state.URL, b.state.LoginRequired, b.state.PageObserved = b.site+"/login", true, false
 	} else if target == b.site+"/custom/claim" {
 		b.state.Completed = true
 		b.state.Outcome = provider.CheckInOutcomeSucceeded
@@ -56,7 +56,13 @@ func (b *claimBrowser) Observe(context.Context, browser.Goal) (browser.State, er
 
 func (b *claimBrowser) FillLogin(context.Context, browser.LoginInput) (bool, error) {
 	b.signedIn = true
-	b.state = browser.State{URL: b.site + "/home", Ready: true}
+	b.state = browser.State{
+		URL:            b.site + "/home",
+		Ready:          true,
+		PageObserved:   true,
+		DocumentStatus: http.StatusOK,
+		Completed:      b.goal.Kind == "login",
+	}
 	return true, nil
 }
 
@@ -67,23 +73,24 @@ func (b *claimBrowser) Cookies(context.Context, []string) ([]browser.Cookie, err
 
 func TestScheduledSub2APIPageNavigation(t *testing.T) {
 	for _, tc := range []struct {
-		name          string
-		profileStatus int // 0 starts without a site session
-		loginStatus   int
-		body          string
-		signedIn      bool
+		name             string
+		profileStatus    int // 0 starts without a site session
+		loginStatus      int
+		body             string
+		signedIn         bool
+		preflightOutcome string // "", "login", "manual_waf"
 	}{
-		{"login redirect", 0, 302, "", false},
-		{"login HTML", 0, 200, "<html>login</html>", false},
-		{"login forbidden HTML", 0, 403, "<html>challenge-platform</html>", false},
-		{"login forbidden", 0, 403, "", false},
-		{"login challenge JSON", 0, 403, `{"message":"challenge required"}`, false},
-		{"login challenge envelope", 0, 200, `{"code":400,"message":"TURNSTILE_REQUIRED"}`, false},
-		{"profile unauthorized then login challenge", 401, 403, `{"message":"challenge required"}`, false},
-		{"profile redirect", 302, 0, "", false},
-		{"profile HTML", 200, 0, "<html>login</html>", false},
-		{"profile challenge", 403, 0, `{"message":"challenge required"}`, false},
-		{"valid session", 200, 0, `{"id":1,"balance":1}`, true},
+		{"login redirect", 0, 302, "", false, "login"},
+		{"login HTML", 0, 200, "<html>login</html>", false, "login"},
+		{"login forbidden HTML", 0, 403, "<html>challenge-platform</html>", false, "login"},
+		{"login forbidden", 0, 403, "", false, ""},
+		{"login challenge JSON", 0, 403, `{"message":"challenge required"}`, false, "login"},
+		{"login challenge envelope", 0, 200, `{"code":400,"message":"TURNSTILE_REQUIRED"}`, false, "login"},
+		{"profile unauthorized then login challenge", 401, 403, `{"message":"challenge required"}`, false, "login"},
+		{"profile redirect", 302, 0, "", false, "login"},
+		{"profile HTML", 200, 0, "<html>login</html>", false, "login"},
+		{"profile challenge", 403, 0, `{"message":"challenge required"}`, false, "manual_waf"},
+		{"valid session", 200, 0, `{"id":1,"balance":1}`, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logins atomic.Int32
@@ -180,9 +187,26 @@ func TestScheduledSub2APIPageNavigation(t *testing.T) {
 			select {
 			case batch := <-completed:
 				page := site.URL + "/custom/claim"
-				want := []string{page}
-				if !tc.signedIn {
-					want = append(want, page)
+				if tc.preflightOutcome == "manual_waf" {
+					// Preflight WAF/Turnstile challenges propagate uniformly through
+					// challenge recovery and remain fail-closed without auto_verify=true.
+					if batch.Failed != 1 || len(batch.Jobs) != 1 || batch.Jobs[0].Status != engine.JobNeedsChallenge {
+						t.Fatalf("expected preflight WAF/Turnstile to fail closed for manual verification: %+v", batch)
+					}
+					want := []string{site.URL + "/login"}
+					if !slices.Equal(b.history, want) || !slices.Equal(b.origins, []string{site.URL}) {
+						t.Fatalf("navigations=%v want=%v allowed origins=%v", b.history, want, b.origins)
+					}
+					return
+				}
+				var want []string
+				switch {
+				case tc.signedIn:
+					want = []string{page}
+				case tc.preflightOutcome == "login":
+					want = []string{site.URL + "/login", page}
+				default:
+					want = []string{page, page}
 				}
 				if !slices.Equal(b.history, want) || !slices.Equal(b.origins, []string{site.URL}) {
 					t.Fatalf("navigations=%v want=%v allowed origins=%v", b.history, want, b.origins)

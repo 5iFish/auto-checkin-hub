@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/config"
+	"github.com/5iFish/auto-checkin-hub/internal/provider"
 )
 
 var ErrAccountNotFound = errors.New("account not found")
@@ -439,6 +440,21 @@ func (s *Store) GetUsageCache(ctx context.Context, accountID int64, target any) 
 	}
 	t, err := parseDBTime(fetched)
 	return t, true, err
+}
+
+// MergeUsageCacheProfile updates Profile, Usage, and RefreshedAt in the typed
+// UsageCache row while preserving previously cached UsageStats and Models.
+func (s *Store) MergeUsageCacheProfile(ctx context.Context, accountID int64, profile *provider.AccountProfile, usage *provider.UsageSnapshot, refreshedAt time.Time) error {
+	var existing UsageCache
+	_, hasExisting, readErr := s.GetUsageCache(ctx, accountID, &existing)
+	if readErr != nil || !hasExisting {
+		existing = UsageCache{}
+	}
+	existing.Profile = profile
+	existing.Usage = usage
+	existing.Warnings = nil
+	existing.RefreshedAt = refreshedAt.UTC()
+	return s.SaveUsageCache(ctx, accountID, existing, existing.RefreshedAt)
 }
 
 func (s *Store) DueAccounts(ctx context.Context, now time.Time) ([]Account, error) {

@@ -16,11 +16,10 @@ import (
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
+	"github.com/5iFish/auto-checkin-hub/internal/provider/common"
 )
 
 const responseLimit = 2 << 20
-
-var challengeMarkers = []string{"aliyun_waf", "aliyuncaptcha", "acw_sc__v2", "cf-chl", "challenge-platform", "turnstile"}
 
 var errAlreadyCheckedIn = errors.New("already checked in")
 
@@ -158,9 +157,13 @@ func (c *Client) request(ctx context.Context, base, method, path, token string, 
 	var env envelope
 	decErr := json.Unmarshal(raw, &env)
 	if decErr != nil {
-		if isChallengePage(raw) {
+		if common.IsWAFChallengePage(raw) {
 			// 只记录 method/path/status 与命中的标记名，绝不记录请求头、Cookie、Token 或响应正文。
-			log.Printf("newapi challenge_detected method=%s path=%s status=%d content_type=%s marker=%s", method, path, res.StatusCode, res.Header.Get("Content-Type"), firstChallengeMarker(raw))
+			marker := common.FirstWAFMarker(raw)
+			if marker == "" {
+				marker = "unknown"
+			}
+			log.Printf("newapi challenge_detected method=%s path=%s status=%d content_type=%s marker=%s", method, path, res.StatusCode, res.Header.Get("Content-Type"), marker)
 			return nil, res, challengeError(base, "waf", res, path)
 		}
 		return nil, res, errors.New("unsupported NewAPI response")
@@ -187,7 +190,7 @@ func (c *Client) request(ctx context.Context, base, method, path, token string, 
 		if json.Unmarshal(env.Data, &data) != nil || hasCheckInResponseFailure(method, env.Message, data) {
 			return nil, res, errors.New("NewAPI check-in rejected")
 		}
-		if method == http.MethodPost && isAlreadyCheckedInMessage(env.Message) {
+		if method == http.MethodPost && common.IsAlreadyCheckedInMessage(env.Message) {
 			return nil, res, errAlreadyCheckedIn
 		}
 	}
@@ -244,36 +247,9 @@ func hasCheckInResponseFailure(method, outerMessage string, data map[string]any)
 	// positive status or an awarded reward. Other refusal messages still win.
 	stats, _ := data["stats"].(map[string]any)
 	if method == http.MethodGet && stats["checked_in_today"] == false {
-		return hasCheckInRejection(outerMessage) || hasCheckInRejection(message)
+		return common.HasCheckInRejection(outerMessage) || common.HasCheckInRejection(message)
 	}
-	return hasCheckInFailureMessage(outerMessage) || hasCheckInFailureMessage(message)
-}
-
-// firstChallengeMarker 只返回命中的挑战标记名，用于脱敏日志；不返回响应正文。
-func firstChallengeMarker(raw []byte) string {
-	if len(raw) > 16<<10 {
-		raw = raw[:16<<10]
-	}
-	text := strings.ToLower(string(raw))
-	for _, marker := range challengeMarkers {
-		if strings.Contains(text, marker) {
-			return marker
-		}
-	}
-	return "unknown"
-}
-
-func isChallengePage(raw []byte) bool {
-	if len(raw) > 16<<10 {
-		raw = raw[:16<<10]
-	}
-	text := strings.ToLower(string(raw))
-	for _, marker := range challengeMarkers {
-		if strings.Contains(text, marker) {
-			return true
-		}
-	}
-	return false
+	return common.HasCheckInFailureMessage(outerMessage) || common.HasCheckInFailureMessage(message)
 }
 
 // challengeURL 返回被挑战的那个请求地址：浏览器必须访问真正触发 WAF 的路径，
@@ -310,73 +286,25 @@ func challengeError(base, kind string, res *http.Response, path string) error {
 func apiError(res *http.Response, env *envelope) error {
 	kind := strings.ToLower(env.Code + " " + env.MessageKey + " " + env.Message)
 	switch {
-	case res.StatusCode == http.StatusUnauthorized || containsAny(kind, "unauthorized", "expired", "revoked", "token_expired", "invalid_token", "已失效", "已过期", "未授权"):
+	case res.StatusCode == http.StatusUnauthorized || common.ContainsAny(kind, "unauthorized", "expired", "revoked", "token_expired", "invalid_token", "已失效", "已过期", "未授权"):
 		return errors.New("authentication rejected")
-	case res.StatusCode == http.StatusForbidden || containsAny(kind, "forbidden", "禁止访问"):
+	case res.StatusCode == http.StatusForbidden || common.ContainsAny(kind, "forbidden", "禁止访问"):
 		return errors.New("access forbidden")
 	case res.StatusCode == http.StatusTooManyRequests:
 		return &RetryableError{Message: "rate limited", RetryAfter: retryAfter(res)}
 	case res.StatusCode >= 500:
 		return errors.New("upstream service error")
-	case containsAny(kind, "turnstile", "captcha", "invalid"):
+	case common.ContainsAny(kind, "turnstile", "captcha", "invalid"):
 		return fmt.Errorf("NewAPI request rejected (HTTP %d)", res.StatusCode)
 	case strings.Contains(kind, "not enabled") || strings.Contains(kind, "not_enabled") || strings.Contains(kind, "未开启"):
 		return errors.New("check-in is not enabled")
 	case strings.Contains(kind, "user") && strings.Contains(kind, "new-api-user"):
 		return errors.New("New-Api-User identity does not match")
-	case isAlreadyCheckedInMessage(kind):
+	case common.IsAlreadyCheckedInMessage(kind):
 		return errAlreadyCheckedIn
 	default:
 		return fmt.Errorf("NewAPI request rejected (HTTP %d)", res.StatusCode)
 	}
-}
-
-func containsAny(text string, needles ...string) bool {
-	for _, needle := range needles {
-		if strings.Contains(text, needle) {
-			return true
-		}
-	}
-	return false
-}
-
-func isAlreadyCheckedInMessage(text string) bool {
-	lower := strings.ToLower(strings.TrimSpace(text))
-	if lower == "" || hasCheckInFailureMessage(lower) {
-		return false
-	}
-	if containsAny(lower,
-		"not checked in", "haven't checked in", "have not checked in", "not yet checked in",
-		"not signed in", "尚未签到", "还未签到", "未签到", "未完成签到", "未能签到", "签到失败",
-		"expired", "revoked", "unauthorized", "forbidden", "invalid", "turnstile", "captcha",
-		"已失效", "已过期",
-	) {
-		return false
-	}
-	return containsAny(lower,
-		"already checked in",
-		"checked in today",
-		"今日已签到",
-		"今天已签到",
-		"今天已经签到",
-		"请勿重复签到",
-	)
-}
-
-func hasCheckInFailureMessage(text string) bool {
-	return strings.Contains(strings.ToLower(text), "not checked in") || hasCheckInRejection(text)
-}
-
-func hasCheckInRejection(text string) bool {
-	lower := strings.ToLower(strings.TrimSpace(text))
-	if lower == "" {
-		return false
-	}
-	return containsAny(lower,
-		"failed", "fail", "error", "denied", "rejected", "disabled", "expired", "revoked",
-		"unauthorized", "forbidden", "invalid", "not enabled",
-		"失败", "错误", "拒绝", "未开启", "关闭", "无效", "无法", "异常", "未满足", "不足", "请先",
-	)
 }
 
 func retryAfter(res *http.Response) time.Duration {

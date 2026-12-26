@@ -255,11 +255,10 @@ type SiteAccount struct {
 type Credentials map[string][]byte
 
 type Session struct {
-	Account         SiteAccount
-	Credentials     Credentials
-	Runtime         *AccountRuntimeState
-	BrowserBaseline *BrowserActionBaseline
-	TOTPCode        string
+	Account     SiteAccount
+	Credentials Credentials
+	Runtime     *AccountRuntimeState
+	TOTPCode    string
 }
 
 // EnsureRuntime returns the session's runtime state pointer, allocating a new
@@ -562,4 +561,13 @@ type SiteProvider interface {
 	GetProfile(ctx context.Context, session Session) (AccountProfile, error)
 	CheckIn(ctx context.Context, session Session) (CheckInResult, error)
 	GetUsage(ctx context.Context, session Session) (UsageSnapshot, error)
+}
+
+// BrowserCheckInProvider defines the explicit three-step lifecycle for
+// browser_action check-ins, keeping ErrChallengeRequired strictly for genuine
+// WAF/Turnstile/OAuth/login interruptions rather than business control flow.
+type BrowserCheckInProvider interface {
+	CaptureBrowserBaseline(ctx context.Context, session Session) (*BrowserActionBaseline, error)
+	BuildBrowserCheckInRequest(ctx context.Context, session Session, baseline *BrowserActionBaseline) (ChallengeRequest, error)
+	ReconcileBrowserCheckIn(ctx context.Context, session Session, baseline *BrowserActionBaseline, solution ChallengeSolution) (CheckInResult, error)
 }

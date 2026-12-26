@@ -193,20 +193,21 @@ func TestP1_1_Sub2APIBrowserActionTier3RequiresActionExecuted(t *testing.T) {
 	})
 	session.Account.CheckInMode = "browser_action"
 	session.Account.Config.CheckIn.PagePath = "/checkin"
-	_, err := p.CheckIn(context.Background(), session)
-	var challenge *ChallengeError
-	if !errors.As(err, &challenge) {
-		t.Fatalf("expected browser_action challenge, got %v", err)
+	baseline, err := p.CaptureBrowserBaseline(context.Background(), session)
+	if err != nil {
+		t.Fatalf("CaptureBrowserBaseline failed: %v", err)
+	}
+	if _, err := p.BuildBrowserCheckInRequest(context.Background(), session, baseline); err != nil {
+		t.Fatalf("BuildBrowserCheckInRequest failed: %v", err)
 	}
 
 	credited = true
-	ctx := provider.ContextWithChallenge(context.Background(), provider.ChallengeSolution{
+	res, err := p.ReconcileBrowserCheckIn(context.Background(), session, baseline, provider.ChallengeSolution{
 		ActionCompleted: false,
 		ActionExecuted:  false,
 		ActionOutcome:   provider.CheckInOutcomeUnknown,
 		EvidenceLevel:   provider.EvidenceNone,
 	})
-	res, err := p.CheckIn(ctx, session)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

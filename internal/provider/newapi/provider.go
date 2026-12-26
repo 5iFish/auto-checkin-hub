@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
+	"github.com/5iFish/auto-checkin-hub/internal/provider/common"
 )
 
 type OAuthEndpoint struct {
@@ -192,7 +193,7 @@ func (p *Provider) CheckIn(ctx context.Context, session provider.Session) (provi
 	case "login":
 		return p.checkInByLogin(ctx, session)
 	case "browser_action":
-		return p.checkInByBrowserAction(ctx, session)
+		return provider.CheckInResult{}, errors.New("browser_action check-in must use explicit BrowserCheckInProvider pipeline")
 	}
 	userID, err := p.identity(ctx, session)
 	if err != nil {
@@ -237,10 +238,10 @@ func (p *Provider) CheckIn(ctx context.Context, session provider.Session) (provi
 	if result.Date != "" && !validDate(result.Date) {
 		return provider.CheckInResult{}, errors.New("invalid NewAPI check-in result")
 	}
-	if hasCheckInFailureMessage(result.Message) {
+	if common.HasCheckInFailureMessage(result.Message) {
 		return provider.CheckInResult{}, errors.New("NewAPI check-in rejected")
 	}
-	if isAlreadyCheckedInMessage(result.Message) {
+	if common.IsAlreadyCheckedInMessage(result.Message) {
 		// A duplicate notice is authoritative even when a broken fork includes a
 		// positive quota field.  Never turn an already-consumed reward into a new
 		// reward; verify the current-day state with the status endpoint.
@@ -1119,9 +1120,13 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (oa
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
 		_ = resp.Body.Close()
-		if isChallengePage(body) || resp.Header.Get("Cf-Mitigated") == "challenge" {
+		if common.IsWAFChallengePage(body) || resp.Header.Get("Cf-Mitigated") == "challenge" {
 			// 只记录主机与路径，绝不记录查询串（state）与任何凭据。
-			log.Printf("newapi oauth_hop_challenge host=%s path=%s status=%d cf_mitigated=%s marker=%s", providerURL.Host, providerURL.Path, resp.StatusCode, resp.Header.Get("Cf-Mitigated"), firstChallengeMarker(body))
+			marker := common.FirstWAFMarker(body)
+			if marker == "" {
+				marker = "unknown"
+			}
+			log.Printf("newapi oauth_hop_challenge host=%s path=%s status=%d cf_mitigated=%s marker=%s", providerURL.Host, providerURL.Path, resp.StatusCode, resp.Header.Get("Cf-Mitigated"), marker)
 			return oauthLoginOutcome{}, oauthChallenge(session.Account.BaseURL, "waf", resp, jar, providerURL, providerName, cookie, state, current)
 		}
 		if resp.StatusCode/100 != 3 {

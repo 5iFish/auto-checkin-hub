@@ -36,14 +36,7 @@ type Input struct {
 	Config        *storage.AccountConfig `json:"config,omitempty"`
 }
 
-type Cache struct {
-	Profile     *provider.AccountProfile `json:"profile,omitempty"`
-	Usage       *provider.UsageSnapshot  `json:"usage,omitempty"`
-	UsageStats  *provider.UsageStats     `json:"usage_stats,omitempty"`
-	Models      []string                 `json:"models,omitempty"`
-	Warnings    []string                 `json:"warnings,omitempty"`
-	RefreshedAt time.Time                `json:"refreshed_at"`
-}
+type Cache = storage.UsageCache
 
 // RuntimeSummary exposes non-secret, read-only runtime state indicators for the UI.
 type RuntimeSummary struct {
@@ -410,9 +403,8 @@ func (s *Service) refresh(ctx context.Context, id int64, challengeSolver provide
 			CheckInMode: account.CheckInMode,
 			Config:      account.Config,
 		},
-		Credentials:     credentials,
-		Runtime:         &snapshot.Runtime,
-		BrowserBaseline: &provider.BrowserActionBaseline{},
+		Credentials: credentials,
+		Runtime:     &snapshot.Runtime,
 	}
 	if refresher, ok := p.(provider.Refresher); ok && len(credentials["refresh_cookie"]) > 0 {
 		updated, refreshErr := runWithChallenge(ctx, session, snapshot, challengeSolver, func(callCtx context.Context) (provider.Credentials, error) {

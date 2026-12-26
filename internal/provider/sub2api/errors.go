@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
+	"github.com/5iFish/auto-checkin-hub/internal/provider/common"
 )
 
 var ErrChallengeRequired = provider.ErrChallengeRequired
@@ -65,17 +66,7 @@ func retryAfter(response *http.Response) time.Duration {
 }
 
 func challengeKind(value string) provider.ChallengeType {
-	text := strings.ToLower(value)
-	switch {
-	case strings.Contains(text, "turnstile"):
-		return provider.ChallengeTurnstile
-	case strings.Contains(text, "oauth"), strings.Contains(text, "authorize"), strings.Contains(text, "authorization"):
-		return provider.ChallengeOAuth
-	case strings.Contains(text, "waf"), strings.Contains(text, "cloudflare"), strings.Contains(text, "cf-chl"), strings.Contains(text, "captcha"):
-		return provider.ChallengeWAF
-	default:
-		return provider.ChallengeUnknown
-	}
+	return common.ChallengeKind(value)
 }
 
 func isChallengeError(err error) bool {

@@ -3,9 +3,21 @@ package storage
 import (
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 )
+
+// UsageCache holds the structured cached account profile, usage snapshot,
+// usage stats, and available models persisted in usage_cache.
+type UsageCache struct {
+	Profile     *provider.AccountProfile `json:"profile,omitempty"`
+	Usage       *provider.UsageSnapshot  `json:"usage,omitempty"`
+	UsageStats  *provider.UsageStats     `json:"usage_stats,omitempty"`
+	Models      []string                 `json:"models,omitempty"`
+	Warnings    []string                 `json:"warnings,omitempty"`
+	RefreshedAt time.Time                `json:"refreshed_at"`
+}
 
 // Type aliases expose the canonical domain types from package storage without
 // duplicating struct definitions or introducing conversion boilerplate.

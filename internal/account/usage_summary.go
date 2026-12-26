@@ -366,9 +366,8 @@ func (s *Service) collectAccountUsageSummary(ctx context.Context, acc storage.Ac
 			CheckInMode: acc.CheckInMode,
 			Config:      acc.Config,
 		},
-		Credentials:     credentials,
-		Runtime:         &snapshot.Runtime,
-		BrowserBaseline: &provider.BrowserActionBaseline{},
+		Credentials: credentials,
+		Runtime:     &snapshot.Runtime,
 	}
 	if refresher, ok := p.(provider.Refresher); ok && len(credentials["refresh_cookie"]) > 0 && len(credentials["access_token"]) == 0 {
 		updated, refreshErr := refresher.Refresh(accountCtx, session)

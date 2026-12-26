@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -33,7 +34,12 @@ func (p *Provider) Refresh(ctx context.Context, session provider.Session) (provi
 		if isChallengeError(err) || !errors.Is(err, errUnsupportedResponse) && !unsupportedStatus(statusCode(err, response)) && statusCode(err, response) != http.StatusUnauthorized && statusCode(err, response) != http.StatusBadRequest {
 			return nil, err
 		}
-		// 老版没有刷新端点；无效的 Refresh Token 也只能通过已保存凭据续期。
+		// Token-mode accounts must never silently fall back into incompatible OAuth or password login flows.
+		if session.Account.AuthMode == "token" {
+			return nil, fmt.Errorf("Sub2API refresh_token rejected or unsupported: %w", err)
+		}
+		// Legacy servers without a refresh endpoint or rejected refresh tokens
+		// can renew only via credentials matching the account's auth_mode.
 	}
 	bundle, expiresAt, err := p.login(ctx, session)
 	if err == nil {
@@ -46,14 +52,23 @@ func (p *Provider) Refresh(ctx context.Context, session provider.Session) (provi
 }
 
 func (p *Provider) login(ctx context.Context, session provider.Session) (provider.Credentials, int64, error) {
-	mode := session.Account.AuthMode
-	if mode == "oauth" || (mode != "password" && strings.TrimSpace(session.Account.Config.OAuthProvider) != "") {
+	switch session.Account.AuthMode {
+	case "oauth":
 		return p.oauthLogin(ctx, session)
-	}
-	if credentialsValue(session, "password") != "" {
+	case "password":
 		return p.passwordLogin(ctx, session)
+	case "cookie":
+		return nil, 0, loginChallenge(session, nil, "Saved cookie session expired; renew authentication in the browser")
+	case "token":
+		return nil, 0, errors.New("Sub2API access token expired and no valid refresh_token is available")
+	default:
+		// Legacy/untyped sessions without explicit AuthMode may renew via saved password only;
+		// never implicitly enter OAuth when auth_mode != "oauth".
+		if credentialsValue(session, "password") != "" {
+			return p.passwordLogin(ctx, session)
+		}
+		return nil, 0, loginChallenge(session, nil, "Saved site session expired; renew authentication in the browser")
 	}
-	return nil, 0, loginChallenge(session, nil, "Saved site session expired; renew authentication in the browser")
 }
 
 func (p *Provider) passwordLogin(ctx context.Context, session provider.Session) (provider.Credentials, int64, error) {

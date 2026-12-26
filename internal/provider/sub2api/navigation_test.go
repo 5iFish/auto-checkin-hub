@@ -88,7 +88,7 @@ func TestPageChallengePreservesOAuthFlow(t *testing.T) {
 	session.Account.Config.CheckIn.PagePath = "/custom/claim"
 	p := New(site.Client())
 	p.OAuthEndpoints["github"] = OAuthEndpoint{AuthorizeURL: idp.URL + "/authorize"}
-	_, err := p.CheckIn(context.Background(), session)
+	_, err := p.CaptureBrowserBaseline(context.Background(), session)
 	var c *ChallengeError
 	if !errors.As(err, &c) || c.Challenge.URL != authorize || c.Challenge.Metadata["action"] != "oauth" || c.Challenge.Metadata["state"] != "test-state" {
 		t.Fatalf("expected the explicit OAuth challenge, got %v", err)
@@ -106,7 +106,7 @@ func TestInvalidPageRejectedBeforeLogin(t *testing.T) {
 	})
 	session.Account.CheckInMode = "browser_action"
 	session.Account.Config.CheckIn.PagePath = "//untrusted.invalid/claim"
-	if _, err := New(site.Client()).CheckIn(context.Background(), session); err == nil || isChallengeError(err) {
+	if _, err := New(site.Client()).CaptureBrowserBaseline(context.Background(), session); err == nil || isChallengeError(err) {
 		t.Fatalf("expected invalid page error, got %v", err)
 	}
 }
