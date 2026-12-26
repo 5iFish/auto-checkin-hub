@@ -144,3 +144,75 @@ func TestRefreshChallengeSolvingSerializesWithEngineBrowserSlot(t *testing.T) {
 	}
 	releaseAfter()
 }
+
+type expiringChallengeProvider struct {
+	challengeOnceProvider
+	ttl time.Duration
+}
+
+func (p *expiringChallengeProvider) GetProfile(ctx context.Context, session provider.Session) (provider.AccountProfile, error) {
+	if _, ok := provider.ChallengeFromContext(ctx); !ok && !p.challengeIssued.Swap(true) {
+		return provider.AccountProfile{}, testChallengeError{req: provider.ChallengeRequest{
+			Type:      provider.ChallengeWAF,
+			URL:       session.Account.BaseURL + "/api/user/self",
+			ExpiresAt: time.Now().Add(p.ttl),
+		}}
+	}
+	return provider.AccountProfile{Username: "alice", Quota: 500000, Balance: "1.00"}, nil
+}
+
+type expiryCheckingSolver struct {
+	expired atomic.Bool
+}
+
+func (s *expiryCheckingSolver) Solve(_ context.Context, req provider.ChallengeRequest) (provider.ChallengeSolution, error) {
+	if !req.ExpiresAt.IsZero() && !req.ExpiresAt.After(time.Now()) {
+		s.expired.Store(true)
+		return provider.ChallengeSolution{}, errors.New("交互请求已过期")
+	}
+	return provider.ChallengeSolution{Cookies: map[string]string{"cf_clearance": "ok"}}, nil
+}
+
+func TestRefreshRefreshesChallengeRequestTTLAfterSlotWait(t *testing.T) {
+	ctx := context.Background()
+	store := testSub2Store(t)
+	prov := &expiringChallengeProvider{ttl: 50 * time.Millisecond}
+	service := NewService(store, provider.NewRegistry(prov), nil, nil)
+	solver := &expiryCheckingSolver{}
+	service.SetChallengeSolver(solver)
+
+	view, err := service.Create(ctx, Input{
+		Name:     "slot-ttl-refresh",
+		SiteType: provider.SiteNewAPI,
+		BaseURL:  "https://slot-ttl.example.test",
+		Secrets:  map[string]string{"pat": "tok"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	releaseSlot, err := engine.AcquireBrowserSlot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := service.Refresh(ctx, view.ID)
+		done <- err
+	}()
+	// Wait longer than the initial 50ms request TTL while holding the browser slot.
+	time.Sleep(110 * time.Millisecond)
+	releaseSlot()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected Refresh to succeed with refreshed challenge TTL, got: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Refresh")
+	}
+	if solver.expired.Load() {
+		t.Fatal("Refresh passed an expired ChallengeRequest to solver after waiting on browser slot")
+	}
+}

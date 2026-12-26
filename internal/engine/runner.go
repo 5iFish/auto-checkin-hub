@@ -20,6 +20,7 @@ const (
 	maxRetries                 = 3
 	maxTimeoutRetries          = 1
 	defaultJobTimeout          = 20 * time.Minute
+	defaultChallengeRequestTTL = 10 * time.Minute
 	terminalPersistenceTimeout = 10 * time.Second
 	staleRunningRecoveryReason = "interrupted by server restart"
 )
@@ -56,14 +57,15 @@ type Job struct {
 }
 
 type BatchSummary struct {
-	ID          string    `json:"id"`
-	StartedAt   time.Time `json:"started_at"`
-	CompletedAt time.Time `json:"completed_at"`
-	Jobs        []Job     `json:"jobs"`
-	Succeeded   int       `json:"succeeded"`
-	Already     int       `json:"already_checked_in"`
-	Unknown     int       `json:"unknown,omitempty"`
-	Failed      int       `json:"failed"`
+	ID                string    `json:"id"`
+	StartedAt         time.Time `json:"started_at"`
+	CompletedAt       time.Time `json:"completed_at"`
+	Jobs              []Job     `json:"jobs"`
+	Succeeded         int       `json:"succeeded"`
+	Already           int       `json:"already_checked_in"`
+	Unknown           int       `json:"unknown,omitempty"`
+	ChallengeRequired int       `json:"challenge_required,omitempty"`
+	Failed            int       `json:"failed"`
 }
 
 type Sleeper func(context.Context, time.Duration) error
@@ -283,27 +285,49 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 		attemptedPlan = &plan
 	}
 	var releaseBrowserSlot func()
-	acquireBrowser := func(ctx context.Context) error {
+	releaseBrowser := func() {
+		if releaseBrowserSlot != nil {
+			fn := releaseBrowserSlot
+			releaseBrowserSlot = nil
+			fn()
+		}
+	}
+	var rc *accountRunContext
+	acquireBrowser := func() error {
 		if releaseBrowserSlot != nil {
 			return nil
 		}
-		release, err := AcquireBrowserSlot(ctx)
+		if rc != nil {
+			if rc.remaining <= 0 {
+				return context.DeadlineExceeded
+			}
+			rc.pauseBudget()
+		}
+		waitCtx := r.life
+		if rc != nil && rc.lifeCtx != nil {
+			waitCtx = rc.lifeCtx
+		}
+		release, err := AcquireBrowserSlot(waitCtx)
 		if err != nil {
 			return err
 		}
 		releaseBrowserSlot = release
+		if rc != nil {
+			rc.startBudget()
+		}
 		return nil
 	}
 	defer func() {
-		if releaseBrowserSlot != nil {
-			releaseBrowserSlot()
+		if rc != nil {
+			rc.closeBudget()
 		}
+		releaseBrowser()
 		if recover() != nil {
 			r.fail(jobID, account.ID, errors.New("check-in job panicked"), attemptedPlan)
 		}
 	}()
 	if account.CheckInMode == "browser_action" {
-		if err := acquireBrowser(r.life); err != nil {
+		if err := acquireBrowser(); err != nil {
 			r.fail(jobID, account.ID, err, attemptedPlan)
 			return
 		}
@@ -313,17 +337,28 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 		startedAt = r.now().UTC()
 	}
 	wallStart := time.Now()
-	ctx, cancel := context.WithTimeout(r.life, r.jobTimeout)
-	defer cancel()
+	lifeCtx := r.life
 	if manual {
-		ctx = provider.ContextWithManualCheckIn(ctx)
+		lifeCtx = provider.ContextWithManualCheckIn(lifeCtx)
 	}
+	rc = &accountRunContext{
+		jobID:          jobID,
+		account:        account,
+		attemptedPlan:  attemptedPlan,
+		startedAt:      startedAt,
+		wallStart:      wallStart,
+		lifeCtx:        lifeCtx,
+		remaining:      r.jobTimeout,
+		acquireBrowser: acquireBrowser,
+		releaseBrowser: releaseBrowser,
+	}
+	rc.startBudget()
 	r.updateJob(jobID, func(j *Job) { j.Status = JobRunning; now := r.now().UTC(); j.StartedAt = &now })
-	if err := r.store.SetAccountStatus(ctx, account.ID, "running", ""); err != nil {
+	if err := r.store.SetAccountStatus(rc.ctx(), account.ID, "running", ""); err != nil {
 		log.Printf("checkin job=%s account=%d set running status failed: %v", jobID, account.ID, err)
 	}
 	log.Printf("checkin start job=%s account=%d site_type=%s checkin_mode=%s", jobID, account.ID, account.SiteType, account.CheckInMode)
-	if err := r.waitGlobalSpacing(ctx); err != nil {
+	if err := r.waitGlobalSpacing(rc.ctx()); err != nil {
 		r.fail(jobID, account.ID, err, attemptedPlan)
 		return
 	}
@@ -332,7 +367,7 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 		r.fail(jobID, account.ID, errors.New("provider unavailable"), attemptedPlan)
 		return
 	}
-	proxy, bound, err := r.store.AccountProxy(ctx, account.ID)
+	proxy, bound, err := r.store.AccountProxy(rc.ctx(), account.ID)
 	if err != nil {
 		r.fail(jobID, account.ID, err, attemptedPlan)
 		return
@@ -344,9 +379,11 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 			return
 		}
 		defer transport.CloseIdleConnections()
-		ctx = provider.ContextWithProxyTransport(ctx, transport)
+		rc.pauseBudget()
+		rc.lifeCtx = provider.ContextWithProxyTransport(rc.lifeCtx, transport)
+		rc.startBudget()
 	}
-	snapshot, err := storage.LoadCredentialSnapshot(ctx, r.store, account.ID)
+	snapshot, err := storage.LoadCredentialSnapshot(rc.ctx(), r.store, account.ID)
 	if err != nil {
 		r.fail(jobID, account.ID, errors.New("unable to read encrypted credentials"), attemptedPlan)
 		return
@@ -366,18 +403,9 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 		Credentials: creds,
 		Runtime:     &snapshot.Runtime,
 	}
-	rc := &accountRunContext{
-		jobID:          jobID,
-		account:        account,
-		attemptedPlan:  attemptedPlan,
-		startedAt:      startedAt,
-		wallStart:      wallStart,
-		baseCtx:        ctx,
-		provider:       p,
-		snapshot:       snapshot,
-		session:        session,
-		acquireBrowser: acquireBrowser,
-	}
+	rc.provider = p
+	rc.snapshot = snapshot
+	rc.session = session
 	r.runAccount(rc)
 }
 
@@ -387,17 +415,65 @@ type accountRunContext struct {
 	attemptedPlan  *time.Time
 	startedAt      time.Time
 	wallStart      time.Time
-	baseCtx        context.Context
+	lifeCtx        context.Context
+	remaining      time.Duration
+	phaseStart     time.Time
+	curCtx         context.Context
+	curCancel      context.CancelFunc
 	provider       provider.SiteProvider
 	snapshot       *storage.CredentialSnapshot
 	session        provider.Session
-	acquireBrowser func(context.Context) error
+	acquireBrowser func() error
+	releaseBrowser func()
 	attempts       int
+}
+
+func (rc *accountRunContext) startBudget() {
+	if rc.curCancel != nil {
+		return
+	}
+	rem := rc.remaining
+	if rem < 0 {
+		rem = 0
+	}
+	rc.phaseStart = time.Now()
+	rc.curCtx, rc.curCancel = context.WithTimeout(rc.lifeCtx, rem)
+}
+
+func (rc *accountRunContext) pauseBudget() {
+	if rc.curCancel == nil {
+		return
+	}
+	elapsed := time.Since(rc.phaseStart)
+	if elapsed > 0 {
+		rc.remaining -= elapsed
+		if rc.remaining < 0 {
+			rc.remaining = 0
+		}
+	}
+	rc.curCancel()
+	rc.curCancel = nil
+	rc.curCtx = nil
+}
+
+func (rc *accountRunContext) closeBudget() {
+	if rc.curCancel != nil {
+		rc.curCancel()
+		rc.curCancel = nil
+		rc.curCtx = nil
+	}
+}
+
+func (rc *accountRunContext) ctx() context.Context {
+	if rc.curCtx == nil {
+		rc.startBudget()
+	}
+	return rc.curCtx
 }
 
 func (rc *accountRunContext) flush() error {
 	// A cancelled network call may still have rotated credentials.
-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(rc.baseCtx), 5*time.Second)
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(rc.ctx()), 5*time.Second)
 	defer cancel()
 	return rc.snapshot.Flush(saveCtx)
 }
@@ -449,31 +525,34 @@ func (r *Runner) runBrowserCheckInPipeline(rc *accountRunContext, bp provider.Br
 	}
 
 	// Stage 2: Build explicit browser_action goal request and run the Solver.
-	req, err := bp.BuildBrowserCheckInRequest(rc.baseCtx, rc.session, baseline)
+	buildReq := func(ctx context.Context) (provider.ChallengeRequest, error) {
+		req, err := bp.BuildBrowserCheckInRequest(ctx, rc.session, baseline)
+		if err != nil {
+			return provider.ChallengeRequest{}, err
+		}
+		req.AccountID = rc.account.ID
+		return req, nil
+	}
+	req, err := buildReq(rc.ctx())
 	if err != nil {
 		r.finishFailure(rc, err, classifyErrorLabel(err))
 		return
 	}
-	req.AccountID = rc.account.ID
 	if r.solver == nil {
 		r.finishManualVerification(rc.jobID, rc.account, rc.attemptedPlan, max(rc.attempts, 1), req, "challenge_required", false, rc.wallStart)
 		return
 	}
-	if err := rc.acquireBrowser(rc.baseCtx); err != nil {
-		r.fail(rc.jobID, rc.account.ID, err, rc.attemptedPlan)
-		return
-	}
-	solution, solveOutcome := r.solveBrowserActionStep(rc, req)
+	solution, solveOutcome := r.solveBrowserActionStep(rc, req, buildReq)
 	if r.handleRecoveryTerminal(rc, solveOutcome) {
 		return
 	}
-	if err := rc.snapshot.Reload(rc.baseCtx); err != nil {
+	if err := rc.snapshot.Reload(rc.ctx()); err != nil {
 		r.fail(rc.jobID, rc.account.ID, errors.New("failed to reload browser credentials"), rc.attemptedPlan)
 		return
 	}
 
 	// Stage 3: Reconcile stratified evidence against the pure in-memory baseline.
-	reconcileCtx := provider.ContextWithChallenge(rc.baseCtx, solution)
+	reconcileCtx := provider.ContextWithChallenge(rc.ctx(), solution)
 	result, err := bp.ReconcileBrowserCheckIn(reconcileCtx, rc.session, baseline, solution)
 	if saveErr := rc.flush(); saveErr != nil {
 		r.fail(rc.jobID, rc.account.ID, errors.New("failed to save rotated credentials (CAS conflict)"), rc.attemptedPlan)
@@ -486,15 +565,59 @@ func (r *Runner) runBrowserCheckInPipeline(rc *accountRunContext, bp provider.Br
 	r.finishCheckInResult(rc, result)
 }
 
-func (r *Runner) solveBrowserActionStep(rc *accountRunContext, req provider.ChallengeRequest) (provider.ChallengeSolution, recoveryOutcome) {
+func challengeRequestTTL(req provider.ChallengeRequest, now time.Time) time.Duration {
+	if req.ExpiresAt.IsZero() {
+		return 0
+	}
+	if ttl := req.ExpiresAt.Sub(now); ttl > 0 {
+		return ttl
+	}
+	return defaultChallengeRequestTTL
+}
+
+func refreshChallengeRequest(req provider.ChallengeRequest, now time.Time, ttl time.Duration) provider.ChallengeRequest {
+	if req.ExpiresAt.IsZero() && ttl <= 0 {
+		return req
+	}
+	if ttl <= 0 {
+		ttl = defaultChallengeRequestTTL
+	}
+	req.ExpiresAt = now.Add(ttl)
+	return req
+}
+
+func (r *Runner) solveBrowserActionStep(rc *accountRunContext, initialReq provider.ChallengeRequest, buildReq func(context.Context) (provider.ChallengeRequest, error)) (provider.ChallengeSolution, recoveryOutcome) {
 	var lastErr error
 	var lastCategory string
 	timeoutRetries := 0
+	reqTTL := challengeRequestTTL(initialReq, r.now())
 	for retry := 0; retry <= maxRetries; retry++ {
 		rc.attempts++
 		r.updateJob(rc.jobID, func(j *Job) { j.Attempts = rc.attempts })
+		req := initialReq
+		if retry > 0 && buildReq != nil {
+			rebuilt, err := buildReq(rc.ctx())
+			if err != nil {
+				return provider.ChallengeSolution{}, recoveryOutcome{lastErr: err, errorCategory: classifyErrorLabel(err)}
+			}
+			req = rebuilt
+			if rebuiltTTL := challengeRequestTTL(rebuilt, r.now()); rebuiltTTL > 0 {
+				reqTTL = rebuiltTTL
+			}
+		}
+		if err := rc.acquireBrowser(); err != nil {
+			if lastErr != nil && !errors.Is(err, context.Canceled) {
+				return provider.ChallengeSolution{}, recoveryOutcome{lastErr: lastErr, errorCategory: lastCategory}
+			}
+			return provider.ChallengeSolution{}, recoveryOutcome{fatalErr: err}
+		}
+		req = refreshChallengeRequest(req, r.now(), reqTTL)
 		solveStart := time.Now()
-		solution, solveErr := r.solver.Solve(rc.baseCtx, req)
+		solution, solveErr := r.solver.Solve(rc.ctx(), req)
+		// Release the single browser slot immediately once the browser session
+		// finishes so retry backoff sleeps or downstream reconciliation never
+		// starve other accounts waiting for Chromium.
+		rc.releaseBrowser()
 		if solveErr == nil {
 			if solution.ActionOutcome == "" && solution.EvidenceLevel == provider.EvidenceNone {
 				log.Printf("checkin page_observed job=%s account=%d attempt=%d duration_ms=%d business_confirmation=pending evidence=none", rc.jobID, rc.account.ID, rc.attempts, time.Since(solveStart).Milliseconds())
@@ -519,7 +642,7 @@ func (r *Runner) solveBrowserActionStep(rc *accountRunContext, req provider.Chal
 		lastCategory = classifyErrorLabel(solveErr)
 		lastErr = sanitizedSolverError{cause: solveErr, summary: summarizeSolveError(solveErr)}
 		log.Printf("checkin solve_failed job=%s account=%d attempt=%d duration_ms=%d category=%s", rc.jobID, rc.account.ID, rc.attempts, time.Since(solveStart).Milliseconds(), lastCategory)
-		if hasNonRetryableCause(solveErr) || rc.baseCtx.Err() != nil {
+		if hasNonRetryableCause(solveErr) || rc.ctx().Err() != nil {
 			break
 		}
 		if isTimeoutError(solveErr) {
@@ -533,7 +656,7 @@ func (r *Runner) solveBrowserActionStep(rc *accountRunContext, req provider.Chal
 			break
 		}
 		delay := retryDelay(retry+1, solveErr, r.random)
-		if sleepErr := r.sleep(rc.baseCtx, delay); sleepErr != nil {
+		if sleepErr := r.sleep(rc.ctx(), delay); sleepErr != nil {
 			if lastErr == nil {
 				lastErr = sleepErr
 			}
@@ -545,7 +668,7 @@ func (r *Runner) solveBrowserActionStep(rc *accountRunContext, req provider.Chal
 
 func runWithChallengeRecovery[T any](r *Runner, rc *accountRunContext, op func(context.Context) (T, error)) (T, recoveryOutcome) {
 	var zero T
-	ctx := rc.baseCtx
+	var activeChallenge *provider.ChallengeSolution
 	var lastErr error
 	var lastCategory string
 	var lastSolverErr error
@@ -557,9 +680,20 @@ func runWithChallengeRecovery[T any](r *Runner, rc *accountRunContext, op func(c
 	for retry := 0; retry <= maxRetries; retry++ {
 		rc.attempts++
 		r.updateJob(rc.jobID, func(j *Job) { j.Attempts = rc.attempts })
+		if retry > 0 && rc.account.CheckInMode == "browser_action" {
+			if _, isBrowserProvider := rc.provider.(provider.BrowserCheckInProvider); !isBrowserProvider {
+				if err := rc.acquireBrowser(); err != nil {
+					return zero, recoveryOutcome{fatalErr: err}
+				}
+			}
+		}
 		attemptOAuthState := rc.snapshot.Runtime.OAuthState
 		attemptStart := time.Now()
-		value, runErr := op(ctx)
+		attemptCtx := rc.ctx()
+		if activeChallenge != nil {
+			attemptCtx = provider.ContextWithChallenge(attemptCtx, *activeChallenge)
+		}
+		value, runErr := op(attemptCtx)
 		var rotated interface{ RotatedCredentials() provider.Credentials }
 		if errors.As(runErr, &rotated) {
 			for name, v := range rotated.RotatedCredentials() {
@@ -576,18 +710,18 @@ func runWithChallengeRecovery[T any](r *Runner, rc *accountRunContext, op func(c
 			challenge = challengeErr.ChallengeRequest()
 			challenge.AccountID = rc.account.ID
 			if state := challenge.Metadata["state"]; state != "" {
-				if solution, ok := provider.ChallengeFromContext(ctx); ok && solution.Code != "" && attemptOAuthState != "" && state != attemptOAuthState {
+				if activeChallenge != nil && activeChallenge.Code != "" && attemptOAuthState != "" && state != attemptOAuthState {
 					// The provider consumed a one-use code while rotating to a new OAuth state.
 					// Never carry the old code into a challenge for the new flow.
-					ctx = rc.baseCtx
+					activeChallenge = nil
 				}
 				rc.snapshot.Runtime.OAuthState = state
 			}
 		}
-		if solution, ok := provider.ChallengeFromContext(ctx); ok && solution.Code != "" && (rc.snapshot.Runtime.OAuthState == "" || rc.snapshot.Runtime.OAuthState != attemptOAuthState) {
+		if activeChallenge != nil && activeChallenge.Code != "" && (rc.snapshot.Runtime.OAuthState == "" || rc.snapshot.Runtime.OAuthState != attemptOAuthState) {
 			// Once the provider consumes this stage and clears or rotates state,
 			// discard its one-use code before the next attempt.
-			ctx = rc.baseCtx
+			activeChallenge = nil
 		}
 		if saveErr := rc.flush(); saveErr != nil {
 			return zero, recoveryOutcome{casConflict: true}
@@ -625,11 +759,14 @@ func runWithChallengeRecovery[T any](r *Runner, rc *accountRunContext, op func(c
 			if r.solver == nil {
 				return zero, recoveryOutcome{manualVerification: true, challenge: challenge, errorCategory: lastCategory}
 			}
-			if err := rc.acquireBrowser(ctx); err != nil {
+			challengeTTL := challengeRequestTTL(challenge, r.now())
+			if err := rc.acquireBrowser(); err != nil {
 				return zero, recoveryOutcome{fatalErr: err}
 			}
+			challenge = refreshChallengeRequest(challenge, r.now(), challengeTTL)
 			solveStart := time.Now()
-			solution, solveErr := r.solver.Solve(ctx, challenge)
+			solution, solveErr := r.solver.Solve(rc.ctx(), challenge)
+			rc.releaseBrowser()
 			if solveErr != nil {
 				timedOut = timedOut || isTimeoutError(solveErr)
 				if errors.Is(solveErr, provider.ErrManualVerificationRequired) {
@@ -662,19 +799,20 @@ func runWithChallengeRecovery[T any](r *Runner, rc *accountRunContext, op func(c
 				} else {
 					log.Printf("checkin solve_ok job=%s account=%d attempt=%d duration_ms=%d outcome=%s evidence=%s", rc.jobID, rc.account.ID, rc.attempts, time.Since(solveStart).Milliseconds(), solution.ActionOutcome, solution.EvidenceLevel)
 				}
-				if err := rc.snapshot.Reload(ctx); err != nil {
+				if err := rc.snapshot.Reload(rc.ctx()); err != nil {
 					return zero, recoveryOutcome{fatalErr: errors.New("failed to reload browser credentials")}
 				}
-				ctx = provider.ContextWithChallenge(ctx, solution)
+				solCopy := solution
+				activeChallenge = &solCopy
 				continue
 			}
 		} else {
 			lastSolverErr, lastSolverCategory, lastSolverKey = nil, "", ""
 			log.Printf("checkin attempt_failed job=%s account=%d attempt=%d duration_ms=%d category=%s", rc.jobID, rc.account.ID, rc.attempts, time.Since(attemptStart).Milliseconds(), lastCategory)
 		}
-		if ctx.Err() != nil {
+		if rc.ctx().Err() != nil {
 			if lastErr == nil {
-				lastErr = ctx.Err()
+				lastErr = rc.ctx().Err()
 			}
 			break
 		}
@@ -688,8 +826,10 @@ func runWithChallengeRecovery[T any](r *Runner, rc *accountRunContext, op func(c
 		if retry == maxRetries {
 			break
 		}
+		// Never hold the global single browser slot during retry backoff sleep.
+		rc.releaseBrowser()
 		delay := retryDelay(retry+1, runErr, r.random)
-		if sleepErr := r.sleep(ctx, delay); sleepErr != nil {
+		if sleepErr := r.sleep(rc.ctx(), delay); sleepErr != nil {
 			if lastErr == nil {
 				lastErr = sleepErr
 			}
@@ -738,7 +878,7 @@ func (r *Runner) finishCheckInResult(rc *accountRunContext, result provider.Chec
 	quotaBefore := result.QuotaBefore
 	quotaAfter := result.QuotaAfter
 	if outcome == provider.CheckInOutcomeSucceeded || outcome == provider.CheckInOutcomeAlreadyCheckedIn {
-		refreshedProfile, refreshErr := r.refreshUsageCacheAfterCheckIn(rc.baseCtx, rc.account, rc.provider, rc.session)
+		refreshedProfile, refreshErr := r.refreshUsageCacheAfterCheckIn(rc.ctx(), rc.account, rc.provider, rc.session)
 		if refreshErr != nil {
 			log.Printf("post-checkin usage refresh failed for account %d (%s): %v", rc.account.ID, rc.account.Name, redactMessage(refreshErr.Error(), rc.session.Credentials, &rc.snapshot.Runtime))
 		} else if refreshedProfile != nil && quotaAfter == nil {
@@ -1000,6 +1140,9 @@ func (r *Runner) finish(id string, status JobStatus, message, errText string) {
 			} else if finished.Status == JobUnknown {
 				batch.summary.Unknown++
 			} else {
+				if finished.Status == JobNeedsChallenge {
+					batch.summary.ChallengeRequired++
+				}
 				batch.summary.Failed++
 			}
 			batch.remaining--
