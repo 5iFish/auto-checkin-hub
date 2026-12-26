@@ -31,12 +31,17 @@ type Config struct {
 	// AutomationControlled Blink feature；不改写浏览器原生 UA 或页面指纹。
 	Stealth bool
 	// NavigateTimeout 控制页面导航与 WaitLoad 的单次子超时；默认 30s。
-	NavigateTimeout        time.Duration
+	NavigateTimeout time.Duration
+	// ResidentIdleTTL 控制空闲常驻浏览器的自动回收时长；0 表示关闭后台自动回收。
+	ResidentIdleTTL time.Duration
+	// Deprecated and ignored: resident sessions are promoted strictly on-demand
+	// when blocked and are never permanently pre-enabled by a static list.
 	AutoResidentAccountIDs []int64
-	PersistResident        func(int64, bool) error
-	LoadResidentState      func(int64) ([]byte, error)
-	SaveResidentState      func(int64, []byte) error
-	ClearResidentState     func(int64) error
+	// Deprecated and unused: kept only for signature compatibility.
+	PersistResident    func(int64, bool) error
+	LoadResidentState  func(int64) ([]byte, error)
+	SaveResidentState  func(int64, []byte) error
+	ClearResidentState func(int64) error
 }
 
 type Manager struct {
@@ -44,12 +49,17 @@ type Manager struct {
 	mu              sync.Mutex
 	active          map[string]bool
 	activeNormal    map[string]Session
+	closing         map[string]Session
+	unclosed        map[string]Session
 	resetting       map[string]bool
 	persistent      map[string]*persistentSession
 	openSession     func(context.Context, OpenOptions) (Session, error)
-	autoResidents   map[int64]bool
 	maxResidents    int
 	residentPending int
+	now             func() time.Time
+	stopOnce        sync.Once
+	stopReaper      chan struct{}
+	reaperDone      chan struct{}
 }
 
 type persistentSession struct {
@@ -61,25 +71,97 @@ type persistentSession struct {
 	loginRequired    bool
 	challenge        bool
 	observed         bool
-	lastUsed         time.Time
+	lastActiveAt     time.Time
 	profilePath      string
 }
 
 func NewManager(config Config) *Manager {
 	manager := &Manager{
-		config:        config,
-		active:        map[string]bool{},
-		activeNormal:  map[string]Session{},
-		resetting:     map[string]bool{},
-		persistent:    map[string]*persistentSession{},
-		autoResidents: map[int64]bool{},
-		maxResidents:  maxResidentBrowsers,
-	}
-	for _, id := range config.AutoResidentAccountIDs {
-		manager.autoResidents[id] = true
+		config:       config,
+		active:       map[string]bool{},
+		activeNormal: map[string]Session{},
+		closing:      map[string]Session{},
+		unclosed:     map[string]Session{},
+		resetting:    map[string]bool{},
+		persistent:   map[string]*persistentSession{},
+		maxResidents: maxResidentBrowsers,
+		now:          time.Now,
 	}
 	manager.openSession = manager.openFresh
+	if config.ResidentIdleTTL > 0 {
+		manager.stopReaper = make(chan struct{})
+		manager.reaperDone = make(chan struct{})
+		go manager.runIdleReaper()
+	}
 	return manager
+}
+
+func (m *Manager) currentTime() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
+}
+
+func (m *Manager) runIdleReaper() {
+	defer close(m.reaperDone)
+	interval := m.config.ResidentIdleTTL / 2
+	if interval > 30*time.Second {
+		interval = 30 * time.Second
+	}
+	if interval < 10*time.Millisecond {
+		interval = 10 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.stopReaper:
+			return
+		case <-ticker.C:
+			m.reapIdleResidents()
+		}
+	}
+}
+
+func (m *Manager) reapIdleResidents() {
+	ttl := m.config.ResidentIdleTTL
+	if ttl <= 0 {
+		return
+	}
+	now := m.currentTime()
+	var expired []*persistentSession
+
+	m.mu.Lock()
+	for path, entry := range m.persistent {
+		if entry.leased || m.resetting[path] {
+			continue
+		}
+		if entry.lastActiveAt.IsZero() || now.Sub(entry.lastActiveAt) >= ttl {
+			if entry.profilePath == "" {
+				entry.profilePath = path
+			}
+			delete(m.persistent, path)
+			m.closing[path] = entry.session
+			expired = append(expired, entry)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, entry := range expired {
+		m.saveSessionRuntimeState(entry.accountID, entry.session)
+		closeErr := entry.session.Close()
+		m.mu.Lock()
+		delete(m.closing, entry.profilePath)
+		if closeErr != nil {
+			m.unclosed[entry.profilePath] = entry.session
+			m.mu.Unlock()
+			log.Printf("browser idle_resident_close_failed account=%d reason=%v", entry.accountID, closeErr)
+			continue
+		}
+		m.mu.Unlock()
+		log.Printf("browser idle_resident_reclaimed account=%d idle=%s", entry.accountID, now.Sub(entry.lastActiveAt).Round(time.Second))
+	}
 }
 
 // ProfilePath 只使用哈希目录名，拒绝空身份，避免路径穿越及明文身份泄露。
@@ -125,7 +207,7 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 	var evicted []*persistentSession
 
 	m.mu.Lock()
-	if m.activeNormal[path] != nil || m.resetting[path] {
+	if m.activeNormal[path] != nil || m.closing[path] != nil || m.unclosed[path] != nil || m.resetting[path] {
 		m.mu.Unlock()
 		return nil, errors.New("该 Profile 已有活动会话")
 	}
@@ -136,26 +218,34 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 			return nil, errors.New("该持久化浏览器会话正在使用")
 		}
 		if entry.proxyFingerprint != fingerprint || !sameOrigins(entry.options.AllowedOrigins, options.AllowedOrigins) {
+			if entry.profilePath == "" {
+				entry.profilePath = path
+			}
 			delete(m.persistent, path)
+			m.closing[path] = entry.session
 			stale = entry
 			entry = nil
 		}
 		if entry != nil && !isSessionAlive(entry.session) {
+			if entry.profilePath == "" {
+				entry.profilePath = path
+			}
 			delete(m.persistent, path)
+			m.closing[path] = entry.session
 			stale = entry
 			entry = nil
 		}
 	}
 	if entry != nil {
 		entry.leased = true
-		entry.lastUsed = time.Now()
+		entry.lastActiveAt = m.currentTime()
 		m.mu.Unlock()
 		if rod, ok := entry.session.(*rodSession); ok {
 			if configureErr := rod.configureStorageInjectionForOptions(storagePlan, options); configureErr != nil {
 				m.mu.Lock()
 				if current := m.persistent[path]; current == entry {
 					current.leased = false
-					current.lastUsed = time.Now()
+					current.lastActiveAt = m.currentTime()
 				}
 				m.mu.Unlock()
 				return nil, configureErr
@@ -168,23 +258,31 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 		m.mu.Unlock()
 		return m.newPersistentLease(path, entry, options), nil
 	}
+	m.mu.Unlock()
 
-	isResidentAccount := m.autoResidents[options.AccountID]
+	if stale != nil {
+		if retireErr := m.retireEvictedResident(stale, false); retireErr != nil {
+			return nil, retireErr
+		}
+	}
+
+	m.mu.Lock()
+	if m.activeNormal[path] != nil || m.closing[path] != nil || m.unclosed[path] != nil || m.resetting[path] || m.persistent[path] != nil {
+		m.mu.Unlock()
+		return nil, errors.New("该 Profile 已有活动会话")
+	}
 	evicted, err = m.reserveBrowserSlotLocked()
 	if err != nil {
 		m.mu.Unlock()
-		if stale != nil {
-			m.retireEvictedResident(stale, false)
-		}
 		return nil, err
 	}
 	m.mu.Unlock()
 
-	if stale != nil {
-		m.retireEvictedResident(stale, false)
-	}
 	for _, candidate := range evicted {
-		m.retireEvictedResident(candidate, true)
+		if retireErr := m.retireEvictedResident(candidate, true); retireErr != nil {
+			m.releaseReservedBrowserSlot()
+			return nil, retireErr
+		}
 	}
 
 	// Browser process lifetime is decoupled from the job ctx so in-place
@@ -198,19 +296,19 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 	if m.config.LoadResidentState != nil {
 		state, loadErr := m.config.LoadResidentState(options.AccountID)
 		if loadErr != nil {
-			_ = session.Close()
+			m.closeUnregisteredSession(path, session)
 			m.releaseReservedBrowserSlot()
 			return nil, loadErr
 		}
 		if len(state) != 0 {
 			restorer, ok := session.(interface{ RestoreResidentState([]byte) error })
 			if !ok {
-				_ = session.Close()
+				m.closeUnregisteredSession(path, session)
 				m.releaseReservedBrowserSlot()
 				return nil, errors.New("browser session cannot restore saved runtime state")
 			}
 			if restoreErr := restorer.RestoreResidentState(state); restoreErr != nil {
-				_ = session.Close()
+				m.closeUnregisteredSession(path, session)
 				m.releaseReservedBrowserSlot()
 				return nil, restoreErr
 			}
@@ -218,26 +316,11 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 	}
 
 	m.mu.Lock()
-	if m.persistent[path] != nil || m.activeNormal[path] != nil {
+	if m.persistent[path] != nil || m.activeNormal[path] != nil || m.closing[path] != nil || m.unclosed[path] != nil {
 		m.releaseReservedBrowserSlotLocked()
 		m.mu.Unlock()
-		_ = session.Close()
+		m.closeUnregisteredSession(path, session)
 		return nil, errors.New("浏览器会话并发初始化冲突")
-	}
-	if isResidentAccount || m.autoResidents[options.AccountID] {
-		entry = &persistentSession{
-			session:          session,
-			options:          options,
-			profilePath:      path,
-			proxyFingerprint: fingerprint,
-			accountID:        options.AccountID,
-			leased:           true,
-			lastUsed:         time.Now(),
-		}
-		m.persistent[path] = entry
-		m.releaseReservedBrowserSlotLocked()
-		m.mu.Unlock()
-		return m.newPersistentLease(path, entry, options), nil
 	}
 	m.activeNormal[path] = session
 	m.releaseReservedBrowserSlotLocked()
@@ -251,33 +334,29 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 	}, nil
 }
 
-func (m *Manager) newPersistentLease(path string, entry *persistentSession, options OpenOptions) *persistentLease {
-	return &persistentLease{
-		Session: entry.session,
-		report: func(state State) {
-			if (state.LoginRequired || state.TOTPRequired) && m.config.ClearResidentState != nil {
-				if err := m.config.ClearResidentState(options.AccountID); err != nil {
-					log.Printf("browser resident_state_clear_failed account=%d reason=%v", options.AccountID, err)
-				}
-			}
-			m.mu.Lock()
-			if current := m.persistent[path]; current == entry {
-				current.observed = true
-				current.loginRequired = state.LoginRequired || state.TOTPRequired
-				current.challenge = state.Challenge
-				current.lastUsed = time.Now()
-			}
-			m.mu.Unlock()
-		},
-		release: func() {
-			m.mu.Lock()
-			if current := m.persistent[path]; current == entry {
-				current.leased = false
-				current.lastUsed = time.Now()
-			}
-			m.mu.Unlock()
-		},
+func (m *Manager) closeUnregisteredSession(path string, session Session) {
+	if session == nil {
+		return
 	}
+	if closeErr := session.Close(); closeErr != nil {
+		log.Printf("browser rollback_close_failed profile=%s reason=%v", filepath.Base(path), closeErr)
+		if path != "" {
+			m.mu.Lock()
+			m.unclosed[path] = session
+			m.mu.Unlock()
+		}
+	}
+}
+
+func (m *Manager) newPersistentLease(path string, entry *persistentSession, options OpenOptions) *persistentLease {
+	lease := &persistentLease{
+		Session: entry.session,
+		manager: m,
+		entry:   entry,
+		path:    path,
+		options: options,
+	}
+	return lease
 }
 
 // reserveBrowserSlotLocked reserves global capacity for one new live Chromium
@@ -292,7 +371,7 @@ func (m *Manager) reserveBrowserSlotLocked() ([]*persistentSession, error) {
 	if limit <= 0 {
 		limit = maxResidentBrowsers
 	}
-	live := len(m.persistent) + len(m.activeNormal) + m.residentPending
+	live := len(m.persistent) + len(m.activeNormal) + len(m.closing) + len(m.unclosed) + m.residentPending
 	needed := live - limit + 1
 	if needed <= 0 {
 		m.residentPending++
@@ -304,7 +383,7 @@ func (m *Manager) reserveBrowserSlotLocked() ([]*persistentSession, error) {
 	}
 	candidates := make([]candidate, 0, len(m.persistent))
 	for path, entry := range m.persistent {
-		if entry.leased {
+		if entry.leased || m.resetting[path] {
 			continue
 		}
 		candidates = append(candidates, candidate{path: path, entry: entry})
@@ -313,14 +392,18 @@ func (m *Manager) reserveBrowserSlotLocked() ([]*persistentSession, error) {
 		return nil, errors.New("当前浏览器会话正在使用，无法启动新的浏览器进程")
 	}
 	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].entry.lastUsed.Equal(candidates[j].entry.lastUsed) {
+		if candidates[i].entry.lastActiveAt.Equal(candidates[j].entry.lastActiveAt) {
 			return candidates[i].path < candidates[j].path
 		}
-		return candidates[i].entry.lastUsed.Before(candidates[j].entry.lastUsed)
+		return candidates[i].entry.lastActiveAt.Before(candidates[j].entry.lastActiveAt)
 	})
 	evicted := make([]*persistentSession, 0, needed)
 	for i := 0; i < needed; i++ {
+		if candidates[i].entry.profilePath == "" {
+			candidates[i].entry.profilePath = candidates[i].path
+		}
 		delete(m.persistent, candidates[i].path)
+		m.closing[candidates[i].path] = candidates[i].entry.session
 		evicted = append(evicted, candidates[i].entry)
 	}
 	m.residentPending++
@@ -360,16 +443,28 @@ func (m *Manager) saveSessionRuntimeState(accountID int64, session Session) {
 	}
 }
 
-func (m *Manager) retireEvictedResident(entry *persistentSession, saveState bool) {
+func (m *Manager) retireEvictedResident(entry *persistentSession, saveState bool) error {
 	if entry == nil {
-		return
+		return nil
 	}
 	if saveState {
 		m.saveSessionRuntimeState(entry.accountID, entry.session)
 	}
-	if closeErr := entry.session.Close(); closeErr != nil {
-		log.Printf("browser resident_close_failed account=%d reason=%v", entry.accountID, closeErr)
+	closeErr := entry.session.Close()
+	m.mu.Lock()
+	if entry.profilePath != "" {
+		delete(m.closing, entry.profilePath)
 	}
+	if closeErr != nil {
+		if entry.profilePath != "" {
+			m.unclosed[entry.profilePath] = entry.session
+		}
+		m.mu.Unlock()
+		log.Printf("browser resident_close_failed account=%d reason=%v", entry.accountID, closeErr)
+		return fmt.Errorf("关闭已有常驻浏览器失败，已阻止新启动: %w", closeErr)
+	}
+	m.mu.Unlock()
+	return nil
 }
 
 type managedSession struct {
@@ -387,7 +482,7 @@ type managedSession struct {
 func (s *managedSession) ReportState(state State) {
 	s.mu.Lock()
 	isBlocked := state.LoginRequired || state.TOTPRequired || state.Challenge
-	s.blocked = s.blocked || isBlocked
+	s.blocked = isBlocked
 	resident := s.resident
 	path := s.path
 	s.mu.Unlock()
@@ -403,7 +498,7 @@ func (s *managedSession) ReportState(state State) {
 			entry.observed = true
 			entry.loginRequired = state.LoginRequired || state.TOTPRequired
 			entry.challenge = state.Challenge
-			entry.lastUsed = time.Now()
+			entry.lastActiveAt = s.manager.currentTime()
 		}
 		s.manager.mu.Unlock()
 	}
@@ -437,7 +532,7 @@ func (s *managedSession) PromoteResident(state State) error {
 	if current := s.manager.persistent[path]; current != nil {
 		if current.session == s.Session {
 			s.resident = true
-			current.lastUsed = time.Now()
+			current.lastActiveAt = s.manager.currentTime()
 			s.manager.mu.Unlock()
 			return nil
 		}
@@ -460,7 +555,12 @@ func (s *managedSession) PromoteResident(state State) error {
 	s.manager.mu.Unlock()
 
 	for _, candidate := range evicted {
-		s.manager.retireEvictedResident(candidate, true)
+		if retireErr := s.manager.retireEvictedResident(candidate, true); retireErr != nil {
+			if !ownedNormalSlot {
+				s.manager.releaseReservedBrowserSlot()
+			}
+			return retireErr
+		}
 	}
 
 	s.manager.mu.Lock()
@@ -470,7 +570,7 @@ func (s *managedSession) PromoteResident(state State) error {
 		}
 		if current.session == s.Session {
 			s.resident = true
-			current.lastUsed = time.Now()
+			current.lastActiveAt = s.manager.currentTime()
 			s.manager.mu.Unlock()
 			return nil
 		}
@@ -489,21 +589,15 @@ func (s *managedSession) PromoteResident(state State) error {
 		observed:         true,
 		loginRequired:    state.LoginRequired || state.TOTPRequired,
 		challenge:        state.Challenge,
-		lastUsed:         time.Now(),
+		lastActiveAt:     s.manager.currentTime(),
 	}
 	if !ownedNormalSlot {
 		s.manager.releaseReservedBrowserSlotLocked()
 	}
-	s.manager.autoResidents[s.options.AccountID] = true
 	s.resident = true
 	s.blocked = true
 	s.manager.mu.Unlock()
 
-	if s.manager.config.PersistResident != nil {
-		if err := s.manager.config.PersistResident(s.options.AccountID, true); err != nil {
-			log.Printf("browser resident_marker_persist_failed account=%d reason=%v", s.options.AccountID, err)
-		}
-	}
 	if !state.LoginRequired && !state.TOTPRequired {
 		s.manager.saveSessionRuntimeState(s.options.AccountID, s.Session)
 	}
@@ -530,7 +624,7 @@ func (s *managedSession) Close() error {
 			s.manager.mu.Lock()
 			if entry := s.manager.persistent[path]; entry != nil && entry.session == s.Session {
 				entry.leased = false
-				entry.lastUsed = time.Now()
+				entry.lastActiveAt = s.manager.currentTime()
 			}
 			s.manager.mu.Unlock()
 		}
@@ -545,8 +639,15 @@ func (s *managedSession) Close() error {
 	closeErr := s.Session.Close()
 	if s.manager != nil && path != "" {
 		s.manager.mu.Lock()
-		if s.manager.activeNormal[path] == s.Session {
-			delete(s.manager.activeNormal, path)
+		if closeErr == nil {
+			if s.manager.activeNormal[path] == s.Session {
+				delete(s.manager.activeNormal, path)
+			}
+		} else {
+			if s.manager.activeNormal[path] == s.Session {
+				delete(s.manager.activeNormal, path)
+			}
+			s.manager.unclosed[path] = s.Session
 		}
 		s.manager.mu.Unlock()
 	}
@@ -556,18 +657,116 @@ func (s *managedSession) Close() error {
 func (m *Manager) persistentEnabled(accountID int64) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.autoResidents[accountID]
+	for _, entry := range m.persistent {
+		if entry.accountID == accountID {
+			return true
+		}
+	}
+	return false
 }
 
 type persistentLease struct {
 	Session
-	once    sync.Once
-	release func()
-	report  func(State)
+	manager   *Manager
+	entry     *persistentSession
+	path      string
+	options   OpenOptions
+	once      sync.Once
+	closeErr  error
+	mu        sync.Mutex
+	observed  bool
+	promoted  bool
+	completed bool
 }
 
-func (l *persistentLease) Close() error            { l.once.Do(l.release); return nil }
-func (l *persistentLease) ReportState(state State) { l.report(state) }
+func (l *persistentLease) ReportState(state State) {
+	l.mu.Lock()
+	l.observed = true
+	l.mu.Unlock()
+	if (state.LoginRequired || state.TOTPRequired) && l.manager != nil && l.manager.config.ClearResidentState != nil {
+		if err := l.manager.config.ClearResidentState(l.options.AccountID); err != nil {
+			log.Printf("browser resident_state_clear_failed account=%d reason=%v", l.options.AccountID, err)
+		}
+	}
+	if l.manager != nil {
+		l.manager.mu.Lock()
+		if current := l.manager.persistent[l.path]; current == l.entry {
+			current.observed = true
+			current.loginRequired = state.LoginRequired || state.TOTPRequired
+			current.challenge = state.Challenge
+			current.lastActiveAt = l.manager.currentTime()
+		}
+		l.manager.mu.Unlock()
+	}
+}
+
+func (l *persistentLease) PromoteResident(state State) error {
+	l.mu.Lock()
+	l.promoted = true
+	l.observed = true
+	l.mu.Unlock()
+	if l.manager != nil {
+		l.manager.mu.Lock()
+		if current := l.manager.persistent[l.path]; current == l.entry {
+			current.observed = true
+			current.loginRequired = state.LoginRequired || state.TOTPRequired
+			current.challenge = state.Challenge
+			current.lastActiveAt = l.manager.currentTime()
+		}
+		l.manager.mu.Unlock()
+		if !state.LoginRequired && !state.TOTPRequired {
+			l.manager.saveSessionRuntimeState(l.options.AccountID, l.Session)
+		}
+	}
+	return nil
+}
+
+func (l *persistentLease) MarkCompleted() {
+	l.mu.Lock()
+	l.completed = true
+	l.mu.Unlock()
+}
+
+func (l *persistentLease) Close() error {
+	l.once.Do(func() {
+		if l.manager == nil {
+			return
+		}
+		l.mu.Lock()
+		promoted := l.promoted
+		completed := l.completed
+		observed := l.observed
+		l.mu.Unlock()
+
+		l.manager.mu.Lock()
+		current := l.manager.persistent[l.path]
+		if current != l.entry {
+			l.manager.mu.Unlock()
+			return
+		}
+		shouldRetire := !promoted && (completed || (observed && !current.loginRequired && !current.challenge))
+		if !shouldRetire {
+			current.leased = false
+			current.lastActiveAt = l.manager.currentTime()
+			l.manager.mu.Unlock()
+			return
+		}
+		delete(l.manager.persistent, l.path)
+		l.manager.closing[l.path] = current.session
+		l.manager.mu.Unlock()
+
+		l.manager.saveSessionRuntimeState(current.accountID, current.session)
+		closeErr := current.session.Close()
+		l.manager.mu.Lock()
+		delete(l.manager.closing, l.path)
+		if closeErr != nil {
+			l.manager.unclosed[l.path] = current.session
+		}
+		l.manager.mu.Unlock()
+		l.closeErr = closeErr
+	})
+	return l.closeErr
+}
 
 type PersistentStateReporter interface{ ReportState(State) }
 
@@ -594,8 +793,7 @@ func proxyFingerprint(p *Proxy) string {
 func (m *Manager) PersistentStatuses() []PersistentStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	statuses := make([]PersistentStatus, 0, len(m.autoResidents))
-	seen := map[int64]bool{}
+	statuses := make([]PersistentStatus, 0, len(m.persistent))
 	for path, entry := range m.persistent {
 		alive := isSessionAlive(entry.session)
 		statuses = append(statuses, PersistentStatus{
@@ -609,13 +807,6 @@ func (m *Manager) PersistentStatuses() []PersistentStatus {
 			LoginRequired: entry.loginRequired,
 			Challenge:     entry.challenge,
 		})
-		seen[entry.accountID] = true
-	}
-	for id := range m.autoResidents {
-		if !seen[id] {
-			statuses = append(statuses, PersistentStatus{AccountID: id, Configured: true})
-			seen[id] = true
-		}
 	}
 	return statuses
 }
@@ -650,11 +841,7 @@ func (m *Manager) ResetPersistent(accountID int64) error {
 		return err
 	}
 	m.mu.Lock()
-	if !m.autoResidents[accountID] {
-		m.mu.Unlock()
-		return errors.New("账号未启用持久化浏览器")
-	}
-	if m.activeNormal[path] != nil || m.resetting[path] {
+	if m.activeNormal[path] != nil || m.closing[path] != nil || m.unclosed[path] != nil || m.resetting[path] {
 		m.mu.Unlock()
 		return errors.New("账号浏览器会话正在使用")
 	}
@@ -680,12 +867,6 @@ func (m *Manager) ResetPersistent(accountID int64) error {
 		}
 		m.mu.Unlock()
 	}
-	if m.config.PersistResident != nil {
-		if err := m.config.PersistResident(accountID, false); err != nil {
-			rollback()
-			return err
-		}
-	}
 	if m.config.ClearResidentState != nil {
 		if err := m.config.ClearResidentState(accountID); err != nil {
 			rollback()
@@ -695,13 +876,20 @@ func (m *Manager) ResetPersistent(accountID int64) error {
 
 	m.mu.Lock()
 	delete(m.resetting, path)
-	delete(m.autoResidents, accountID)
 	if entry != nil && m.persistent[path] == entry {
 		delete(m.persistent, path)
+		m.closing[path] = entry.session
 	}
 	m.mu.Unlock()
 	if entry != nil {
-		if closeErr := entry.session.Close(); closeErr != nil {
+		closeErr := entry.session.Close()
+		m.mu.Lock()
+		delete(m.closing, path)
+		if closeErr != nil {
+			m.unclosed[path] = entry.session
+		}
+		m.mu.Unlock()
+		if closeErr != nil {
 			return closeErr
 		}
 	}
@@ -709,6 +897,10 @@ func (m *Manager) ResetPersistent(accountID int64) error {
 }
 
 func (m *Manager) Close() error {
+	if m.stopReaper != nil {
+		m.stopOnce.Do(func() { close(m.stopReaper) })
+		<-m.reaperDone
+	}
 	m.mu.Lock()
 	entries := make([]*persistentSession, 0, len(m.persistent))
 	for _, entry := range m.persistent {
@@ -720,6 +912,11 @@ func (m *Manager) Close() error {
 		normals = append(normals, sess)
 	}
 	m.activeNormal = map[string]Session{}
+	unclosed := make([]Session, 0, len(m.unclosed))
+	for _, sess := range m.unclosed {
+		unclosed = append(unclosed, sess)
+	}
+	m.unclosed = map[string]Session{}
 	m.mu.Unlock()
 	var result error
 	for _, entry := range entries {
@@ -728,6 +925,11 @@ func (m *Manager) Close() error {
 		}
 	}
 	for _, sess := range normals {
+		if closeErr := sess.Close(); closeErr != nil {
+			result = errors.Join(result, closeErr)
+		}
+	}
+	for _, sess := range unclosed {
 		if closeErr := sess.Close(); closeErr != nil {
 			result = errors.Join(result, closeErr)
 		}

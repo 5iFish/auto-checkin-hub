@@ -379,7 +379,13 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		return Result{}, s.classifyTransportFailure(ctx, p, "browser_navigate_failed", "浏览器导航失败", err)
 	}
 	log.Printf("solver ready account=%d goal=%s round=%d requested_route=%s open_ms=%d nav_ms=%d", a.AccountID, visualCategory(a.Goal.Kind), round, documentRoute(request.URL, request.URL), navStart.Sub(openStart).Milliseconds(), time.Since(navStart).Milliseconds())
-	return newRoundFSM(s, request, a, session, round, start).run(ctx)
+	res, runErr := newRoundFSM(s, request, a, session, round, start).run(ctx)
+	if runErr == nil {
+		if completer, ok := session.(interface{ MarkCompleted() }); ok {
+			completer.MarkCompleted()
+		}
+	}
+	return res, runErr
 }
 
 // collectChallengeCleared 在视觉模型完成 WAF/Turnstile 交互、页面已无挑战时回传浏览器会话：

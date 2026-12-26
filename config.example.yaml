@@ -24,6 +24,7 @@ browser:
   bin: ""                 # 留空自动探测本机 Chromium（原生 go-rod CDP 单引擎）
   headful: false          # Linux 有头模式需要 xvfb-run，full 镜像已包含
   stealth: true
+  resident_idle_ttl: 15m  # 阻塞常驻浏览器的空闲自动回收时长；0 表示关闭自动回收
 
 # 时长使用 Go 格式（环境变量也支持整数秒）。
 solver:

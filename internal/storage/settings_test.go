@@ -67,3 +67,30 @@ func TestMigrateLegacySettingsSplitsEvidencePreferencesIdempotently(t *testing.T
 		t.Fatalf("idempotent migration must not overwrite existing evidence_preferences: %+v err=%v", evidence, err)
 	}
 }
+
+func TestDeleteSettingIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	vault, err := NewVault(bytes.Repeat([]byte{0x43}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(t.TempDir(), vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if deleted, err := store.DeleteSetting(ctx, "browser.auto_resident_account_ids"); err != nil || deleted {
+		t.Fatalf("missing key delete = (%v, %v), want (false, nil)", deleted, err)
+	}
+	if err := store.SetSetting(ctx, "browser.auto_resident_account_ids", []int64{10, 8, 4, 2}); err != nil {
+		t.Fatal(err)
+	}
+	if deleted, err := store.DeleteSetting(ctx, "browser.auto_resident_account_ids"); err != nil || !deleted {
+		t.Fatalf("existing key delete = (%v, %v), want (true, nil)", deleted, err)
+	}
+	var ids []int64
+	if found, err := store.GetSetting(ctx, "browser.auto_resident_account_ids", &ids); err != nil || found {
+		t.Fatalf("deleted setting still exists: found=%v ids=%v err=%v", found, ids, err)
+	}
+}

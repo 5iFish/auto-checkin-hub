@@ -128,14 +128,15 @@ func TestLoginRequiredAndChallengePersistentSessionIsReused(t *testing.T) {
 }
 
 func TestDeadPersistentSessionIsRebuilt(t *testing.T) {
-	manager := NewManager(Config{DataDir: t.TempDir(), AutoResidentAccountIDs: []int64{8}})
+	manager := NewManager(Config{DataDir: t.TempDir()})
+	defer manager.Close()
 	options := OpenOptions{AccountID: 8, ProfileKey: "account:8", AllowedOrigins: []string{"https://site.test"}}
 	path, err := ProfilePath(manager.config.DataDir, options.ProfileKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	underlying := &retainedTestSession{}
-	manager.persistent[path] = &persistentSession{session: underlying, options: options, accountID: 8}
+	manager.persistent[path] = &persistentSession{session: underlying, options: options, profilePath: path, accountID: 8}
 	rebuilt := &retainedTestSession{alive: true}
 	manager.openSession = func(context.Context, OpenOptions) (Session, error) { return rebuilt, nil }
 	lease, err := manager.Open(context.Background(), options)
@@ -145,48 +146,74 @@ func TestDeadPersistentSessionIsRebuilt(t *testing.T) {
 	if !underlying.closed {
 		t.Fatal("dead browser session was not discarded")
 	}
-	if lease.(*persistentLease).Session != rebuilt || manager.persistent[path].session != rebuilt {
-		t.Fatal("dead browser session was not replaced with a fresh live session")
+	if lease.(*managedSession).Session != rebuilt || manager.activeNormal[path] != rebuilt {
+		t.Fatal("dead browser session was not replaced with a fresh short-lived session")
+	}
+	if err := lease.Close(); err != nil || !rebuilt.closed {
+		t.Fatalf("rebuilt non-blocked session did not close cleanly: err=%v closed=%t", err, rebuilt.closed)
 	}
 }
 
 func TestPersistentStatusDoesNotReportDeadSessionAsResident(t *testing.T) {
-	manager := NewManager(Config{DataDir: t.TempDir(), AutoResidentAccountIDs: []int64{8}})
+	manager := NewManager(Config{DataDir: t.TempDir()})
+	defer manager.Close()
 	options := OpenOptions{AccountID: 8, ProfileKey: "account:8"}
 	path, err := ProfilePath(manager.config.DataDir, options.ProfileKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager.persistent[path] = &persistentSession{session: &retainedTestSession{alive: false}, options: options, accountID: 8, observed: true, loginRequired: true}
+	manager.persistent[path] = &persistentSession{session: &retainedTestSession{alive: false}, options: options, profilePath: path, accountID: 8, observed: true, loginRequired: true}
 	statuses := manager.PersistentStatuses()
 	if len(statuses) != 1 || statuses[0].Resident || statuses[0].Alive || !statuses[0].Observed || !statuses[0].LoginRequired {
 		t.Fatalf("dead session status is inconsistent: %+v", statuses)
 	}
 }
 
-func TestPersistentSessionIsOptIn(t *testing.T) {
-	manager := NewManager(Config{AutoResidentAccountIDs: []int64{8, 10}})
-	if !manager.persistentEnabled(8) || !manager.persistentEnabled(10) {
-		t.Fatal("configured accounts are not persistent")
+func TestLegacyAutoResidentAccountIDsDoNotForceNormalResidency(t *testing.T) {
+	saved := map[int64][]byte{}
+	manager := NewManager(Config{
+		DataDir:                t.TempDir(),
+		AutoResidentAccountIDs: []int64{10, 8, 4, 2},
+		SaveResidentState: func(accountID int64, state []byte) error {
+			saved[accountID] = append([]byte(nil), state...)
+			return nil
+		},
+	})
+	defer manager.Close()
+	if manager.PersistentConfigured(10) || manager.PersistentConfigured(8) {
+		t.Fatal("legacy AutoResidentAccountIDs must not pre-mark accounts as resident")
 	}
-	if manager.persistentEnabled(9) {
-		t.Fatal("unconfigured account became persistent")
+	underlying := &retainedTestSession{alive: true, captured: []byte(`{"cookies":[{"name":"sid","value":"ok","domain":"site.test","path":"/"}]}`)}
+	manager.openSession = func(context.Context, OpenOptions) (Session, error) { return underlying, nil }
+	session, err := manager.Open(context.Background(), persistentTestOptions(10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, isManaged := session.(*managedSession); !isManaged {
+		t.Fatalf("expected short-lived managedSession for non-resident account, got %T", session)
+	}
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !underlying.closed {
+		t.Fatal("normal check-in session stayed open because of legacy AutoResidentAccountIDs")
+	}
+	if string(saved[10]) == "" {
+		t.Fatal("normal check-in session did not save runtime_state on Close()")
+	}
+	if len(manager.PersistentStatuses()) != 0 {
+		t.Fatalf("expected no resident sessions after normal completion, got %+v", manager.PersistentStatuses())
 	}
 }
 
 func TestBlockedSessionPromotionRetainsExactSession(t *testing.T) {
-	var persisted []int64
-	manager := NewManager(Config{DataDir: t.TempDir(), PersistResident: func(id int64, resident bool) error {
-		if resident {
-			persisted = append(persisted, id)
-		}
-		return nil
-	}})
+	manager := NewManager(Config{DataDir: t.TempDir()})
+	defer manager.Close()
 	options := OpenOptions{AccountID: 41, ProfileKey: "account:41", AllowedOrigins: []string{"https://site.test"}}
 	underlying := &retainedTestSession{alive: true}
 	path, _ := ProfilePath(manager.config.DataDir, options.ProfileKey)
-	manager.active[path] = true
-	lease := &managedSession{Session: underlying, manager: manager, options: options}
+	manager.activeNormal[path] = underlying
+	lease := &managedSession{Session: underlying, manager: manager, options: options, path: path}
 	state := State{URL: "https://site.test/login", LoginRequired: true}
 	if err := lease.PromoteResident(state); err != nil {
 		t.Fatal(err)
@@ -201,40 +228,90 @@ func TestBlockedSessionPromotionRetainsExactSession(t *testing.T) {
 	if entry == nil || entry.session != underlying || entry.leased || !entry.loginRequired {
 		t.Fatalf("promoted session was not retained and released: %+v", entry)
 	}
-	if len(persisted) != 1 || persisted[0] != 41 || !manager.PersistentConfigured(41) {
-		t.Fatalf("automatic resident marker missing: persisted=%v statuses=%+v", persisted, manager.PersistentStatuses())
+	if !manager.PersistentConfigured(41) {
+		t.Fatalf("promoted resident not reported as configured: statuses=%+v", manager.PersistentStatuses())
 	}
 	if len(manager.PersistentStatuses()) != 1 || manager.PersistentStatuses()[0].AccountID != 41 {
 		t.Fatalf("unexpected resident status: %+v", manager.PersistentStatuses())
 	}
 }
 
-func TestPersistedAutoResidentMarkerEnablesRestartProfileReuse(t *testing.T) {
-	manager := NewManager(Config{DataDir: t.TempDir(), AutoResidentAccountIDs: []int64{42}})
-	options := OpenOptions{AccountID: 42, ProfileKey: "account:42", AllowedOrigins: []string{"https://site.test"}}
-	underlying := &retainedTestSession{alive: true}
+func TestReusedResidentAutoClosesAndSavesStateOnUnblockedCompletion(t *testing.T) {
+	saved := map[int64][]byte{}
+	manager := NewManager(Config{
+		DataDir: t.TempDir(),
+		SaveResidentState: func(accountID int64, state []byte) error {
+			saved[accountID] = append([]byte(nil), state...)
+			return nil
+		},
+	})
+	defer manager.Close()
+	options := persistentTestOptions(42)
+	underlying := &retainedTestSession{alive: true, captured: []byte(`{"cookies":[{"name":"auth","value":"fresh","domain":"site.test","path":"/"}]}`)}
 	manager.openSession = func(context.Context, OpenOptions) (Session, error) { return underlying, nil }
-	lease, err := manager.Open(context.Background(), options)
+
+	// Step 1: initial run hits block -> promotes in-place and stays resident.
+	first, err := manager.Open(context.Background(), options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lease.(*persistentLease).Session != underlying {
-		t.Fatal("restart did not open the persisted resident profile")
+	if err := first.(interface{ PromoteResident(State) error }).PromoteResident(State{LoginRequired: true}); err != nil {
+		t.Fatal(err)
 	}
-	if err := lease.Close(); err != nil || underlying.closed {
-		t.Fatalf("resident profile did not survive its job lease: err=%v closed=%t", err, underlying.closed)
+	if err := first.Close(); err != nil || underlying.closed {
+		t.Fatalf("blocked promoted session should stay alive: err=%v closed=%t", err, underlying.closed)
+	}
+
+	// Step 2: retry reuses the live resident, still hits challenge -> stays resident.
+	second, err := manager.Open(context.Background(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.(*persistentLease).Session != underlying {
+		t.Fatal("second open did not reuse live resident")
+	}
+	second.(PersistentStateReporter).ReportState(State{Challenge: true})
+	if err := second.(interface{ PromoteResident(State) error }).PromoteResident(State{Challenge: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Close(); err != nil || underlying.closed {
+		t.Fatalf("still-blocked reused resident should stay alive: err=%v closed=%t", err, underlying.closed)
+	}
+
+	// Step 3: third run reuses the live resident, succeeds without block -> saves state and closes!
+	third, err := manager.Open(context.Background(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if third.(*persistentLease).Session != underlying {
+		t.Fatal("third open did not reuse live resident")
+	}
+	third.(PersistentStateReporter).ReportState(State{URL: "https://site.test/dashboard", Ready: true, PageObserved: true, DocumentStatus: 200})
+	third.(interface{ MarkCompleted() }).MarkCompleted()
+	if err := third.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !underlying.closed {
+		t.Fatal("reused resident was not closed after unblocked completion")
+	}
+	if string(saved[42]) != string(underlying.captured) {
+		t.Fatalf("reused resident did not save runtime_state before auto-close: got %q", saved[42])
+	}
+	if len(manager.PersistentStatuses()) != 0 || manager.PersistentConfigured(42) {
+		t.Fatalf("completed resident was not removed from persistent map: %+v", manager.PersistentStatuses())
 	}
 }
 
 func TestResidentStateIsRestoredAfterManagerRestart(t *testing.T) {
 	dataDir := t.TempDir()
 	stored := []byte(`{"cookies":[{"name":"session","value":"encrypted-upstream"}]}`)
-	manager := NewManager(Config{DataDir: dataDir, AutoResidentAccountIDs: []int64{77}, LoadResidentState: func(id int64) ([]byte, error) {
+	manager := NewManager(Config{DataDir: dataDir, LoadResidentState: func(id int64) ([]byte, error) {
 		if id != 77 {
 			t.Fatalf("unexpected account id %d", id)
 		}
 		return stored, nil
 	}})
+	defer manager.Close()
 	rebuilt := &retainedTestSession{alive: true}
 	manager.openSession = func(context.Context, OpenOptions) (Session, error) { return rebuilt, nil }
 	lease, err := manager.Open(context.Background(), OpenOptions{AccountID: 77, ProfileKey: "account:77", AllowedOrigins: []string{"https://site.test"}})
@@ -247,21 +324,17 @@ func TestResidentStateIsRestoredAfterManagerRestart(t *testing.T) {
 	_ = lease.Close()
 }
 
-func TestResetClearsPersistedAutoResidentMarker(t *testing.T) {
-	var resident, cleared bool
+func TestResetClearsPersistedStateAndProfile(t *testing.T) {
+	var cleared bool
 	dataDir := t.TempDir()
 	manager := NewManager(Config{
-		DataDir:                dataDir,
-		AutoResidentAccountIDs: []int64{43},
-		PersistResident: func(_ int64, enabled bool) error {
-			resident = enabled
-			return nil
-		},
+		DataDir: dataDir,
 		ClearResidentState: func(accountID int64) error {
 			cleared = accountID == 43
 			return nil
 		},
 	})
+	defer manager.Close()
 	path, err := ProfilePath(dataDir, "account:43")
 	if err != nil {
 		t.Fatal(err)
@@ -272,11 +345,13 @@ func TestResetClearsPersistedAutoResidentMarker(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(path, "Cookies"), []byte("login-state"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	underlying := &retainedTestSession{alive: true}
+	manager.persistent[path] = &persistentSession{session: underlying, profilePath: path, accountID: 43, lastActiveAt: time.Now()}
 	if err := manager.ResetPersistent(43); err != nil {
 		t.Fatal(err)
 	}
-	if resident || manager.PersistentConfigured(43) {
-		t.Fatal("explicit reset did not clear the automatic resident marker")
+	if !underlying.closed || manager.PersistentConfigured(43) {
+		t.Fatal("explicit reset did not close and clear the resident session")
 	}
 	if !cleared {
 		t.Fatal("explicit reset did not clear persisted resident state")
@@ -287,7 +362,8 @@ func TestResetClearsPersistedAutoResidentMarker(t *testing.T) {
 }
 
 func TestResidentBrowserLimitEvictsLeastRecentlyUsedIdleSession(t *testing.T) {
-	manager := NewManager(Config{DataDir: t.TempDir(), AutoResidentAccountIDs: []int64{8, 10}})
+	manager := NewManager(Config{DataDir: t.TempDir()})
+	defer manager.Close()
 	if manager.maxResidents != 1 {
 		t.Fatalf("default resident limit = %d, want 1", manager.maxResidents)
 	}
@@ -307,6 +383,9 @@ func TestResidentBrowserLimitEvictsLeastRecentlyUsedIdleSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := firstLease.(interface{ PromoteResident(State) error }).PromoteResident(State{Challenge: true}); err != nil {
+		t.Fatal(err)
+	}
 	if err := firstLease.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -318,22 +397,19 @@ func TestResidentBrowserLimitEvictsLeastRecentlyUsedIdleSession(t *testing.T) {
 		t.Fatal("idle resident was not closed when the resident limit was reached")
 	}
 	if second.closed {
-		t.Fatal("new resident was closed immediately")
+		t.Fatal("new session was closed immediately")
+	}
+	if err := secondLease.(interface{ PromoteResident(State) error }).PromoteResident(State{Challenge: true}); err != nil {
+		t.Fatal(err)
 	}
 	firstPath, _ := ProfilePath(manager.config.DataDir, persistentTestOptions(8).ProfileKey)
 	secondPath, _ := ProfilePath(manager.config.DataDir, persistentTestOptions(10).ProfileKey)
 	if manager.persistent[firstPath] != nil || manager.persistent[secondPath] == nil {
 		t.Fatalf("resident map did not keep only the newest session: %+v", manager.persistent)
 	}
-	statuses := map[int64]PersistentStatus{}
-	for _, status := range manager.PersistentStatuses() {
-		statuses[status.AccountID] = status
-	}
-	if statuses[8].Resident || !statuses[8].Configured {
-		t.Fatalf("evicted account status should be configured but not resident: %+v", statuses[8])
-	}
-	if !statuses[10].Resident || !statuses[10].Active {
-		t.Fatalf("new resident status is wrong: %+v", statuses[10])
+	statuses := manager.PersistentStatuses()
+	if len(statuses) != 1 || statuses[0].AccountID != 10 || !statuses[0].Resident || !statuses[0].Active {
+		t.Fatalf("unexpected resident statuses: %+v", statuses)
 	}
 	if err := secondLease.Close(); err != nil {
 		t.Fatal(err)
@@ -341,7 +417,8 @@ func TestResidentBrowserLimitEvictsLeastRecentlyUsedIdleSession(t *testing.T) {
 }
 
 func TestResidentBrowserEvictsLeastRecentlyUsedIdleEntry(t *testing.T) {
-	manager := NewManager(Config{DataDir: t.TempDir(), AutoResidentAccountIDs: []int64{1, 2, 3, 4}})
+	manager := NewManager(Config{DataDir: t.TempDir()})
+	defer manager.Close()
 	manager.maxResidents = 3
 	now := time.Now()
 	paths := map[int64]string{}
@@ -362,7 +439,7 @@ func TestResidentBrowserEvictsLeastRecentlyUsedIdleEntry(t *testing.T) {
 		session := &retainedTestSession{alive: true}
 		paths[item.id] = path
 		sessions[item.id] = session
-		manager.persistent[path] = &persistentSession{session: session, options: options, profilePath: path, accountID: item.id, lastUsed: now.Add(-item.age)}
+		manager.persistent[path] = &persistentSession{session: session, options: options, profilePath: path, accountID: item.id, lastActiveAt: now.Add(-item.age)}
 	}
 	newest := &retainedTestSession{alive: true}
 	manager.openSession = func(context.Context, OpenOptions) (Session, error) { return newest, nil }
@@ -384,8 +461,8 @@ func TestResidentBrowserEvictsLeastRecentlyUsedIdleEntry(t *testing.T) {
 	if manager.persistent[paths[1]] != nil || manager.persistent[paths[2]] == nil || manager.persistent[paths[3]] == nil {
 		t.Fatalf("resident map retained the wrong idle entries: %+v", manager.persistent)
 	}
-	if manager.persistent[newestPath] == nil {
-		t.Fatal("new resident was not recorded")
+	if manager.activeNormal[newestPath] == nil {
+		t.Fatal("new session was not recorded in activeNormal")
 	}
 	if err := lease.Close(); err != nil {
 		t.Fatal(err)
@@ -393,14 +470,15 @@ func TestResidentBrowserEvictsLeastRecentlyUsedIdleEntry(t *testing.T) {
 }
 
 func TestResidentBrowserLimitDoesNotEvictActiveSession(t *testing.T) {
-	manager := NewManager(Config{DataDir: t.TempDir(), AutoResidentAccountIDs: []int64{8, 10}})
+	manager := NewManager(Config{DataDir: t.TempDir()})
+	defer manager.Close()
 	activeOptions := persistentTestOptions(8)
 	activePath, err := ProfilePath(manager.config.DataDir, activeOptions.ProfileKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	active := &retainedTestSession{alive: true}
-	manager.persistent[activePath] = &persistentSession{session: active, options: activeOptions, profilePath: activePath, accountID: 8, leased: true, lastUsed: time.Now().Add(-time.Hour)}
+	manager.persistent[activePath] = &persistentSession{session: active, options: activeOptions, profilePath: activePath, accountID: 8, leased: true, lastActiveAt: time.Now().Add(-time.Hour)}
 	opened := false
 	manager.openSession = func(context.Context, OpenOptions) (Session, error) {
 		opened = true
@@ -423,8 +501,7 @@ func TestResidentBrowserLimitDoesNotEvictActiveSession(t *testing.T) {
 func TestEvictedResidentStateIsSavedAndRestoredOnReopen(t *testing.T) {
 	saved := map[int64][]byte{}
 	manager := NewManager(Config{
-		DataDir:                t.TempDir(),
-		AutoResidentAccountIDs: []int64{8, 10},
+		DataDir: t.TempDir(),
 		SaveResidentState: func(accountID int64, state []byte) error {
 			saved[accountID] = append([]byte(nil), state...)
 			return nil
@@ -433,6 +510,7 @@ func TestEvictedResidentStateIsSavedAndRestoredOnReopen(t *testing.T) {
 			return append([]byte(nil), saved[accountID]...), nil
 		},
 	})
+	defer manager.Close()
 	first := &retainedTestSession{alive: true, captured: []byte("state-8")}
 	second := &retainedTestSession{alive: true, captured: []byte("state-10")}
 	reopened := &retainedTestSession{alive: true}
@@ -453,6 +531,9 @@ func TestEvictedResidentStateIsSavedAndRestoredOnReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := firstLease.(interface{ PromoteResident(State) error }).PromoteResident(State{Challenge: true}); err != nil {
+		t.Fatal(err)
+	}
 	if err := firstLease.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -465,6 +546,9 @@ func TestEvictedResidentStateIsSavedAndRestoredOnReopen(t *testing.T) {
 	}
 	if !first.closed {
 		t.Fatal("evicted resident was not closed")
+	}
+	if err := secondLease.(interface{ PromoteResident(State) error }).PromoteResident(State{Challenge: true}); err != nil {
+		t.Fatal(err)
 	}
 	if err := secondLease.Close(); err != nil {
 		t.Fatal(err)
@@ -501,8 +585,7 @@ func TestResidentOpenFailureReleasesReservedSlot(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			loadState := []byte(nil)
 			manager := NewManager(Config{
-				DataDir:                t.TempDir(),
-				AutoResidentAccountIDs: []int64{8, 10},
+				DataDir: t.TempDir(),
 				LoadResidentState: func(accountID int64) ([]byte, error) {
 					if tc.loadErr != nil && accountID == 10 {
 						return nil, tc.loadErr
@@ -510,10 +593,14 @@ func TestResidentOpenFailureReleasesReservedSlot(t *testing.T) {
 					return append([]byte(nil), loadState...), nil
 				},
 			})
+			defer manager.Close()
 			first := &retainedTestSession{alive: true}
 			manager.openSession = func(context.Context, OpenOptions) (Session, error) { return first, nil }
 			firstLease, err := manager.Open(context.Background(), persistentTestOptions(8))
 			if err != nil {
+				t.Fatal(err)
+			}
+			if err := firstLease.(interface{ PromoteResident(State) error }).PromoteResident(State{Challenge: true}); err != nil {
 				t.Fatal(err)
 			}
 			if err := firstLease.Close(); err != nil {
@@ -559,7 +646,8 @@ func TestResidentOpenFailureReleasesReservedSlot(t *testing.T) {
 }
 
 func TestOpenRetiresStaleResidentWhenCapacityIsBusy(t *testing.T) {
-	manager := NewManager(Config{DataDir: t.TempDir(), AutoResidentAccountIDs: []int64{8, 10}})
+	manager := NewManager(Config{DataDir: t.TempDir()})
+	defer manager.Close()
 	staleOptions := persistentTestOptions(8)
 	staleOptions.AllowedOrigins = []string{"https://old.test"}
 	activeOptions := persistentTestOptions(10)
@@ -573,8 +661,8 @@ func TestOpenRetiresStaleResidentWhenCapacityIsBusy(t *testing.T) {
 	}
 	stale := &retainedTestSession{alive: true}
 	active := &retainedTestSession{alive: true}
-	manager.persistent[stalePath] = &persistentSession{session: stale, options: staleOptions, profilePath: stalePath, accountID: 8, lastUsed: time.Now().Add(-2 * time.Hour)}
-	manager.persistent[activePath] = &persistentSession{session: active, options: activeOptions, profilePath: activePath, accountID: 10, leased: true, lastUsed: time.Now().Add(-time.Hour)}
+	manager.persistent[stalePath] = &persistentSession{session: stale, options: staleOptions, profilePath: stalePath, accountID: 8, lastActiveAt: time.Now().Add(-2 * time.Hour)}
+	manager.persistent[activePath] = &persistentSession{session: active, options: activeOptions, profilePath: activePath, accountID: 10, leased: true, lastActiveAt: time.Now().Add(-time.Hour)}
 	if _, err := manager.Open(context.Background(), persistentTestOptions(8)); err == nil {
 		t.Fatal("open succeeded without an evictable resident slot")
 	}
@@ -648,14 +736,8 @@ func TestSingleLifecycleNormalSessionRestoresSavesAndClosesBeforeReleasingSlot(t
 
 func TestSingleLifecycleNormalSessionEvictsIdleResidentAndPromotesInPlace(t *testing.T) {
 	saved := map[int64][]byte{}
-	persisted := map[int64]bool{}
 	manager := NewManager(Config{
-		DataDir:                t.TempDir(),
-		AutoResidentAccountIDs: []int64{61},
-		PersistResident: func(accountID int64, enabled bool) error {
-			persisted[accountID] = enabled
-			return nil
-		},
+		DataDir: t.TempDir(),
 		SaveResidentState: func(accountID int64, state []byte) error {
 			saved[accountID] = append([]byte(nil), state...)
 			return nil
@@ -664,6 +746,7 @@ func TestSingleLifecycleNormalSessionEvictsIdleResidentAndPromotesInPlace(t *tes
 			return append([]byte(nil), saved[accountID]...), nil
 		},
 	})
+	defer manager.Close()
 	resident61 := &retainedTestSession{alive: true, captured: []byte(`{"cookies":[{"name":"r61","value":"v61","domain":"site.test","path":"/"}]}`)}
 	normal62 := &retainedTestSession{alive: true, captured: []byte(`{"cookies":[{"name":"n62","value":"v62","domain":"site.test","path":"/"}]}`)}
 	reopened61 := &retainedTestSession{alive: true}
@@ -680,9 +763,12 @@ func TestSingleLifecycleNormalSessionEvictsIdleResidentAndPromotesInPlace(t *tes
 		return q[0], nil
 	}
 
-	// Open and release resident account 61 (remains live & idle).
+	// Open account 61, hit a challenge so it promotes in-place and remains live & idle.
 	lease61, err := manager.Open(context.Background(), persistentTestOptions(61))
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lease61.(interface{ PromoteResident(State) error }).PromoteResident(State{Challenge: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := lease61.Close(); err != nil || resident61.closed {
@@ -702,14 +788,14 @@ func TestSingleLifecycleNormalSessionEvictsIdleResidentAndPromotesInPlace(t *tes
 	if err := lease62.(interface{ PromoteResident(State) error }).PromoteResident(State{Challenge: true}); err != nil {
 		t.Fatal(err)
 	}
-	if !persisted[62] || !manager.PersistentConfigured(62) {
-		t.Fatal("in-place promotion did not persist resident marker for account 62")
+	if !manager.PersistentConfigured(62) {
+		t.Fatal("in-place promotion did not register resident for account 62")
 	}
 	if err := lease62.Close(); err != nil || normal62.closed {
 		t.Fatalf("promoted session 62 must stay alive after Close(): err=%v closed=%t", err, normal62.closed)
 	}
 
-	// Reopening resident 61 evicts idle resident 62 (saving 62) and restores saved state for 61.
+	// Reopening account 61 evicts idle resident 62 (saving 62) and restores saved state for 61.
 	lease61Again, err := manager.Open(context.Background(), persistentTestOptions(61))
 	if err != nil {
 		t.Fatal(err)
@@ -872,31 +958,28 @@ func TestResetPersistentReleasesLockDuringDBCallbacksAndRollsBackOnError(t *test
 	var manager *Manager
 	failClear := true
 	manager = NewManager(Config{
-		DataDir:                dataDir,
-		AutoResidentAccountIDs: []int64{88},
-		PersistResident: func(accountID int64, enabled bool) error {
+		DataDir: dataDir,
+		ClearResidentState: func(accountID int64) error {
 			// Must not deadlock when inspecting manager state while DB callback runs.
 			_ = manager.PersistentStatuses()
 			// Concurrent Open for the same account while resetting must be rejected.
 			if _, err := manager.Open(context.Background(), persistentTestOptions(accountID)); err == nil {
 				t.Errorf("concurrent Open succeeded while ResetPersistent was in progress")
 			}
-			return nil
-		},
-		ClearResidentState: func(accountID int64) error {
 			if failClear {
 				return errors.New("simulated db failure")
 			}
 			return nil
 		},
 	})
+	defer manager.Close()
 	options := persistentTestOptions(88)
 	path, err := ProfilePath(dataDir, options.ProfileKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	underlying := &retainedTestSession{alive: true}
-	manager.persistent[path] = &persistentSession{session: underlying, options: options, accountID: 88}
+	manager.persistent[path] = &persistentSession{session: underlying, options: options, profilePath: path, accountID: 88, lastActiveAt: time.Now()}
 
 	if err := manager.ResetPersistent(88); err == nil {
 		t.Fatal("expected ResetPersistent to fail when ClearResidentState returns error")
@@ -912,4 +995,107 @@ func TestResetPersistentReleasesLockDuringDBCallbacksAndRollsBackOnError(t *test
 	if !underlying.closed || manager.persistent[path] != nil || manager.PersistentConfigured(88) {
 		t.Fatalf("successful ResetPersistent did not clear session/marker: closed=%t entry=%+v configured=%t", underlying.closed, manager.persistent[path], manager.PersistentConfigured(88))
 	}
+}
+
+func TestResidentIdleTTLAutoReclaimsSavesStateAndRespectsActiveLease(t *testing.T) {
+	savedCh := make(chan []byte, 4)
+	closedCh := make(chan struct{}, 1)
+	var manager *Manager
+	manager = NewManager(Config{
+		DataDir:         t.TempDir(),
+		ResidentIdleTTL: 60 * time.Millisecond,
+		SaveResidentState: func(accountID int64, state []byte) error {
+			// Must NOT hold m.mu while saving runtime state.
+			_ = manager.PersistentStatuses()
+			savedCh <- append([]byte(nil), state...)
+			return nil
+		},
+	})
+	defer manager.Close()
+
+	underlying := &callbackCloseTestSession{
+		retainedTestSession: retainedTestSession{
+			alive:    true,
+			captured: []byte(`{"cookies":[{"name":"cf_clearance","value":"saved-before-ttl","domain":"site.test","path":"/"}]}`),
+		},
+		onClose: func() error {
+			// Must NOT hold m.mu during Close().
+			_ = manager.PersistentStatuses()
+			select {
+			case closedCh <- struct{}{}:
+			default:
+			}
+			return nil
+		},
+	}
+	manager.openSession = func(context.Context, OpenOptions) (Session, error) { return underlying, nil }
+
+	// Open and promote a blocked session, keeping it leased longer than ResidentIdleTTL.
+	session, err := manager.Open(context.Background(), persistentTestOptions(91))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := session.(interface{ PromoteResident(State) error }).PromoteResident(State{LoginRequired: true}); err != nil {
+		t.Fatal(err)
+	}
+	// While leased (active job or active manual takeover), reaper must NOT close it.
+	time.Sleep(120 * time.Millisecond)
+	select {
+	case <-closedCh:
+		t.Fatal("idle TTL reaper closed a leased resident session")
+	default:
+	}
+
+	// Simulate manual takeover lease keeping the session protected too.
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path, _ := ProfilePath(manager.config.DataDir, persistentTestOptions(91).ProfileKey)
+	manager.mu.Lock()
+	entry := manager.persistent[path]
+	if entry != nil {
+		entry.leased = true
+		entry.lastActiveAt = time.Now()
+	}
+	manager.mu.Unlock()
+	takeover := &persistentTakeover{entry: entry, manager: manager, path: path}
+	takeover.touchActivity()
+	time.Sleep(120 * time.Millisecond)
+	select {
+	case <-closedCh:
+		t.Fatal("idle TTL reaper closed a resident session during manual takeover")
+	default:
+	}
+
+	// Release takeover lease -> idle TTL should now save state and reclaim the browser.
+	takeover.Close()
+	select {
+	case <-closedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle TTL reaper did not reclaim idle resident session")
+	}
+	select {
+	case got := <-savedCh:
+		if string(got) != string(underlying.captured) {
+			t.Fatalf("saved runtime state mismatch: got %q want %q", got, underlying.captured)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("idle TTL reaper did not save runtime_state before closing")
+	}
+	if len(manager.PersistentStatuses()) != 0 {
+		t.Fatalf("reclaimed resident still present in statuses: %+v", manager.PersistentStatuses())
+	}
+}
+
+type callbackCloseTestSession struct {
+	retainedTestSession
+	onClose func() error
+}
+
+func (s *callbackCloseTestSession) Close() error {
+	s.closed = true
+	if s.onClose != nil {
+		return s.onClose()
+	}
+	return nil
 }

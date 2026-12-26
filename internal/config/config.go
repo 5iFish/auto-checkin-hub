@@ -53,14 +53,18 @@ type BrowserConfig struct {
 	CDPURL  string `yaml:"cdp_url,omitempty"`
 	Headful bool   `yaml:"headful"`
 	Stealth bool   `yaml:"stealth"`
+	// ResidentIdleTTL controls automatic shutdown of idle promoted resident
+	// browser sessions (0 disables idle reaping; negative values fail fast).
+	ResidentIdleTTL time.Duration `yaml:"resident_idle_ttl"`
 	// Deprecated and ignored: resident sessions are promoted automatically on auth/WAF blocks.
 	PersistentAccountIDs []int64 `yaml:"persistent_account_ids,omitempty"`
 }
 
 const (
-	MinVLMMaxTokens     = 64
-	MaxVLMMaxTokens     = 16384
-	DefaultVLMMaxTokens = 2048
+	MinVLMMaxTokens        = 64
+	MaxVLMMaxTokens        = 16384
+	DefaultVLMMaxTokens    = 2048
+	DefaultResidentIdleTTL = 15 * time.Minute
 )
 
 type SolverConfig struct {
@@ -80,7 +84,7 @@ func Default() Config {
 		Server:   ServerConfig{Addr: "127.0.0.1:8080"},
 		DataDir:  "./data",
 		Schedule: ScheduleConfig{CheckInAt: "09:00", JitterMinutes: 10, Timezone: "Asia/Shanghai"},
-		Browser:  BrowserConfig{Stealth: true},
+		Browser:  BrowserConfig{Stealth: true, ResidentIdleTTL: DefaultResidentIdleTTL},
 		Solver:   SolverConfig{Timeout: 5 * time.Minute, VLMTimeout: 90 * time.Second, VLMMaxTokens: DefaultVLMMaxTokens},
 		Evidence: EvidenceConfig{ChallengeTraceRetentionDays: 7, ChallengeTraceMaxRows: 300},
 	}
@@ -173,6 +177,21 @@ func parseDurationEnv(key, raw string) (time.Duration, error) {
 	return d, nil
 }
 
+func parseNonNegativeDurationEnv(key, raw string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if _, err := strconv.Atoi(trimmed); err == nil {
+		trimmed += "s"
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a valid duration or whole seconds: %w", key, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative duration", key)
+	}
+	return d, nil
+}
+
 func (c *Config) applyEnvironment(lookup func(string) (string, bool)) error {
 	setString := func(key string, dst *string) {
 		if value, ok := lookup(key); ok {
@@ -216,6 +235,13 @@ func (c *Config) applyEnvironment(lookup func(string) (string, bool)) error {
 	}
 	if err := setBool("ACH_BROWSER_STEALTH", &c.Browser.Stealth); err != nil {
 		return err
+	}
+	if raw, ok := lookup("ACH_BROWSER_RESIDENT_IDLE_TTL"); ok && strings.TrimSpace(raw) != "" {
+		d, err := parseNonNegativeDurationEnv("ACH_BROWSER_RESIDENT_IDLE_TTL", raw)
+		if err != nil {
+			return err
+		}
+		c.Browser.ResidentIdleTTL = d
 	}
 	if raw, key, ok := lookupEnvWithAlias(lookup, "ACH_EVIDENCE_SAVE_SCREENSHOTS", "ACH_BROWSER_SAVE_SCREENSHOTS"); ok {
 		parsed, err := parseBoolEnv(key, raw)
@@ -283,6 +309,9 @@ func (c Config) Validate() error {
 	}
 	if strings.TrimSpace(c.Browser.CDPURL) != "" {
 		return errors.New("browser.cdp_url (ACH_BROWSER_CDP_URL) is no longer supported; remove it and use local Chromium")
+	}
+	if c.Browser.ResidentIdleTTL < 0 {
+		return errors.New("browser.resident_idle_ttl must be a non-negative duration")
 	}
 	if _, err := time.Parse("15:04", c.Schedule.CheckInAt); err != nil {
 		return fmt.Errorf("schedule.checkin_at must use HH:MM: %w", err)

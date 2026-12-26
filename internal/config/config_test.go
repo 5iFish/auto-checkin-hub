@@ -36,16 +36,17 @@ func TestLoadDefaultsAndEnvironmentOverrides(t *testing.T) {
 
 func TestLoadRejectsUnknownFieldsAndInvalidValues(t *testing.T) {
 	for name, body := range map[string]string{
-		"unknown":   "server:\n  port: 9000\n",
-		"address":   "server:\n  addr: nope\n",
-		"port":      "server:\n  addr: localhost:70000\n",
-		"schedule":  "schedule:\n  checkin_at: later\n",
-		"timezone":  "schedule:\n  timezone: Mars/Olympus\n",
-		"solver":    "solver:\n  timeout: -1s\n",
-		"tokens":    "solver:\n  vlm_max_tokens: 16385\n",
-		"retention": "evidence:\n  challenge_trace_retention_days: 0\n",
-		"rows":      "evidence:\n  challenge_trace_max_rows: -1\n",
-		"cdp_url":   "browser:\n  cdp_url: http://localhost:9222\n",
+		"unknown":           "server:\n  port: 9000\n",
+		"address":           "server:\n  addr: nope\n",
+		"port":              "server:\n  addr: localhost:70000\n",
+		"schedule":          "schedule:\n  checkin_at: later\n",
+		"timezone":          "schedule:\n  timezone: Mars/Olympus\n",
+		"solver":            "solver:\n  timeout: -1s\n",
+		"tokens":            "solver:\n  vlm_max_tokens: 16385\n",
+		"retention":         "evidence:\n  challenge_trace_retention_days: 0\n",
+		"rows":              "evidence:\n  challenge_trace_max_rows: -1\n",
+		"cdp_url":           "browser:\n  cdp_url: http://localhost:9222\n",
+		"resident_idle_ttl": "browser:\n  resident_idle_ttl: -1m\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")
@@ -178,6 +179,8 @@ func TestBooleanEnvironmentParsingAndFailFast(t *testing.T) {
 		{"ACH_VLM_MAX_TOKENS", "abc"},
 		{"ACH_EVIDENCE_CHALLENGE_TRACE_RETENTION_DAYS", "0"},
 		{"ACH_EVIDENCE_CHALLENGE_TRACE_MAX_ROWS", "-1"},
+		{"ACH_BROWSER_RESIDENT_IDLE_TTL", "-5s"},
+		{"ACH_BROWSER_RESIDENT_IDLE_TTL", "bad"},
 	} {
 		t.Run(tc.key+"="+tc.val, func(t *testing.T) {
 			_, err := LoadWithEnvironment("", func(key string) (string, bool) {
@@ -233,12 +236,57 @@ func TestDeprecatedCDPURLFailsFastAndPersistentAccountsAreIgnored(t *testing.T) 
 	}
 }
 
+func TestResidentIdleTTLConfiguration(t *testing.T) {
+	// Default is 15m.
+	cfg, err := LoadWithEnvironment("", func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Browser.ResidentIdleTTL != 15*time.Minute {
+		t.Fatalf("default ResidentIdleTTL = %s, want 15m", cfg.Browser.ResidentIdleTTL)
+	}
+
+	// YAML override including 0 (disabled).
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("browser:\n  resident_idle_ttl: 0s\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadWithEnvironment(path, func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatalf("resident_idle_ttl=0s should be allowed: %v", err)
+	}
+	if cfg.Browser.ResidentIdleTTL != 0 {
+		t.Fatalf("YAML 0s ResidentIdleTTL = %s, want 0", cfg.Browser.ResidentIdleTTL)
+	}
+
+	// Env override: duration, whole seconds, and 0.
+	for raw, want := range map[string]time.Duration{
+		"10m": 10 * time.Minute,
+		"300": 5 * time.Minute,
+		"0":   0,
+		"0s":  0,
+	} {
+		cfg, err = LoadWithEnvironment("", func(key string) (string, bool) {
+			if key == "ACH_BROWSER_RESIDENT_IDLE_TTL" {
+				return raw, true
+			}
+			return "", false
+		})
+		if err != nil {
+			t.Fatalf("ACH_BROWSER_RESIDENT_IDLE_TTL=%q failed: %v", raw, err)
+		}
+		if cfg.Browser.ResidentIdleTTL != want {
+			t.Fatalf("ACH_BROWSER_RESIDENT_IDLE_TTL=%q got %s, want %s", raw, cfg.Browser.ResidentIdleTTL, want)
+		}
+	}
+}
+
 func TestExampleConfigDefaults(t *testing.T) {
 	cfg, err := LoadWithEnvironment("../../config.example.yaml", func(string) (string, bool) { return "", false })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.Browser.Stealth || cfg.Browser.Headful || cfg.Solver != Default().Solver || cfg.Evidence != (EvidenceConfig{ChallengeTraceRetentionDays: 7, ChallengeTraceMaxRows: 300}) {
+	if !cfg.Browser.Stealth || cfg.Browser.Headful || cfg.Browser.ResidentIdleTTL != DefaultResidentIdleTTL || cfg.Solver != Default().Solver || cfg.Evidence != (EvidenceConfig{ChallengeTraceRetentionDays: 7, ChallengeTraceMaxRows: 300}) {
 		t.Fatal("example does not match runtime defaults")
 	}
 }

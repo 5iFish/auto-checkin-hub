@@ -374,6 +374,9 @@ func TestPersistentStorageInjectionRearmsWithUpdatedToken(t *testing.T) {
 	if got := read(first); got != "token-one" {
 		t.Fatalf("first injection token = %q", got)
 	}
+	if err := first.(interface{ PromoteResident(State) error }).PromoteResident(State{Challenge: true}); err != nil {
+		t.Fatal(err)
+	}
 	if err := first.Close(); err != nil {
 		t.Fatal(err)
 	}

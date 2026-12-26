@@ -48,6 +48,18 @@ func (s *Store) SetSetting(ctx context.Context, key string, value any) error {
 	return nil
 }
 
+func (s *Store) DeleteSetting(ctx context.Context, key string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, key)
+	if err != nil {
+		return false, fmt.Errorf("delete setting: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("delete setting rows affected: %w", err)
+	}
+	return affected > 0, nil
+}
+
 // MigrateLegacySettings idempotently splits the legacy retain_redacted_screenshots
 // field out of settings["dashboard_preferences"] into settings["evidence_preferences"].
 func (s *Store) MigrateLegacySettings(ctx context.Context) error {

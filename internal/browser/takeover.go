@@ -54,9 +54,6 @@ type takeoverMouse interface {
 }
 
 func (m *Manager) AcquirePersistentTakeover(accountID int64) (Takeover, error) {
-	if !m.persistentEnabled(accountID) {
-		return nil, errors.New("账号未启用持久化浏览器")
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for path, entry := range m.persistent {
@@ -74,7 +71,7 @@ func (m *Manager) AcquirePersistentTakeover(accountID int64) (Takeover, error) {
 			return nil, errors.New("账号浏览器会话不可用")
 		}
 		entry.leased = true
-		entry.lastUsed = time.Now()
+		entry.lastActiveAt = m.currentTime()
 		return &persistentTakeover{session: session, entry: entry, manager: m, path: path}, nil
 	}
 	return nil, errors.New("账号持久浏览器尚未启动")
@@ -82,7 +79,19 @@ func (m *Manager) AcquirePersistentTakeover(accountID int64) (Takeover, error) {
 
 func (m *Manager) PersistentConfigured(accountID int64) bool { return m.persistentEnabled(accountID) }
 
+func (t *persistentTakeover) touchActivity() {
+	if t.manager == nil || t.entry == nil {
+		return
+	}
+	t.manager.mu.Lock()
+	if t.manager.persistent[t.path] == t.entry {
+		t.entry.lastActiveAt = t.manager.currentTime()
+	}
+	t.manager.mu.Unlock()
+}
+
 func (t *persistentTakeover) Screenshot(ctx context.Context) ([]byte, error) {
+	t.touchActivity()
 	t.session.opMu.Lock()
 	defer t.session.opMu.Unlock()
 	quality := 55
@@ -93,6 +102,7 @@ func (t *persistentTakeover) Input(ctx context.Context, event TakeoverInput) err
 	if err := validateTakeoverInput(event); err != nil {
 		return err
 	}
+	t.touchActivity()
 	t.session.opMu.Lock()
 	defer t.session.opMu.Unlock()
 	page := t.session.page.Context(ctx)
@@ -253,7 +263,7 @@ func (t *persistentTakeover) LoginCleared(ctx context.Context) (bool, error) {
 		t.entry.observed = true
 		t.entry.loginRequired = false
 		t.entry.challenge = false
-		t.entry.lastUsed = time.Now()
+		t.entry.lastActiveAt = t.manager.currentTime()
 	}
 	t.manager.mu.Unlock()
 	return true, nil
@@ -315,7 +325,7 @@ func (t *persistentTakeover) Close() {
 			t.manager.mu.Lock()
 			if t.entry != nil && t.manager.persistent[t.path] == t.entry {
 				t.entry.leased = false
-				t.entry.lastUsed = time.Now()
+				t.entry.lastActiveAt = t.manager.currentTime()
 			}
 			t.manager.mu.Unlock()
 		}

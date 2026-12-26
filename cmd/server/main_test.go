@@ -89,3 +89,24 @@ func TestFormatNotificationRewardPreservesUnit(t *testing.T) {
 		}
 	}
 }
+
+func TestCleanupDeprecatedAutoResidentSetting(t *testing.T) {
+	vault, err := storage.NewVault(bytes.Repeat([]byte{11}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(t.TempDir(), vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if err := store.SetSetting(context.Background(), "browser.auto_resident_account_ids", []int64{10, 8, 4, 2}); err != nil {
+		t.Fatal(err)
+	}
+	cleanupDeprecatedAutoResidentSetting(context.Background(), store)
+	var ids []int64
+	if found, err := store.GetSetting(context.Background(), "browser.auto_resident_account_ids", &ids); err != nil || found {
+		t.Fatalf("deprecated browser.auto_resident_account_ids still exists after cleanup: found=%v ids=%v err=%v", found, ids, err)
+	}
+}

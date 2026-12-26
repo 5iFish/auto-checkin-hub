@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -102,35 +101,13 @@ func run(configPath string) error {
 	newAPIProvider := newapi.New(nil)
 	registry := provider.NewRegistry(newAPIProvider, sub2api.New(nil))
 	vision := storeVision{store: store, options: llm.Options{Timeout: cfg.Solver.VLMTimeout, MaxTokens: cfg.Solver.VLMMaxTokens}}
-	var autoResidentMu sync.Mutex
-	var autoResidentIDs []int64
-	if _, err := store.GetSetting(context.Background(), "browser.auto_resident_account_ids", &autoResidentIDs); err != nil {
-		return fmt.Errorf("load resident browser markers: %w", err)
-	}
+	cleanupDeprecatedAutoResidentSetting(context.Background(), store)
 	browserManager := browser.NewManager(browser.Config{
-		DataDir:                cfg.DataDir,
-		Binary:                 cfg.Browser.Binary,
-		Headful:                cfg.Browser.Headful,
-		Stealth:                cfg.Browser.Stealth,
-		AutoResidentAccountIDs: autoResidentIDs,
-		PersistResident: func(accountID int64, resident bool) error {
-			autoResidentMu.Lock()
-			defer autoResidentMu.Unlock()
-			ids := make([]int64, 0, len(autoResidentIDs)+1)
-			for _, id := range autoResidentIDs {
-				if id != accountID {
-					ids = append(ids, id)
-				}
-			}
-			if resident {
-				ids = append(ids, accountID)
-			}
-			if err := store.SetSetting(context.Background(), "browser.auto_resident_account_ids", ids); err != nil {
-				return err
-			}
-			autoResidentIDs = ids
-			return nil
-		},
+		DataDir:         cfg.DataDir,
+		Binary:          cfg.Browser.Binary,
+		Headful:         cfg.Browser.Headful,
+		Stealth:         cfg.Browser.Stealth,
+		ResidentIdleTTL: cfg.Browser.ResidentIdleTTL,
 		LoadResidentState: func(accountID int64) ([]byte, error) {
 			rt, _, err := store.GetAccountRuntimeState(context.Background(), accountID)
 			if err != nil || len(rt.ResidentState) == 0 {
@@ -281,6 +258,20 @@ func run(configPath string) error {
 		}
 		log.Printf("HTTP server stopped gracefully")
 		return nil
+	}
+}
+
+func cleanupDeprecatedAutoResidentSetting(ctx context.Context, store *storage.Store) {
+	if store == nil {
+		return
+	}
+	deleted, err := store.DeleteSetting(ctx, "browser.auto_resident_account_ids")
+	if err != nil {
+		log.Printf("cleanup deprecated browser.auto_resident_account_ids failed: %v", err)
+		return
+	}
+	if deleted {
+		log.Printf("removed deprecated browser.auto_resident_account_ids setting; resident sessions are promoted on-demand only")
 	}
 }
 
