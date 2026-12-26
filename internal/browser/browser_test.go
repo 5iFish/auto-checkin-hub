@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/llm"
 	"github.com/go-rod/rod/lib/launcher"
 )
@@ -97,48 +96,11 @@ func TestMissingBrowserReturnsError(t *testing.T) {
 	}
 }
 
-func TestMissingAgentBrowserFailsClosedWithoutRodFallback(t *testing.T) {
+// 真实浏览器原生 go-rod CDP 集成冒烟测试（验证隐私遮罩、click_ref 触发 Tier 1 网络证据及 Cloudflare Stealth 兼容性）。
+func TestRodNativeCDPLocalSmokeAndStealthCompatibility(t *testing.T) {
 	bin, found := launcher.LookPath()
 	if !found {
 		t.Skip("没有系统 Chrome/Chromium/Edge")
-	}
-	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprint(w, `<html><body><button>立即签到</button></body></html>`)
-	}))
-	defer site.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	m := NewManager(Config{
-		DataDir:         t.TempDir(),
-		Binary:          bin,
-		Stealth:         true,
-		AgentBrowserBin: filepath.Join(t.TempDir(), "missing-agent-browser"),
-	})
-	session, err := m.Open(ctx, OpenOptions{ProfileKey: "missing-ab", AllowedOrigins: []string{site.URL}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
-	if err := session.Navigate(ctx, site.URL); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := session.Snapshot(ctx); !errors.Is(err, agentbrowser.ErrUnavailable) {
-		t.Fatalf("expected fail-closed agentbrowser.ErrUnavailable on Snapshot, got %v", err)
-	}
-	if err := session.Execute(ctx, llm.Decision{Action: llm.ActionClick, X: 10, Y: 10}); !errors.Is(err, agentbrowser.ErrUnavailable) {
-		t.Fatalf("expected fail-closed agentbrowser.ErrUnavailable on Execute, got %v", err)
-	}
-}
-
-// 真实浏览器 + agent-browser 集成冒烟测试（验证隐私遮罩、click_ref 触发 Tier 1 网络证据及 Cloudflare Stealth 兼容性）。
-func TestRodAgentBrowserLocalSmokeAndStealthCompatibility(t *testing.T) {
-	bin, found := launcher.LookPath()
-	if !found {
-		t.Skip("没有系统 Chrome/Chromium/Edge")
-	}
-	if _, err := agentbrowser.ResolveBinary(""); err != nil {
-		t.Skip("没有本机 agent-browser CLI")
 	}
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/user/checkin" && r.Method == http.MethodPost {
@@ -178,8 +140,8 @@ func TestRodAgentBrowserLocalSmokeAndStealthCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if shot.Engine != agentbrowser.EngineName {
-		t.Fatalf("expected engine %q, got %q", agentbrowser.EngineName, shot.Engine)
+	if shot.Engine != EngineName {
+		t.Fatalf("expected engine %q, got %q", EngineName, shot.Engine)
 	}
 	img, err := png.Decode(bytes.NewReader(shot.Image))
 	if err != nil {
@@ -197,13 +159,13 @@ func TestRodAgentBrowserLocalSmokeAndStealthCompatibility(t *testing.T) {
 		}
 	}
 	if refID == "" {
-		t.Fatalf("agent-browser snapshot -i 未找到签到按钮 ref: %+v", shot.Refs)
+		t.Fatalf("go-rod CDP snapshot 未找到签到按钮 ref: %+v", shot.Refs)
 	}
 	if err := session.Execute(ctx, llm.Decision{Action: llm.ActionClickRef, Ref: "@" + refID}); err != nil {
 		t.Fatal(err)
 	}
 	// 复用旧 @eN 必须被拒绝（未重新 snapshot）。
-	if err := session.Execute(ctx, llm.Decision{Action: llm.ActionClickRef, Ref: "@" + refID}); !errors.Is(err, agentbrowser.ErrStaleRef) {
+	if err := session.Execute(ctx, llm.Decision{Action: llm.ActionClickRef, Ref: "@" + refID}); !errors.Is(err, ErrStaleRef) {
 		t.Fatalf("reusing stale ref must fail with ErrStaleRef, got %v", err)
 	}
 	// 验证 Tier 1 自动网络证据命中！

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/browser"
-	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/llm"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
@@ -742,8 +741,8 @@ func TestPageVerificationPreservesFatalErrorsAndIgnoresTransientErrors(t *testin
 			t.Fatalf("lost error chain %v -> %v", err, got)
 		}
 	}
-	fatal := classifyPageVerificationError(&agentbrowser.Error{Category: agentbrowser.CategoryOriginViolation})
-	if !errors.As(fatal, &failure) || failure == nil || failure.Category != string(agentbrowser.CategoryOriginViolation) {
+	fatal := classifyPageVerificationError(&browser.EngineError{Category: browser.CategoryOriginViolation})
+	if !errors.As(fatal, &failure) || failure == nil || failure.Category != string(browser.CategoryOriginViolation) {
 		t.Fatalf("lost origin violation: %v", fatal)
 	}
 }
@@ -766,7 +765,7 @@ func TestPostActionAuditFailureStopsProxyFallback(t *testing.T) {
 	}
 	const target = "https://site.test/claim"
 	factory := &fakeFactory{make: func(int) (browser.Session, error) {
-		return &pageCheckInSession{fakeSession: &fakeSession{}, initialDOM: &browser.DOMSnapshot{URL: target, Refs: []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}}}, stateAfterExec: &browser.State{URL: target, DocumentStatus: 520}}, nil
+		return &pageCheckInSession{fakeSession: &fakeSession{}, initialDOM: &browser.DOMSnapshot{URL: target, Refs: []browser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}}}, stateAfterExec: &browser.State{URL: target, DocumentStatus: 520}}, nil
 	}}
 	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
 		return llm.Decision{Action: llm.ActionClickRef, Ref: "@e1"}, "mock", nil

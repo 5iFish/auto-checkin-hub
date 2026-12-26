@@ -110,7 +110,6 @@ func run(configPath string) error {
 		Binary:                 cfg.Browser.Binary,
 		Headful:                cfg.Browser.Headful,
 		Stealth:                cfg.Browser.Stealth,
-		AgentBrowserBin:        cfg.Browser.AgentBrowserBin,
 		AutoResidentAccountIDs: autoResidentIDs,
 		PersistResident: func(accountID int64, resident bool) error {
 			ids := make([]int64, 0, len(autoResidentIDs)+1)

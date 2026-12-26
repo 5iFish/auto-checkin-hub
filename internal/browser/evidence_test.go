@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 )
 
@@ -234,7 +233,7 @@ func TestEvaluateDOMTransitionMatrix(t *testing.T) {
 	t.Run("initial page already checked in without active button", func(t *testing.T) {
 		initial := &DOMSnapshot{
 			URL:      "https://site.test/console",
-			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
+			Refs:     []Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
 			BodyText: "控制台\n今日已签到\n明日再来",
 		}
 		outcome, _, ok := EvaluateDOMTransition(nil, initial, false, origins)
@@ -246,7 +245,7 @@ func TestEvaluateDOMTransitionMatrix(t *testing.T) {
 	t.Run("static nav text and rules must NOT false-positive as already checked in", func(t *testing.T) {
 		initial := &DOMSnapshot{
 			URL: "https://site.test/console",
-			Refs: []agentbrowser.Ref{
+			Refs: []Ref{
 				{ID: "e1", Role: "link", Name: "每日签到"},
 				{ID: "e2", Role: "button", Name: "立即签到"},
 			},
@@ -260,13 +259,13 @@ func TestEvaluateDOMTransitionMatrix(t *testing.T) {
 	t.Run("active button transitioning to disabled checked-in confirms success", func(t *testing.T) {
 		before := &DOMSnapshot{
 			URL:        "https://site.test/console",
-			Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到", Disabled: false}},
+			Refs:       []Ref{{ID: "e1", Role: "button", Name: "立即签到", Disabled: false}},
 			BodyText:   "每日福利\n立即签到",
 			CapturedAt: now,
 		}
 		after := &DOMSnapshot{
 			URL:        "https://site.test/console",
-			Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
+			Refs:       []Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
 			BodyText:   "每日福利\n今日已签到",
 			CapturedAt: now.Add(time.Second),
 		}
@@ -279,13 +278,13 @@ func TestEvaluateDOMTransitionMatrix(t *testing.T) {
 	t.Run("post-action toast confirms success", func(t *testing.T) {
 		before := &DOMSnapshot{
 			URL:        "https://site.test/console",
-			Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "Check in"}},
+			Refs:       []Ref{{ID: "e1", Role: "button", Name: "Check in"}},
 			BodyText:   "Dashboard",
 			CapturedAt: now,
 		}
 		after := &DOMSnapshot{
 			URL:        "https://site.test/console",
-			Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "Check in"}},
+			Refs:       []Ref{{ID: "e1", Role: "button", Name: "Check in"}},
 			BodyText:   "Dashboard\n签到成功，获得 100 配额",
 			CapturedAt: now.Add(time.Second),
 		}
@@ -298,13 +297,13 @@ func TestEvaluateDOMTransitionMatrix(t *testing.T) {
 	t.Run("post-action duplicate toast confirms already checked in", func(t *testing.T) {
 		before := &DOMSnapshot{
 			URL:        "https://site.test/console",
-			Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+			Refs:       []Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
 			BodyText:   "欢迎回来",
 			CapturedAt: now,
 		}
 		after := &DOMSnapshot{
 			URL:        "https://site.test/console",
-			Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+			Refs:       []Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
 			BodyText:   "欢迎回来\n今日已签到，请勿重复签到",
 			CapturedAt: now.Add(time.Second),
 		}
@@ -317,12 +316,12 @@ func TestEvaluateDOMTransitionMatrix(t *testing.T) {
 	t.Run("no DOM change after click is NOT treated as success", func(t *testing.T) {
 		before := &DOMSnapshot{
 			URL:      "https://site.test/console",
-			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+			Refs:     []Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
 			BodyText: "欢迎回来",
 		}
 		after := &DOMSnapshot{
 			URL:      "https://site.test/console",
-			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+			Refs:     []Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
 			BodyText: "欢迎回来",
 		}
 		before.CapturedAt, after.CapturedAt = now, now.Add(time.Second)
@@ -435,7 +434,7 @@ func TestChatFlowsAISameOriginIframeAlreadyAndTransitionEvidence(t *testing.T) {
 	t.Run("exact ChatFlowsAI top+iframe already-checked-in page matches pre-action", func(t *testing.T) {
 		dom := &DOMSnapshot{
 			URL: "https://ai.chatflowsai.com/custom/daily-checkin",
-			Refs: []agentbrowser.Ref{
+			Refs: []Ref{
 				{ID: "e14", Role: "link", Name: "每日签到"},
 				{ID: "e20", Role: "iframe", Name: ""},
 				{ID: "e21", Role: "heading", Name: "每日签到"},
@@ -472,7 +471,7 @@ func TestChatFlowsAISameOriginIframeAlreadyAndTransitionEvidence(t *testing.T) {
 	t.Run("disabled cycle-claimed button alone confirms already_checked_in when top body lacks iframe text", func(t *testing.T) {
 		dom := &DOMSnapshot{
 			URL: "https://ai.chatflowsai.com/custom/daily-checkin",
-			Refs: []agentbrowser.Ref{
+			Refs: []Ref{
 				{ID: "e14", Role: "link", Name: "每日签到"},
 				{ID: "e22", Role: "button", Name: "已领取，等待下次 12:00", Disabled: true},
 			},
@@ -487,7 +486,7 @@ func TestChatFlowsAISameOriginIframeAlreadyAndTransitionEvidence(t *testing.T) {
 	})
 
 	t.Run("generic or negated claimed button labels must NOT false-positive", func(t *testing.T) {
-		for _, ref := range []agentbrowser.Ref{
+		for _, ref := range []Ref{
 			{ID: "e1", Role: "button", Name: "已领取", Disabled: false},
 			{ID: "e2", Role: "button", Name: "尚未领取，等待下次 12:00", Disabled: true},
 			{ID: "e3", Role: "button", Name: "未领取，等待下次 12:00", Disabled: true},
@@ -495,7 +494,7 @@ func TestChatFlowsAISameOriginIframeAlreadyAndTransitionEvidence(t *testing.T) {
 		} {
 			dom := &DOMSnapshot{
 				URL:        "https://ai.chatflowsai.com/custom/daily-checkin",
-				Refs:       []agentbrowser.Ref{ref},
+				Refs:       []Ref{ref},
 				BodyText:   "ChatflowsAI\n每日签到",
 				Timezone:   "Asia/Shanghai",
 				CapturedAt: now,
@@ -509,7 +508,7 @@ func TestChatFlowsAISameOriginIframeAlreadyAndTransitionEvidence(t *testing.T) {
 	t.Run("post-12:00 click transitions active claim button to disabled wait button and confirms succeeded", func(t *testing.T) {
 		before := &DOMSnapshot{
 			URL: "https://ai.chatflowsai.com/custom/daily-checkin",
-			Refs: []agentbrowser.Ref{
+			Refs: []Ref{
 				{ID: "e14", Role: "link", Name: "每日签到"},
 				{ID: "e22", Role: "button", Name: "立即领取", Disabled: false},
 			},
@@ -519,7 +518,7 @@ func TestChatFlowsAISameOriginIframeAlreadyAndTransitionEvidence(t *testing.T) {
 		}
 		after := &DOMSnapshot{
 			URL: "https://ai.chatflowsai.com/custom/daily-checkin",
-			Refs: []agentbrowser.Ref{
+			Refs: []Ref{
 				{ID: "e14", Role: "link", Name: "每日签到"},
 				{ID: "e22", Role: "button", Name: "已领取，等待下次 12:00", Disabled: true},
 			},
@@ -541,79 +540,79 @@ func TestTier2ButtonDoneAndCTAAntiFalsePositives(t *testing.T) {
 	t.Run("negated, instructional, enabled-cycle, and promo buttons never trigger already_checked_in", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
-			ref  agentbrowser.Ref
+			ref  Ref
 			body string
 		}{
 			{
 				name: "unclaimed with next reset",
-				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "Unclaimed, next reset 12:00", Disabled: true},
+				ref:  Ref{ID: "e1", Role: "button", Name: "Unclaimed, next reset 12:00", Disabled: true},
 				body: "Daily Check-in\nUnclaimed, next reset 12:00",
 			},
 			{
 				name: "haven't claimed wait until tomorrow",
-				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "Haven't claimed, wait until tomorrow", Disabled: true},
+				ref:  Ref{ID: "e1", Role: "button", Name: "Haven't claimed, wait until tomorrow", Disabled: true},
 				body: "Daily Check-in\nHaven't claimed, wait until tomorrow",
 			},
 			{
 				name: "have not claimed",
-				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "Have not claimed, next reset 12:00", Disabled: true},
+				ref:  Ref{ID: "e1", Role: "button", Name: "Have not claimed, next reset 12:00", Disabled: true},
 				body: "Daily Check-in",
 			},
 			{
 				name: "didn't claim / did not claim / cannot be claimed",
-				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "Cannot be claimed, next reset", Disabled: true},
+				ref:  Ref{ID: "e1", Role: "button", Name: "Cannot be claimed, next reset", Disabled: true},
 				body: "Daily Check-in\nDidn't claim today\nDid not claim",
 			},
 			{
 				name: "unclaimed today disabled button and text",
-				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "Unclaimed today", Disabled: true},
+				ref:  Ref{ID: "e1", Role: "button", Name: "Unclaimed today", Disabled: true},
 				body: "Daily Check-in\nUnclaimed today",
 			},
 			{
 				name: "unclaimed today enabled button",
-				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "Unclaimed today", Disabled: false},
+				ref:  Ref{ID: "e1", Role: "button", Name: "Unclaimed today", Disabled: false},
 				body: "Daily Check-in",
 			},
 			{
 				name: "check-in history button",
-				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "已签到记录", Disabled: false},
+				ref:  Ref{ID: "e1", Role: "button", Name: "已签到记录", Disabled: false},
 				body: "每日签到\n已签到记录",
 			},
 			{
 				name: "check-in history disabled button",
-				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "已签到记录", Disabled: true},
+				ref:  Ref{ID: "e1", Role: "button", Name: "已签到记录", Disabled: true},
 				body: "每日签到",
 			},
 			{
 				name: "check-in rule button mentioning already checked in",
-				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "签到规则：本轮已签到", Disabled: false},
+				ref:  Ref{ID: "e1", Role: "button", Name: "签到规则：本轮已签到", Disabled: false},
 				body: "每日签到\n签到规则：本轮已签到",
 			},
 			{
 				name: "enabled cycle wait button must require Disabled=true",
-				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "已领取，等待下次 12:00", Disabled: false},
+				ref:  Ref{ID: "e1", Role: "button", Name: "已领取，等待下次 12:00", Disabled: false},
 				body: "每日签到",
 			},
 			{
 				name: "coupon promo disabled button",
-				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "优惠券已领取，等待下次活动", Disabled: true},
+				ref:  Ref{ID: "e1", Role: "button", Name: "优惠券已领取，等待下次活动", Disabled: true},
 				body: "活动中心",
 			},
 			{
 				name: "english coupon/promo disabled button",
-				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "Coupon claimed, next promo tomorrow", Disabled: true},
+				ref:  Ref{ID: "e1", Role: "button", Name: "Coupon claimed, next promo tomorrow", Disabled: true},
 				body: "Promotions",
 			},
 			{
 				name: "word boundary rejects preset/context for wait cue",
-				ref:  agentbrowser.Ref{ID: "e1", Role: "button", Name: "Claimed, preset context 12:00", Disabled: true},
+				ref:  Ref{ID: "e1", Role: "button", Name: "Claimed, preset context 12:00", Disabled: true},
 				body: "Daily Check-in",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				dom := &DOMSnapshot{
 					URL:        "https://site.test/checkin",
-					Refs:       []agentbrowser.Ref{tc.ref},
+					Refs:       []Ref{tc.ref},
 					BodyText:   tc.body,
 					Timezone:   "Asia/Shanghai",
 					CapturedAt: now,
@@ -666,7 +665,7 @@ func TestTier2ButtonDoneAndCTAAntiFalsePositives(t *testing.T) {
 		// or block pre-action already_checked_in.
 		alreadyDOM := &DOMSnapshot{
 			URL: "https://site.test/checkin",
-			Refs: []agentbrowser.Ref{
+			Refs: []Ref{
 				{ID: "e1", Role: "button", Name: "Check-in rules", Disabled: false},
 				{ID: "e2", Role: "button", Name: "已领取，等待下次 12:00", Disabled: true},
 			},
@@ -686,13 +685,13 @@ func TestTier2ButtonDoneAndCTAAntiFalsePositives(t *testing.T) {
 		// Disappearance of "Check-in rules" button must not count as an actionable check-in transition.
 		before := &DOMSnapshot{
 			URL:        "https://site.test/checkin",
-			Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "Check-in rules", Disabled: false}},
+			Refs:       []Ref{{ID: "e1", Role: "button", Name: "Check-in rules", Disabled: false}},
 			BodyText:   "Daily Check-in",
 			CapturedAt: now,
 		}
 		after := &DOMSnapshot{
 			URL:        "https://site.test/checkin",
-			Refs:       []agentbrowser.Ref{{ID: "e2", Role: "button", Name: "Claimed today", Disabled: true}},
+			Refs:       []Ref{{ID: "e2", Role: "button", Name: "Claimed today", Disabled: true}},
 			BodyText:   "Daily Check-in\nClaimed today",
 			CapturedAt: now.Add(time.Second),
 		}
@@ -705,7 +704,7 @@ func TestTier2ButtonDoneAndCTAAntiFalsePositives(t *testing.T) {
 		for _, label := range []string{"已领取，等待下次 12:00", "Claimed, next reset 12:00", "Claimed today"} {
 			dom := &DOMSnapshot{
 				URL:        "https://site.test/checkin",
-				Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: label, Disabled: true}},
+				Refs:       []Ref{{ID: "e1", Role: "button", Name: label, Disabled: true}},
 				BodyText:   "Daily Check-in",
 				Timezone:   "Asia/Shanghai",
 				CapturedAt: now,

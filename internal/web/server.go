@@ -8,18 +8,14 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
-	"os/exec"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/go-rod/rod/lib/launcher"
-
 	"github.com/5iFish/auto-checkin-hub/internal/account"
 	"github.com/5iFish/auto-checkin-hub/internal/auth"
 	"github.com/5iFish/auto-checkin-hub/internal/browser"
-	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/notify"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
@@ -59,7 +55,7 @@ type Server struct {
 	version                     string
 	diagMu                      sync.Mutex
 	diagProbeMu                 sync.Mutex
-	diagCached                  agentbrowser.Diagnostic
+	diagCached                  browser.EngineDiagnostic
 	diagCachedBin               string
 	diagCachedAt                time.Time
 }
@@ -203,8 +199,8 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 	}
 	return s.auth.Middleware(next)
 }
-func (s *Server) agentBrowserDiagnostic(ctx context.Context) agentbrowser.Diagnostic {
-	bin := strings.TrimSpace(s.config.Browser.AgentBrowserBin)
+func (s *Server) browserEngineDiagnostic(ctx context.Context) browser.EngineDiagnostic {
+	bin := strings.TrimSpace(s.config.Browser.Binary)
 	s.diagMu.Lock()
 	if !s.diagCachedAt.IsZero() && s.diagCachedBin == bin && time.Since(s.diagCachedAt) < 30*time.Second {
 		cached := s.diagCached
@@ -214,7 +210,7 @@ func (s *Server) agentBrowserDiagnostic(ctx context.Context) agentbrowser.Diagno
 	s.diagMu.Unlock()
 
 	// Coalesce concurrent cache-miss probes so health/system-info bursts only
-	// spawn one `agent-browser --version` child process.
+	// probe local Chromium availability once.
 	s.diagProbeMu.Lock()
 	defer s.diagProbeMu.Unlock()
 
@@ -228,7 +224,7 @@ func (s *Server) agentBrowserDiagnostic(ctx context.Context) agentbrowser.Diagno
 
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	diag := agentbrowser.Probe(probeCtx, bin)
+	diag := browser.ProbeEngine(probeCtx, bin)
 	if ctx.Err() == nil {
 		s.diagMu.Lock()
 		s.diagCached = diag
@@ -240,10 +236,10 @@ func (s *Server) agentBrowserDiagnostic(ctx context.Context) agentbrowser.Diagno
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	diag := s.agentBrowserDiagnostic(r.Context())
+	diag := s.browserEngineDiagnostic(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "ok",
-		"agent_browser": map[string]any{
+		"browser_engine": map[string]any{
 			"available": diag.Available,
 			"engine":    diag.Engine,
 			"version":   diag.Version,
@@ -433,23 +429,23 @@ func (s *Server) systemInfo(w http.ResponseWriter, r *http.Request) {
 		caps[string(site)] = p.Capabilities()
 	}
 	sort.Strings(types)
+	diag := s.browserEngineDiagnostic(r.Context())
 	status := "未找到本地浏览器；请安装 Chromium 或配置 ACH_BROWSER_BIN"
-	if bin := s.config.Browser.Binary; bin != "" {
-		if _, err := exec.LookPath(bin); err == nil {
-			status = "本地专用 Chromium 已配置"
+	if diag.Available {
+		if strings.TrimSpace(s.config.Browser.Binary) != "" {
+			status = "本地专用 Chromium 已配置（单生命周期隔离）"
 		} else {
-			status = "配置的浏览器不可执行"
+			status = "已检测到本地 Chromium（单生命周期隔离）"
 		}
-	} else if _, ok := launcher.LookPath(); ok {
-		status = "已检测到本地 Chromium（每任务专用隔离进程）"
+	} else if strings.TrimSpace(s.config.Browser.Binary) != "" {
+		status = "配置的浏览器不可执行"
 	}
-	diag := s.agentBrowserDiagnostic(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":              s.version,
 		"providers":            types,
 		"capabilities":         caps,
 		"account_capabilities": account.Capabilities(),
-		"agent_browser":        diag,
+		"browser_engine":       diag,
 		"evidence": map[string]int{
 			"challenge_trace_retention_days": s.config.Evidence.ChallengeTraceRetentionDays,
 			"challenge_trace_max_rows":       s.config.Evidence.ChallengeTraceMaxRows,
@@ -457,6 +453,8 @@ func (s *Server) systemInfo(w http.ResponseWriter, r *http.Request) {
 		"browser": map[string]any{
 			"status":              status,
 			"engine":              diag.Engine,
+			"available":           diag.Available,
+			"version":             diag.Version,
 			"screenshots_enabled": s.screenshotsEnabled(r.Context()),
 		},
 	})

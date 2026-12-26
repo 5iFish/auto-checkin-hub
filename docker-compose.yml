@@ -20,11 +20,10 @@ services:
       ACH_SCHEDULE_CHECKIN_AT: ${ACH_SCHEDULE_CHECKIN_AT:-09:00}
       ACH_SCHEDULE_JITTER_MINUTES: ${ACH_SCHEDULE_JITTER_MINUTES:-10}
       ACH_SCHEDULE_TIMEZONE: ${ACH_SCHEDULE_TIMEZONE:-Asia/Shanghai}
-      # 推荐默认 full 目标使用每任务专用本地 Chromium + agent-browser（常驻会话仅在登录/验证阻塞时自动提升）
+      # 推荐默认 full 目标使用本地专用 Chromium + 原生 go-rod CDP（常驻会话仅在登录/验证阻塞时自动原地提升）
       ACH_BROWSER_BIN: ${ACH_BROWSER_BIN:-/usr/bin/chromium}
       ACH_BROWSER_HEADFUL: ${ACH_BROWSER_HEADFUL:-false}
       ACH_BROWSER_STEALTH: ${ACH_BROWSER_STEALTH:-true}
-      ACH_BROWSER_AGENT_BIN: ${ACH_BROWSER_AGENT_BIN:-agent-browser}
       # 交互总时限与单次模型请求限制
       ACH_SOLVER_TIMEOUT: ${ACH_SOLVER_TIMEOUT:-5m}
       ACH_SOLVER_VLM_TIMEOUT: ${ACH_SOLVER_VLM_TIMEOUT:-90s}

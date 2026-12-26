@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/llm"
 	"github.com/go-rod/rod/lib/launcher"
 )
@@ -19,9 +18,6 @@ func TestRodSharedPoolContextIsolationAndLifecycle(t *testing.T) {
 	bin, found := launcher.LookPath()
 	if !found {
 		t.Skip("没有系统 Chrome/Chromium/Edge")
-	}
-	if _, err := agentbrowser.ResolveBinary(""); err != nil {
-		t.Skip("没有本机 agent-browser CLI")
 	}
 	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/user/checkin" && r.Method == http.MethodPost {

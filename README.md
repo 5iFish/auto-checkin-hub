@@ -44,7 +44,7 @@ go build -o auto-checkin-hub.exe ./cmd/server
 
 `Dockerfile` 提供双目标：
 
-- **full（默认）**：Alpine + 静态 Go 二进制 + Chromium + 中文字体 + agent-browser + Xvfb；UID/GID `10001` 非 root。
+- **full（默认）**：Alpine + 静态 Go 二进制 + Chromium + 中文字体 + Xvfb（原生 go-rod CDP 单引擎）；UID/GID `10001` 非 root。
 - **lite**：同一静态二进制，不带浏览器；适合纯 HTTP 签到部署。不要依赖自动下载浏览器。
 
 ```sh
@@ -158,8 +158,7 @@ OAuth 只支持同一标签页授权流程；硬件密钥、新窗口、多步�
 | `schedule.checkin_at` | `ACH_SCHEDULE_CHECKIN_AT` | `09:00` |
 | `schedule.jitter_minutes` | `ACH_SCHEDULE_JITTER_MINUTES` | `10` |
 | `schedule.timezone` | `ACH_SCHEDULE_TIMEZONE` | `Asia/Shanghai` |
-| `browser.bin` | `ACH_BROWSER_BIN` | 自动探测本机浏览器 |
-| `browser.agent_browser_bin` | `ACH_BROWSER_AGENT_BIN`（兼容旧名 `ACH_AGENT_BROWSER_BIN`） | 从 PATH 查找 `agent-browser` |
+| `browser.bin` | `ACH_BROWSER_BIN` | 自动探测本机浏览器（原生 go-rod CDP 单引擎） |
 | `browser.headful` / `browser.stealth` | `ACH_BROWSER_HEADFUL` / `ACH_BROWSER_STEALTH` | `false` / `true` |
 | `solver.timeout` / `solver.vlm_timeout` | `ACH_SOLVER_TIMEOUT` / `ACH_SOLVER_VLM_TIMEOUT`（兼容旧名 `ACH_VLM_TIMEOUT`） | `5m` / `90s`，环境变量也支持整数秒 |
 | `solver.vlm_max_tokens` | `ACH_SOLVER_VLM_MAX_TOKENS`（兼容旧名 `ACH_VLM_MAX_TOKENS`） | `2048`，范围 64–16384 |
@@ -167,7 +166,7 @@ OAuth 只支持同一标签页授权流程；硬件密钥、新窗口、多步�
 | `evidence.challenge_trace_retention_days` | `ACH_EVIDENCE_CHALLENGE_TRACE_RETENTION_DAYS` | `7` |
 | `evidence.challenge_trace_max_rows` | `ACH_EVIDENCE_CHALLENGE_TRACE_MAX_ROWS` | `300` |
 
-> 说明：所有布尔/整数/时长环境变量统一严格校验，非法值将在启动阶段直接 fail-fast 报错；`ACH_BROWSER_CDP_URL` / `browser.cdp_url` 已废弃，配置非空值将 fail-fast 报错；静态常驻账号配置（`ACH_BROWSER_PERSISTENT_ACCOUNT_IDS` / `browser.persistent_account_ids`）已废弃，启动时打印弃用日志并忽略，常驻仅由登录/验证阻塞自动提升。
+> 说明：所有布尔/整数/时长环境变量统一严格校验，非法值将在启动阶段直接 fail-fast 报错；`ACH_BROWSER_CDP_URL` / `browser.cdp_url` 已废弃，配置非空值将 fail-fast 报错；`ACH_BROWSER_AGENT_BIN` / `ACH_AGENT_BROWSER_BIN` / `browser.agent_browser_bin` 及静态常驻账号配置（`ACH_BROWSER_PERSISTENT_ACCOUNT_IDS` / `browser.persistent_account_ids`）已废弃，启动时打印弃用日志并忽略，浏览器自动化统一使用原生 `go-rod` CDP，常驻仅由登录/验证阻塞自动原地提升。
 
 服务启动时、每次求解结束后以及每 24 小时均按配置的 `challenge_trace_retention_days` 与 `challenge_trace_max_rows` 清理过检审计记录及其加密截图。先删除超过保留天数的记录，再按时间保留所有账号合计最新的指定条数。
 

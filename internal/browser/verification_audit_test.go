@@ -6,7 +6,6 @@ import (
 
 	"github.com/go-rod/rod/lib/proto"
 
-	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/llm"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 )
@@ -235,7 +234,7 @@ func TestP1_1_Tier2DOMFalsePositiveHardening(t *testing.T) {
 	t.Run("Mode 2B rejects unrelated disabled button when modal closes or path changes", func(t *testing.T) {
 		before := &DOMSnapshot{
 			URL: "https://site.test/console",
-			Refs: []agentbrowser.Ref{
+			Refs: []Ref{
 				{ID: "e1", Role: "button", Name: "立即签到", Disabled: false},
 				{ID: "e2", Role: "button", Name: "已领取", Disabled: true},
 			},
@@ -244,7 +243,7 @@ func TestP1_1_Tier2DOMFalsePositiveHardening(t *testing.T) {
 		}
 		afterSamePage := &DOMSnapshot{
 			URL: "https://site.test/console",
-			Refs: []agentbrowser.Ref{
+			Refs: []Ref{
 				{ID: "e2", Role: "button", Name: "已领取", Disabled: true},
 			},
 			BodyText:   "新手礼包",
@@ -256,7 +255,7 @@ func TestP1_1_Tier2DOMFalsePositiveHardening(t *testing.T) {
 
 		afterPathDrift := &DOMSnapshot{
 			URL: "https://site.test/login",
-			Refs: []agentbrowser.Ref{
+			Refs: []Ref{
 				{ID: "e9", Role: "button", Name: "今日已签到", Disabled: true},
 			},
 			BodyText:   "登录",
@@ -387,23 +386,23 @@ func TestTier1RejectsContradictoryNestedFailureAndTier2RequiresAffirmativeTimedS
 	}
 	now := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
 	t.Run("failure toast outranks newly disabled CTA", func(t *testing.T) {
-		before := &DOMSnapshot{URL: "https://site.test/console", Refs: []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "Check in"}}, CapturedAt: now}
-		after := &DOMSnapshot{URL: before.URL, Refs: []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "Check in", Disabled: true}}, BodyText: "签到失败，请重试", CapturedAt: now.Add(time.Second)}
+		before := &DOMSnapshot{URL: "https://site.test/console", Refs: []Ref{{ID: "e1", Role: "button", Name: "Check in"}}, CapturedAt: now}
+		after := &DOMSnapshot{URL: before.URL, Refs: []Ref{{ID: "e1", Role: "button", Name: "Check in", Disabled: true}}, BodyText: "签到失败，请重试", CapturedAt: now.Add(time.Second)}
 		if got, _, ok := EvaluateDOMTransition(before, after, true, []string{"https://site.test"}); ok {
 			t.Fatalf("failure toast outranked by disabled CTA: %q", got)
 		}
 	})
 	t.Run("not checked in label is not affirmative prior state", func(t *testing.T) {
-		initial := &DOMSnapshot{URL: "https://site.test/console", Refs: []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "Not checked in", Disabled: true}}, CapturedAt: now}
+		initial := &DOMSnapshot{URL: "https://site.test/console", Refs: []Ref{{ID: "e1", Role: "button", Name: "Not checked in", Disabled: true}}, CapturedAt: now}
 		if got, _, ok := EvaluateDOMTransition(nil, initial, false, []string{"https://site.test"}); ok {
 			t.Fatalf("negative label falsely confirms already checked in: %q", got)
 		}
 	})
 	t.Run("disabled alone and contradictory affirmative evidence fail closed", func(t *testing.T) {
-		before := &DOMSnapshot{URL: "https://site.test/console", CapturedAt: now, Refs: []agentbrowser.Ref{{Role: "button", Name: "Check in"}}}
+		before := &DOMSnapshot{URL: "https://site.test/console", CapturedAt: now, Refs: []Ref{{Role: "button", Name: "Check in"}}}
 		for _, after := range []*DOMSnapshot{
-			{URL: before.URL, CapturedAt: now.Add(time.Second), Refs: []agentbrowser.Ref{{Role: "button", Name: "Check in", Disabled: true}}},
-			{URL: before.URL, CapturedAt: now.Add(time.Second), SuccessSelectorMatched: true, BodyText: "check-in failed", Refs: []agentbrowser.Ref{{Role: "button", Name: "Checked in", Disabled: true}}},
+			{URL: before.URL, CapturedAt: now.Add(time.Second), Refs: []Ref{{Role: "button", Name: "Check in", Disabled: true}}},
+			{URL: before.URL, CapturedAt: now.Add(time.Second), SuccessSelectorMatched: true, BodyText: "check-in failed", Refs: []Ref{{Role: "button", Name: "Checked in", Disabled: true}}},
 			{URL: before.URL, CapturedAt: now, BodyText: "签到成功"},
 			{URL: before.URL, CapturedAt: now.Add(-time.Second), SuccessSelectorMatched: true},
 		} {

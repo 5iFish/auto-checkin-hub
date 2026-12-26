@@ -21,8 +21,7 @@ schedule:
 # 账号 Profile 位于 data_dir/profiles，请限制访问权限。
 # 常驻浏览器会话仅在登录/WAF/Cloudflare 阻塞时自动提升，无需静态配置。
 browser:
-  bin: ""                 # 留空自动探测本机 Chromium
-  agent_browser_bin: ""   # 留空从 PATH 查找 agent-browser
+  bin: ""                 # 留空自动探测本机 Chromium（原生 go-rod CDP 单引擎）
   headful: false          # Linux 有头模式需要 xvfb-run，full 镜像已包含
   stealth: true
 

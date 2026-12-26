@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/llm"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 )
@@ -86,11 +85,11 @@ type NetworkEvidence struct {
 	Summary    string                  `json:"summary,omitempty"`
 }
 
-// DOMSnapshot holds local-only page state captured through agent-browser for
+// DOMSnapshot holds local-only page state captured through native go-rod CDP for
 // deterministic Tier 2 verification. Raw BodyText must never be sent to a VLM.
 type DOMSnapshot struct {
 	URL                    string
-	Refs                   []agentbrowser.Ref
+	Refs                   []Ref
 	BodyText               string
 	SuccessSelectorMatched bool
 	AlreadySelectorMatched bool
@@ -151,9 +150,9 @@ type Session interface {
 	Close() error
 }
 
-// DOMStateCapturer is an optional Session capability implemented by sessions
-// backed by agent-browser so the solver can verify Tier 2 DOM transitions
-// locally without spending another VLM call or screenshot.
+// DOMStateCapturer is an optional Session capability implemented by native
+// go-rod CDP sessions so the solver can verify Tier 2 DOM transitions locally
+// without spending another VLM call or screenshot.
 type DOMStateCapturer interface {
 	CaptureDOMState(context.Context, Goal) (*DOMSnapshot, error)
 }

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math"
 	"math/rand"
 	"net/url"
 	"os"
@@ -21,7 +20,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/llm"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 	"github.com/go-rod/rod"
@@ -40,14 +38,6 @@ type Config struct {
 	// Stealth 控制是否移除 Chromium 的 enable-automation 默认标记，并关闭
 	// AutomationControlled Blink feature；不改写浏览器原生 UA 或页面指纹。
 	Stealth bool
-	// AgentBrowserBin 指定 agent-browser CLI 路径；为空时默认 "agent-browser"。
-	AgentBrowserBin string
-	// AgentBrowserRunner 仅供单测注入 fake CLI，生产环境留空使用真实 agent-browser。
-	AgentBrowserRunner agentbrowser.CommandRunner
-	// AgentStepTimeout 控制单次 agent-browser 读取/快照/截图调用超时。
-	AgentStepTimeout time.Duration
-	// AgentActionTimeout 控制 click_ref/fill/press 等交互动作超时，元素失效时快速失败。
-	AgentActionTimeout time.Duration
 	// NavigateTimeout 控制页面导航与 WaitLoad 的单次子超时；默认 30s。
 	NavigateTimeout        time.Duration
 	AutoResidentAccountIDs []int64
@@ -992,7 +982,7 @@ func (m *Manager) openFreshEndpoint(ctx context.Context, options OpenOptions, cd
 	}
 	if !remote {
 		// 专用 Chromium 模式下关闭启动时默认生成的空闲 about:blank 标签页，
-		// 确保该浏览器进程内仅存在当前任务唯一页面 target，避免 agent-browser 绑定歧义。
+		// 确保该浏览器进程内仅存在当前任务唯一页面 target。
 		closeOtherBlankTargets(b, page.TargetID)
 	}
 	if err = page.SetViewport(&proto.EmulationSetDeviceMetricsOverride{Width: 1280, Height: 900, DeviceScaleFactor: 1}); err != nil {
@@ -1001,26 +991,22 @@ func (m *Manager) openFreshEndpoint(ctx context.Context, options OpenOptions, cd
 		return nil, err
 	}
 	s := &rodSession{
-		browser:            b,
-		page:               page,
-		launcher:           launch,
-		bridge:             bridge,
-		cancel:             cancel,
-		release:            release,
-		options:            options,
-		goal:               options.Goal,
-		random:             rand.New(rand.NewSource(time.Now().UnixNano())),
-		cdpEndpoint:        endpoint,
-		agentBin:           m.config.AgentBrowserBin,
-		agentRunner:        m.config.AgentBrowserRunner,
-		agentTimeout:       m.config.AgentStepTimeout,
-		agentActionTimeout: m.config.AgentActionTimeout,
-		navigateTimeout:    m.config.NavigateTimeout,
-		viewportWidth:      1280,
-		viewportHeight:     900,
-		requestMethods:     map[proto.NetworkRequestID]string{},
-		responses:          map[proto.NetworkRequestID]responseRecord{},
-		pool:               nil,
+		browser:         b,
+		page:            page,
+		launcher:        launch,
+		bridge:          bridge,
+		cancel:          cancel,
+		release:         release,
+		options:         options,
+		goal:            options.Goal,
+		random:          rand.New(rand.NewSource(time.Now().UnixNano())),
+		cdpEndpoint:     endpoint,
+		navigateTimeout: m.config.NavigateTimeout,
+		viewportWidth:   1280,
+		viewportHeight:  900,
+		requestMethods:  map[proto.NetworkRequestID]string{},
+		responses:       map[proto.NetworkRequestID]responseRecord{},
+		pool:            nil,
 	}
 	if err := s.startRequestGuard(life, options.Proxy); err != nil {
 		_ = s.Close()
@@ -1153,38 +1139,35 @@ type responseRecord struct {
 }
 
 type rodSession struct {
-	// opMu 严格串行化 Rod 准备/观测/遮罩操作与 agent-browser 执行阶段，禁止并发操作同一页面。
-	opMu               sync.Mutex
-	browser            *rod.Browser
-	page               *rod.Page
-	launcher           *launcher.Launcher
-	bridge             *proxyBridge
-	cancel             context.CancelFunc
-	release            func()
-	once               sync.Once
-	options            OpenOptions
-	random             *rand.Rand
-	cdpEndpoint        string
-	pool               *sharedBrowserPool
-	ownedProfilePath   string
-	agentBin           string
-	agentRunner        agentbrowser.CommandRunner
-	agentTimeout       time.Duration
-	agentActionTimeout time.Duration
-	navigateTimeout    time.Duration
-	agent              *agentbrowser.Client
-	viewportWidth      int
-	viewportHeight     int
-	mu                 sync.Mutex
-	goal               Goal
-	requestMethods     map[proto.NetworkRequestID]string
-	responses          map[proto.NetworkRequestID]responseRecord
-	networkEvidence    *NetworkEvidence
-	documentStatus     int
-	actionArmed        bool
-	storageMu          sync.Mutex
-	storageInjection   *storageInjectionState
-	injectionPlan      storageInjectionPlan
+	// opMu 严格串行化页面导航、观测、AX 快照、遮罩截图与动作执行，禁止并发操作同一页面。
+	opMu             sync.Mutex
+	browser          *rod.Browser
+	page             *rod.Page
+	launcher         *launcher.Launcher
+	bridge           *proxyBridge
+	cancel           context.CancelFunc
+	release          func()
+	once             sync.Once
+	options          OpenOptions
+	random           *rand.Rand
+	cdpEndpoint      string
+	pool             *sharedBrowserPool
+	ownedProfilePath string
+	navigateTimeout  time.Duration
+	axGeneration     uint64
+	axRefs           map[string]Ref
+	viewportWidth    int
+	viewportHeight   int
+	mu               sync.Mutex
+	goal             Goal
+	requestMethods   map[proto.NetworkRequestID]string
+	responses        map[proto.NetworkRequestID]responseRecord
+	networkEvidence  *NetworkEvidence
+	documentStatus   int
+	actionArmed      bool
+	storageMu        sync.Mutex
+	storageInjection *storageInjectionState
+	injectionPlan    storageInjectionPlan
 }
 
 var _ DOMStateCapturer = (*rodSession)(nil)
@@ -1277,9 +1260,7 @@ func (s *rodSession) Navigate(ctx context.Context, raw string) error {
 		return errors.New("浏览器导航超出授权来源")
 	}
 	s.resetObservedPageEvidence()
-	if s.agent != nil {
-		s.agent.InvalidateRefs()
-	}
+	s.invalidateAXRefsLocked()
 	navTimeout := s.navigateTimeout
 	if navTimeout <= 0 {
 		navTimeout = defaultNavigateTimeout
@@ -1618,73 +1599,17 @@ func (s *rodSession) collectRedactionSecretsLocked(ctx context.Context) []string
 	return secrets
 }
 
-func (s *rodSession) ensureAgentBrowserLocked(ctx context.Context) (*agentbrowser.Client, error) {
-	if s.agent != nil {
-		return s.agent, nil
-	}
-	info, err := s.page.Context(ctx).Info()
-	if err != nil {
-		return nil, fmt.Errorf("读取专用浏览器页面信息失败: %w", err)
-	}
-	if !AllowedURL(info.URL, s.options.AllowedOrigins) {
-		return nil, agentbrowser.ErrOriginViolation
-	}
-	// 再次确认专用 Chromium 中无多余空标签页干扰绑定。
-	closeOtherBlankTargets(s.browser, s.page.TargetID)
-
-	client, err := agentbrowser.Attach(ctx, agentbrowser.AttachConfig{
-		Binary:           s.agentBin,
-		CDPEndpoint:      s.cdpEndpoint,
-		ExpectedTargetID: string(s.page.TargetID),
-		RequireTargetID:  s.pool != nil,
-		ExpectedURL:      info.URL,
-		AllowedOrigins:   s.options.AllowedOrigins,
-		SensitiveValues: func() []string {
-			secretCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			return s.collectRedactionSecretsLocked(secretCtx)
-		},
-		StepTimeout:   s.agentTimeout,
-		ActionTimeout: s.agentActionTimeout,
-		Runner:        s.agentRunner,
-	})
-	if err != nil {
-		return nil, err
-	}
-	s.agent = client
-	return client, nil
-}
-
-// Snapshot 严格通过 agent-browser 获取交互式 accessibility tree（snapshot -i）与
-// 脱敏截图，绝不绕过 agent-browser 或向 VLM 暴露敏感输入/Cookie/iframe 内容。
+// Snapshot 通过原生 go-rod CDP 获取交互式 accessibility tree（@eN refs）与
+// 脱敏截图，绝不向 VLM 暴露敏感输入/Cookie/iframe 内容。
 func (s *rodSession) Snapshot(ctx context.Context) (Snapshot, error) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	verifiedURL, err := s.authorizedURL(ctx)
 	if err != nil {
-		return Snapshot{}, err
-	}
-	ab, err := s.ensureAgentBrowserLocked(ctx)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	// 单次串行 Snapshot 步骤中先由 agent-browser 校验一次绑定页面 URL（fail-closed），
-	// 后续同一 opMu 锁内的 snapshot/get text/is visible/screenshot 复用该已校验 URL，
-	// 避免单步重复派生 3-4 个 `agent-browser get url` 子进程。
-	stepURL, err := ab.CurrentURL(ctx)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	if !AllowedURL(stepURL, s.options.AllowedOrigins) {
-		return Snapshot{}, agentbrowser.ErrOriginViolation
-	}
-	if stepOrigin, errA := Origin(stepURL); errA != nil {
-		return Snapshot{}, agentbrowser.ErrOriginViolation
-	} else if rodOrigin, errB := Origin(verifiedURL); errB == nil && stepOrigin != rodOrigin {
-		return Snapshot{}, agentbrowser.ErrTargetBindingFailed
+		return Snapshot{}, ErrOriginViolation
 	}
 
-	snap, err := ab.SnapshotWithVerifiedURL(ctx, stepURL)
+	snap, err := s.captureAXSnapshotLocked(ctx, verifiedURL)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -1695,12 +1620,12 @@ func (s *rodSession) Snapshot(ctx context.Context) (Snapshot, error) {
 
 	var domState *DOMSnapshot
 	if goal.Kind == "browser_action" {
-		domState = s.buildDOMSnapshotLocked(ctx, ab, snap, goal, stepURL)
+		domState = s.buildDOMSnapshotLocked(ctx, snap, goal)
 	}
 
 	// 截图前先注入本地隐私遮罩层（遮罩 input/textarea/contenteditable/TokenSelector/跨源iframe/敏感文本；
 	// 严格同源且位于 AllowedOrigins 内的非认证 iframe 递归内部遮罩），
-	// 再通过统一 agent-browser screenshot 获取截图，结束后立即移除遮罩层。
+	// 再通过原生 CDP screenshot 获取内存 PNG 截图，结束后立即移除遮罩层。
 	secrets := s.collectRedactionSecretsLocked(ctx)
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -1712,7 +1637,7 @@ func (s *rodSession) Snapshot(ctx context.Context) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 
-	img, width, height, err := ab.ScreenshotWithVerifiedURL(ctx, stepURL)
+	img, width, height, err := s.captureScreenshotLocked(ctx)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -1733,7 +1658,7 @@ func (s *rodSession) Snapshot(ctx context.Context) (Snapshot, error) {
 	return Snapshot{
 		Image:          img,
 		MIMEType:       "image/png",
-		Engine:         agentbrowser.EngineName,
+		Engine:         EngineName,
 		Generation:     snap.Generation,
 		Refs:           refs,
 		SanitizedTree:  snap.SanitizedTree,
@@ -1744,44 +1669,28 @@ func (s *rodSession) Snapshot(ctx context.Context) (Snapshot, error) {
 	}, nil
 }
 
-// CaptureDOMState 通过 agent-browser 采集本地脱敏页面状态用于 Tier 2 证据复核，不触发截图或 VLM 调用。
+// CaptureDOMState 通过原生 go-rod CDP 采集本地脱敏页面状态用于 Tier 2 证据复核，不触发截图或 VLM 调用。
 func (s *rodSession) CaptureDOMState(ctx context.Context, goal Goal) (*DOMSnapshot, error) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	verifiedURL, err := s.authorizedURL(ctx)
 	if err != nil {
-		return nil, err
+		return nil, ErrOriginViolation
 	}
-	ab, err := s.ensureAgentBrowserLocked(ctx)
+	snap, err := s.captureAXSnapshotLocked(ctx, verifiedURL)
 	if err != nil {
 		return nil, err
 	}
-	stepURL, err := ab.CurrentURL(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if !AllowedURL(stepURL, s.options.AllowedOrigins) {
-		return nil, agentbrowser.ErrOriginViolation
-	}
-	if stepOrigin, errA := Origin(stepURL); errA != nil {
-		return nil, agentbrowser.ErrOriginViolation
-	} else if rodOrigin, errB := Origin(verifiedURL); errB == nil && stepOrigin != rodOrigin {
-		return nil, agentbrowser.ErrTargetBindingFailed
-	}
-	snap, err := ab.SnapshotWithVerifiedURL(ctx, stepURL)
-	if err != nil {
-		return nil, err
-	}
-	return s.buildDOMSnapshotLocked(ctx, ab, snap, goal, stepURL), nil
+	return s.buildDOMSnapshotLocked(ctx, snap, goal), nil
 }
 
-func (s *rodSession) buildDOMSnapshotLocked(ctx context.Context, ab *agentbrowser.Client, snap agentbrowser.SnapshotResult, goal Goal, verifiedURL string) *DOMSnapshot {
-	bodyText, pageTextErr := ab.PageTextWithVerifiedURL(ctx, verifiedURL)
+func (s *rodSession) buildDOMSnapshotLocked(ctx context.Context, snap AXSnapshotResult, goal Goal) *DOMSnapshot {
+	bodyText, pageTextErr := s.pageTextLocked(ctx)
 	if pageTextErr != nil {
 		category := "page_text_failed"
-		var abErr *agentbrowser.Error
-		if errors.As(pageTextErr, &abErr) && abErr.Category != "" {
-			category = string(abErr.Category)
+		var engErr *EngineError
+		if errors.As(pageTextErr, &engErr) && engErr.Category != "" {
+			category = string(engErr.Category)
 		} else if errors.Is(pageTextErr, context.DeadlineExceeded) {
 			category = "page_text_timeout"
 		} else if errors.Is(pageTextErr, context.Canceled) {
@@ -1800,7 +1709,7 @@ func (s *rodSession) buildDOMSnapshotLocked(ctx context.Context, ab *agentbrowse
 	successMatched := false
 	alreadyMatched := false
 	if strings.TrimSpace(goal.SuccessSelector) != "" {
-		if visible, err := ab.SelectorVisibleWithVerifiedURL(ctx, goal.SuccessSelector, verifiedURL); err == nil {
+		if visible, err := s.selectorVisibleLocked(ctx, goal.SuccessSelector); err == nil {
 			successMatched = visible
 		}
 		if !successMatched {
@@ -1808,7 +1717,7 @@ func (s *rodSession) buildDOMSnapshotLocked(ctx context.Context, ab *agentbrowse
 		}
 	}
 	if strings.TrimSpace(goal.AlreadySelector) != "" {
-		if visible, err := ab.SelectorVisibleWithVerifiedURL(ctx, goal.AlreadySelector, verifiedURL); err == nil {
+		if visible, err := s.selectorVisibleLocked(ctx, goal.AlreadySelector); err == nil {
 			alreadyMatched = visible
 		}
 		if !alreadyMatched {
@@ -1817,7 +1726,7 @@ func (s *rodSession) buildDOMSnapshotLocked(ctx context.Context, ab *agentbrowse
 	}
 	return &DOMSnapshot{
 		URL:                    snap.URL,
-		Refs:                   ConvertAgentRefs(snap.OrderedRefs),
+		Refs:                   CloneRefs(snap.OrderedRefs),
 		BodyText:               bodyText,
 		Timezone:               goal.Timezone,
 		CapturedAt:             time.Now().UTC(),
@@ -1863,18 +1772,11 @@ func shouldArmNetworkCapture(d llm.Decision) bool {
 	}
 }
 
-// Execute 将大模型决策统一路由到 agent-browser 适配层执行，不存在任何 Rod 点击/输入旁路。
+// Execute 通过原生 go-rod CDP 协议执行白名单内的大模型浏览器动作。
 func (s *rodSession) Execute(ctx context.Context, d llm.Decision) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	if err := d.Validate(); err != nil {
-		return err
-	}
-	if err := s.authorized(ctx); err != nil {
-		return err
-	}
-	ab, err := s.ensureAgentBrowserLocked(ctx)
-	if err != nil {
 		return err
 	}
 	if shouldArmNetworkCapture(d) {
@@ -1882,58 +1784,7 @@ func (s *rodSession) Execute(ctx context.Context, d llm.Decision) error {
 		s.actionArmed = true
 		s.mu.Unlock()
 	}
-
-	var action agentbrowser.Action
-	switch d.Action {
-	case llm.ActionClickRef:
-		action = agentbrowser.Action{Kind: agentbrowser.ActionClickRef, Ref: d.Ref}
-	case llm.ActionClick:
-		action = agentbrowser.Action{
-			Kind:           agentbrowser.ActionClick,
-			X:              d.X,
-			Y:              d.Y,
-			ViewportWidth:  s.viewportWidth,
-			ViewportHeight: s.viewportHeight,
-		}
-	case llm.ActionDrag:
-		path := BezierPath(Point{float64(d.X), float64(d.Y)}, Point{float64(d.X2), float64(d.Y2)}, 8, s.random)
-		waypoints := make([][2]int, 0, len(path))
-		for _, pt := range path {
-			waypoints = append(waypoints, [2]int{int(math.Round(pt.X)), int(math.Round(pt.Y))})
-		}
-		action = agentbrowser.Action{
-			Kind:           agentbrowser.ActionDrag,
-			X:              d.X,
-			Y:              d.Y,
-			X2:             d.X2,
-			Y2:             d.Y2,
-			Waypoints:      waypoints,
-			ViewportWidth:  s.viewportWidth,
-			ViewportHeight: s.viewportHeight,
-		}
-	case llm.ActionScroll:
-		action = agentbrowser.Action{Kind: agentbrowser.ActionScroll, Direction: d.Direction, Pixels: d.Pixels}
-	case llm.ActionPress:
-		action = agentbrowser.Action{Kind: agentbrowser.ActionPress, Key: d.Key}
-	case llm.ActionWait:
-		action = agentbrowser.Action{Kind: agentbrowser.ActionWait, WaitMS: d.WaitMS}
-	case llm.ActionFill, llm.ActionType:
-		if strings.TrimSpace(d.Ref) == "" {
-			return agentbrowser.ErrActionForbidden
-		}
-		// 本地策略：仅允许通过有效非敏感 @eN ref 填写非敏感普通文本，凭据绝不走模型填写。
-		action = agentbrowser.Action{
-			Kind:     agentbrowser.ActionFill,
-			Ref:      d.Ref,
-			Text:     d.Text,
-			Approved: true,
-		}
-	case llm.ActionClickMark:
-		return agentbrowser.ErrActionForbidden
-	default:
-		return agentbrowser.ErrActionForbidden
-	}
-	return ab.Execute(ctx, action)
+	return s.executeNativeActionLocked(ctx, d)
 }
 
 func (s *rodSession) FillLogin(ctx context.Context, input LoginInput) (bool, error) {
@@ -1952,9 +1803,7 @@ func (s *rodSession) FillLogin(ctx context.Context, input LoginInput) (bool, err
 			s.mu.Unlock()
 		}
 	}
-	if s.agent != nil {
-		s.agent.InvalidateRefs()
-	}
+	s.invalidateAXRefsLocked()
 	res, err := s.page.Context(ctx).Eval(fillScript, input)
 	if err != nil {
 		return false, err
@@ -1996,13 +1845,9 @@ func (s *rodSession) Close() error {
 	var err error
 	s.once.Do(func() {
 		s.opMu.Lock()
-		agent := s.agent
-		s.agent = nil
+		s.invalidateAXRefsLocked()
 		s.discardStorageInjection()
 		s.opMu.Unlock()
-		if agent != nil {
-			_ = agent.Close()
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if s.browser.BrowserContextID != "" && s.launcher != nil {

@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 )
 
@@ -1052,9 +1051,9 @@ func diffStringSet(after, before map[string]bool) []string {
 	return out
 }
 
-// ConvertAgentRefs converts agentbrowser.Ref slices into llm.SnapshotRef slices.
-func ConvertAgentRefs(refs []agentbrowser.Ref) []agentbrowser.Ref {
-	out := make([]agentbrowser.Ref, len(refs))
+// CloneRefs returns a shallow copy of a Ref slice for deterministic Tier 2 snapshots.
+func CloneRefs(refs []Ref) []Ref {
+	out := make([]Ref, len(refs))
 	copy(out, refs)
 	return out
 }

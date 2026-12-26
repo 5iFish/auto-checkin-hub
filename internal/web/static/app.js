@@ -1633,13 +1633,13 @@
         const rows = system.evidence?.challenge_trace_max_rows;
         retention.textContent = days && rows ? `每天清理，保留 ${days} 天内最新 ${rows} 条记录（所有账号合计）` : "暂无保留策略信息";
       }
-      const ab = system.agent_browser || {};
-      const abEl = document.querySelector("#agent-browser-status");
-      if (abEl) {
-        if (ab.available) {
-          abEl.textContent = `${ab.engine || "agent-browser"} ${ab.version || ""} · 已就绪`.trim();
+      const engineInfo = system.browser_engine || system.browser || {};
+      const engineEl = document.querySelector("#browser-engine-status");
+      if (engineEl) {
+        if (engineInfo.available) {
+          engineEl.textContent = engineInfo.status || `${engineInfo.engine || "go-rod-cdp"} · Chromium 已就绪`;
         } else {
-          abEl.textContent = ab.status || "agent-browser 不可用";
+          engineEl.textContent = engineInfo.status || "go-rod CDP 不可用（未检测到 Chromium）";
         }
       }
       if (dialog.open) dialog.close();

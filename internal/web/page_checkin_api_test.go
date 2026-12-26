@@ -14,7 +14,7 @@ import (
 
 	"github.com/5iFish/auto-checkin-hub/internal/account"
 	"github.com/5iFish/auto-checkin-hub/internal/auth"
-	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
+	"github.com/5iFish/auto-checkin-hub/internal/browser"
 	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/engine"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
@@ -51,10 +51,10 @@ func TestPageCheckInAccountAPIAndDiagnostics(t *testing.T) {
 	service := account.NewService(store, registry, runner, nil, cfg.Schedule)
 	handler := NewWithAccounts(cfg, store, authenticator, registry.All(), service)
 
-	// 1. Health & System Info include agent_browser diagnostic.
+	// 1. Health & System Info include native go-rod CDP browser_engine diagnostic.
 	health := doRequest(handler, http.MethodGet, "/api/v1/health", "", nil)
-	if health.Code != http.StatusOK || !strings.Contains(health.Body.String(), `"agent_browser"`) {
-		t.Fatalf("health missing agent_browser diagnostic: %d %s", health.Code, health.Body.String())
+	if health.Code != http.StatusOK || !strings.Contains(health.Body.String(), `"browser_engine"`) || !strings.Contains(health.Body.String(), browser.EngineName) {
+		t.Fatalf("health missing browser_engine diagnostic: %d %s", health.Code, health.Body.String())
 	}
 
 	loginResp := doRequest(handler, http.MethodPost, "/api/v1/auth/login", "", []byte(`{"admin_token":"diag-token"}`))
@@ -65,8 +65,8 @@ func TestPageCheckInAccountAPIAndDiagnostics(t *testing.T) {
 	_ = json.Unmarshal(loginResp.Body.Bytes(), &login)
 
 	info := doRequest(handler, http.MethodGet, "/api/v1/system/info", login.Token, nil)
-	if info.Code != http.StatusOK || !strings.Contains(info.Body.String(), `"agent_browser"`) || !strings.Contains(info.Body.String(), agentbrowser.EngineName) {
-		t.Fatalf("system info missing agent_browser diagnostic: %d %s", info.Code, info.Body.String())
+	if info.Code != http.StatusOK || !strings.Contains(info.Body.String(), `"browser_engine"`) || !strings.Contains(info.Body.String(), browser.EngineName) {
+		t.Fatalf("system info missing browser_engine diagnostic: %d %s", info.Code, info.Body.String())
 	}
 
 	for _, want := range []string{`"screenshots_enabled":true`, `"challenge_trace_retention_days":3`, `"challenge_trace_max_rows":42`} {
@@ -188,7 +188,7 @@ func TestPageCheckInAccountAPIAndDiagnostics(t *testing.T) {
 		ChallengeType: "browser_action",
 		Status:        "succeeded",
 		Metadata: map[string]any{
-			"engine":           agentbrowser.EngineName,
+			"engine":           browser.EngineName,
 			"evidence_level":   "dom_state",
 			"evidence_summary": "check-in button transitioned to disabled",
 		},
@@ -198,7 +198,7 @@ func TestPageCheckInAccountAPIAndDiagnostics(t *testing.T) {
 		t.Fatal(err)
 	}
 	traces := doRequest(handler, http.MethodGet, fmt.Sprintf("/api/v1/challenge-traces?account_id=%d", acc.ID), login.Token, nil)
-	if traces.Code != http.StatusOK || !strings.Contains(traces.Body.String(), `"dom_state"`) || !strings.Contains(traces.Body.String(), agentbrowser.EngineName) {
+	if traces.Code != http.StatusOK || !strings.Contains(traces.Body.String(), `"dom_state"`) || !strings.Contains(traces.Body.String(), browser.EngineName) {
 		t.Fatalf("challenge traces missing engine/evidence metadata: %d %s", traces.Code, traces.Body.String())
 	}
 

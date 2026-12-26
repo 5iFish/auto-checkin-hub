@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/browser"
-	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/llm"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
@@ -934,23 +933,23 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		snapshot, err := session.Snapshot(ctx)
 		snapDuration := time.Since(snapStart)
 		if err != nil {
-			if classified := classifyFatalAgentBrowserError(err); classified != nil {
+			if classified := classifyFatalBrowserEngineError(err); classified != nil {
 				log.Printf("solver snapshot_failed account=%d round=%d step=%d duration_ms=%d category=%s", a.AccountID, round, step, snapDuration.Milliseconds(), classified.Category)
-				extra := map[string]any{"engine": agentbrowser.EngineName, "error_category": classified.Category}
+				extra := map[string]any{"engine": browser.EngineName, "error_category": classified.Category}
 				if e := s.trace(ctx, request, a, round, step, "snapshot", "failed", "", start, nil, nil, extra); e != nil {
 					return Result{}, e
 				}
 				return Result{}, classified
 			}
 			log.Printf("solver snapshot_failed account=%d round=%d step=%d duration_ms=%d category=snapshot_error", a.AccountID, round, step, snapDuration.Milliseconds())
-			if e := s.trace(ctx, request, a, round, step, "snapshot", "failed", "", start, nil, nil, map[string]any{"engine": agentbrowser.EngineName}); e != nil {
+			if e := s.trace(ctx, request, a, round, step, "snapshot", "failed", "", start, nil, nil, map[string]any{"engine": browser.EngineName}); e != nil {
 				return Result{}, e
 			}
 			continue
 		}
 		engineName := snapshot.Engine
 		if engineName == "" {
-			engineName = agentbrowser.EngineName
+			engineName = browser.EngineName
 		}
 		if a.Goal.Kind == "browser_action" && !domAction && snapshot.DOMState != nil {
 			beforeDOM = snapshot.DOMState
@@ -1045,7 +1044,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		default:
 			err = session.Execute(ctx, decision)
 			if err != nil {
-				fatalExecErr = classifyFatalAgentBrowserError(err)
+				fatalExecErr = classifyFatalBrowserEngineError(err)
 			} else if a.Goal.Kind == "browser_action" {
 				// A coordinate click or activation key can cause a verifiable DOM
 				// transition, but cannot identify a check-in target on its own.
@@ -1062,9 +1061,9 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		if fatalExecErr != nil {
 			execErrCategory = fatalExecErr.Category
 		} else if err != nil {
-			var abErr *agentbrowser.Error
-			if errors.As(err, &abErr) && abErr.Category != "" {
-				execErrCategory = string(abErr.Category)
+			var engErr *browser.EngineError
+			if errors.As(err, &engErr) && engErr.Category != "" {
+				execErrCategory = string(engErr.Category)
 			} else if errors.Is(err, context.DeadlineExceeded) {
 				execErrCategory = "exec_timeout"
 			} else {
@@ -1201,7 +1200,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			}
 		}
 		if matched {
-			extra := evidenceTraceExtra(verified, agentbrowser.EngineName)
+			extra := evidenceTraceExtra(verified, browser.EngineName)
 			if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "verify", string(verified.Outcome), "", s.options.Now(), nil, nil, extra); err != nil {
 				return Result{}, err
 			}
@@ -1209,7 +1208,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 		}
 		if actionExecuted {
 			extra := map[string]any{
-				"engine":           agentbrowser.EngineName,
+				"engine":           browser.EngineName,
 				"outcome":          string(provider.CheckInOutcomeUnknown),
 				"evidence_level":   string(provider.EvidenceNone),
 				"evidence_summary": "step budget exhausted after action without verified network or DOM evidence",
@@ -1217,7 +1216,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "verify", "unknown", "", s.options.Now(), nil, nil, extra); err != nil {
 				return Result{}, err
 			}
-			return s.collectUnknown(ctx, session, request, a, verified, agentbrowser.EngineName)
+			return s.collectUnknown(ctx, session, request, a, verified, browser.EngineName)
 		}
 		// 步数用尽而交互验证仍未解除时，如实转人工确认，绝不伪造通过或继续消耗站点额度。
 		if challengeAware && verified.Challenge {
@@ -1257,7 +1256,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			return s.collectChallengeCleared(ctx, session, request, a, state)
 		}
 		if state.Completed {
-			extra := evidenceTraceExtra(state, agentbrowser.EngineName)
+			extra := evidenceTraceExtra(state, browser.EngineName)
 			if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "verify", "done", "", s.options.Now(), nil, nil, extra); err != nil {
 				return Result{}, err
 			}
@@ -1270,7 +1269,7 @@ func (s *Solver) round(ctx context.Context, request provider.ChallengeRequest, a
 			return Result{}, errors.New("安全挑战状态未能确认")
 		}
 	}
-	if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "budget", "exhausted", "", s.options.Now(), nil, nil, map[string]any{"engine": agentbrowser.EngineName}); err != nil {
+	if err := s.trace(ctx, request, a, round, s.options.MaxSteps, "budget", "exhausted", "", s.options.Now(), nil, nil, map[string]any{"engine": browser.EngineName}); err != nil {
 		return Result{}, err
 	}
 	// 视觉模型无法完成 WAF/Turnstile 交互时转人工确认，绝不伪造通过。
@@ -1353,13 +1352,13 @@ func validateAction(d llm.Decision, snapshot browser.Snapshot) error {
 		return err
 	}
 	if d.Action == llm.ActionClickRef || ((d.Action == llm.ActionFill || d.Action == llm.ActionType) && d.Ref != "") {
-		want, ok := agentbrowser.NormalizeRef(d.Ref)
+		want, ok := browser.NormalizeRef(d.Ref)
 		if !ok {
 			return errors.New("无效的 @eN 元素引用")
 		}
 		found := false
 		for _, ref := range snapshot.Refs {
-			if id, ok := agentbrowser.NormalizeRef(ref.ID); ok && id == want {
+			if id, ok := browser.NormalizeRef(ref.ID); ok && id == want {
 				found = true
 				break
 			}
@@ -1457,7 +1456,7 @@ func (s *Solver) collectChallengeCleared(ctx context.Context, session browser.Se
 	if state.URL != "" && !browser.AllowedURL(state.URL, a.AllowedOrigins) {
 		return Result{}, errors.New("页面跳转超出授权来源")
 	}
-	result, err := s.collectUnknown(ctx, session, request, a, state, agentbrowser.EngineName)
+	result, err := s.collectUnknown(ctx, session, request, a, state, browser.EngineName)
 	if err != nil {
 		return Result{}, err
 	}
@@ -1514,12 +1513,12 @@ func isCheckInAction(goalKind string, decision llm.Decision, snapshot browser.Sn
 	}
 	switch decision.Action {
 	case llm.ActionClickRef:
-		want, ok := agentbrowser.NormalizeRef(decision.Ref)
+		want, ok := browser.NormalizeRef(decision.Ref)
 		if !ok {
 			return false
 		}
 		for _, ref := range snapshot.Refs {
-			if id, ok := agentbrowser.NormalizeRef(ref.ID); ok && id == want {
+			if id, ok := browser.NormalizeRef(ref.ID); ok && id == want {
 				return !ref.Disabled && browser.IsCheckInControl(ref.Role, ref.Name)
 			}
 		}
@@ -1533,17 +1532,16 @@ func isCheckInAction(goalKind string, decision llm.Decision, snapshot browser.Sn
 	return false
 }
 
-func classifyFatalAgentBrowserError(err error) *ClassifiedError {
-	var abErr *agentbrowser.Error
-	if !errors.As(err, &abErr) || abErr == nil {
+func classifyFatalBrowserEngineError(err error) *ClassifiedError {
+	var engErr *browser.EngineError
+	if !errors.As(err, &engErr) || engErr == nil {
 		return nil
 	}
-	switch abErr.Category {
-	case agentbrowser.CategoryUnavailable,
-		agentbrowser.CategorySharedCDPUnsupported,
-		agentbrowser.CategoryTargetBindingFailed,
-		agentbrowser.CategoryOriginViolation:
-		return &ClassifiedError{Category: string(abErr.Category), Message: abErr.Message}
+	switch engErr.Category {
+	case browser.CategoryUnavailable,
+		browser.CategoryTargetBindingFailed,
+		browser.CategoryOriginViolation:
+		return &ClassifiedError{Category: string(engErr.Category), Message: engErr.Message}
 	default:
 		return nil
 	}
@@ -1561,7 +1559,7 @@ func classifyPageVerificationError(err error) error {
 	if errors.As(err, &audit) || (errors.As(err, &classified) && classified != nil) {
 		return err // Keep any joined audit error visible to the proxy loop.
 	}
-	if fatal := classifyFatalAgentBrowserError(err); fatal != nil {
+	if fatal := classifyFatalBrowserEngineError(err); fatal != nil {
 		return fatal
 	}
 	return nil
@@ -1652,7 +1650,7 @@ func (s *Solver) collect(ctx context.Context, session browser.Session, request p
 		}
 	}
 	result.Solution.ActionCompleted = a.Goal.Kind == "browser_action" && state.Completed
-	result.Solution.Engine = agentbrowser.EngineName
+	result.Solution.Engine = browser.EngineName
 	if a.Goal.Kind == "browser_action" {
 		outcome := state.Outcome
 		result.Solution.ActionOutcome = outcome
@@ -1680,11 +1678,11 @@ func (s *Solver) trace(ctx context.Context, request provider.ChallengeRequest, a
 	if decision != nil {
 		switch decision.Action {
 		case llm.ActionClickRef:
-			if ref, ok := agentbrowser.NormalizeRef(decision.Ref); ok {
+			if ref, ok := browser.NormalizeRef(decision.Ref); ok {
 				metadata["ref"] = ref
 			}
 		case llm.ActionFill, llm.ActionType:
-			if ref, ok := agentbrowser.NormalizeRef(decision.Ref); ok {
+			if ref, ok := browser.NormalizeRef(decision.Ref); ok {
 				metadata["ref"] = ref
 			}
 			if decision.MarkID > 0 {

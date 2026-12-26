@@ -308,7 +308,7 @@ async function runScenario(name, fetchHandler, options = {}) {
   const s1 = await runScenario("reload-running", async (path) => {
     if (path === "/api/v1/health") return { ok: true, status: 200, json: async () => ({ status: "ok" }) };
     if (path === "/api/v1/settings") return { ok: true, status: 200, json: async () => ({ checkin_at: "09:00", jitter_minutes: 10, timezone: "Asia/Shanghai" }) };
-    if (path === "/api/v1/system/info") return { ok: true, status: 200, json: async () => ({ version: "test", providers: ["sub2api"], browser: { status: "ok" }, agent_browser: { available: true, version: "0.45.0" } }) };
+    if (path === "/api/v1/system/info") return { ok: true, status: 200, json: async () => ({ version: "test", providers: ["sub2api"], browser: { status: "ok", engine: "go-rod-cdp", available: true }, browser_engine: { available: true, engine: "go-rod-cdp", status: "go-rod CDP · Chromium 已就绪" } }) };
     if (path === "/api/v1/proxies") return { ok: true, status: 200, json: async () => ({ proxies: [] }) };
     if (path.startsWith("/api/v1/usage/summary")) return { ok: true, status: 200, json: async () => ({ totals: {}, accounts: [], models: [], series: [] }) };
     if (path === "/api/v1/accounts") {
@@ -366,7 +366,7 @@ async function runScenario(name, fetchHandler, options = {}) {
   const s2 = await runScenario("run-all-and-timeout-backoff", (path, opts, env) => {
     if (path === "/api/v1/health") return Promise.resolve({ ok: true, status: 200, json: async () => ({ status: "ok" }) });
     if (path === "/api/v1/settings") return Promise.resolve({ ok: true, status: 200, json: async () => ({ checkin_at: "09:00", jitter_minutes: 10, timezone: "Asia/Shanghai" }) });
-    if (path === "/api/v1/system/info") return Promise.resolve({ ok: true, status: 200, json: async () => ({ version: "test", providers: ["newapi"], browser: { status: "ok" }, agent_browser: { available: true } }) });
+    if (path === "/api/v1/system/info") return Promise.resolve({ ok: true, status: 200, json: async () => ({ version: "test", providers: ["newapi"], browser: { status: "ok", engine: "go-rod-cdp", available: true }, browser_engine: { available: true, engine: "go-rod-cdp" } }) });
     if (path === "/api/v1/proxies") return Promise.resolve({ ok: true, status: 200, json: async () => ({ proxies: [] }) });
     if (path.startsWith("/api/v1/usage/summary")) return Promise.resolve({ ok: true, status: 200, json: async () => ({ totals: {}, accounts: [], models: [], series: [] }) });
     if (path === "/api/v1/checkin/run-all") {

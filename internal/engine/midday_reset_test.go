@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/browser"
-	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/engine"
 	"github.com/5iFish/auto-checkin-hub/internal/llm"
@@ -83,7 +82,7 @@ func (b *middayResetBrowser) Snapshot(context.Context) (browser.Snapshot, error)
 		return browser.Snapshot{
 			Image:    []byte("png"),
 			MIMEType: "image/png",
-			Engine:   agentbrowser.EngineName,
+			Engine:   browser.EngineName,
 			DOMState: &browser.DOMSnapshot{
 				URL:        b.site + "/custom/daily-checkin",
 				BodyText:   "每日签到\n本轮已签到\n下次重置 12:00",
@@ -95,11 +94,11 @@ func (b *middayResetBrowser) Snapshot(context.Context) (browser.Snapshot, error)
 	return browser.Snapshot{
 		Image:    []byte("png"),
 		MIMEType: "image/png",
-		Engine:   agentbrowser.EngineName,
+		Engine:   browser.EngineName,
 		Refs:     []llm.SnapshotRef{{ID: "e1", Role: "button", Name: "立即签到"}},
 		DOMState: &browser.DOMSnapshot{
 			URL:        b.site + "/custom/daily-checkin",
-			Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+			Refs:       []browser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
 			BodyText:   "每日签到\n点击下方按钮领取本轮额度\n下次重置 12:00",
 			Timezone:   "Asia/Shanghai",
 			CapturedAt: captured,

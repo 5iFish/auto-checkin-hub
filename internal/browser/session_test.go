@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/llm"
 	"github.com/go-rod/rod/lib/launcher"
 )
@@ -106,7 +105,7 @@ func TestRodLocalLoginOAuthAndActionGuards(t *testing.T) {
 	if !foundSession {
 		t.Fatal("缺少轮换 Cookie")
 	}
-	if _, err := agentbrowser.ResolveBinary(""); err == nil {
+	{
 		// The OAuth guard serves a synthetic response without interactive elements.
 		if err := session.Navigate(ctx, site.URL+"/search"); err != nil {
 			t.Fatal(err)

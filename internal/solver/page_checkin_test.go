@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/browser"
-	"github.com/5iFish/auto-checkin-hub/internal/browser/agentbrowser"
 	"github.com/5iFish/auto-checkin-hub/internal/llm"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 )
@@ -48,7 +47,7 @@ func (p *pageCheckInSession) Snapshot(ctx context.Context) (browser.Snapshot, er
 	return browser.Snapshot{
 		Image:          []byte("sanitized-png"),
 		MIMEType:       "image/png",
-		Engine:         agentbrowser.EngineName,
+		Engine:         browser.EngineName,
 		Refs:           refs,
 		UntrustedBlock: "<<<UNTRUSTED_PAGE_SNAPSHOT nonce=test>>>\n- button \"立即签到\" [ref=e1]\n<<<END_UNTRUSTED_PAGE_SNAPSHOT nonce=test>>>",
 		DOMState:       dom,
@@ -88,7 +87,7 @@ func TestPageCheckInMinimalConfigTier1NetworkSuccess(t *testing.T) {
 		fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console"}},
 		initialDOM: &browser.DOMSnapshot{
 			URL:      "https://site.test/console",
-			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+			Refs:     []browser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
 			BodyText: "控制台\n立即签到",
 		},
 		stateAfterExec: &browser.State{
@@ -114,7 +113,7 @@ func TestPageCheckInMinimalConfigTier1NetworkSuccess(t *testing.T) {
 		t.Fatalf("SolveDetailed failed: %v", err)
 	}
 	if !res.Solution.ActionCompleted || res.Solution.ActionOutcome != provider.CheckInOutcomeSucceeded ||
-		res.Solution.EvidenceLevel != provider.EvidenceNetwork || res.Solution.Engine != agentbrowser.EngineName {
+		res.Solution.EvidenceLevel != provider.EvidenceNetwork || res.Solution.Engine != browser.EngineName {
 		t.Fatalf("unexpected solution: %+v", res.Solution)
 	}
 	traces, err := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
@@ -123,7 +122,7 @@ func TestPageCheckInMinimalConfigTier1NetworkSuccess(t *testing.T) {
 	}
 	foundEvidence := false
 	for _, tr := range traces {
-		if tr.Metadata["engine"] == agentbrowser.EngineName && tr.Metadata["evidence_level"] == string(provider.EvidenceNetwork) {
+		if tr.Metadata["engine"] == browser.EngineName && tr.Metadata["evidence_level"] == string(provider.EvidenceNetwork) {
 			foundEvidence = true
 		}
 	}
@@ -137,7 +136,7 @@ func TestPageCheckInClickThenDoneWaitsForDelayedEvidence(t *testing.T) {
 	var observations atomic.Int32
 	sess := &pageCheckInSession{
 		fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console"}},
-		initialDOM:  &browser.DOMSnapshot{URL: "https://site.test/console", Refs: []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}}, BodyText: "控制台"},
+		initialDOM:  &browser.DOMSnapshot{URL: "https://site.test/console", Refs: []browser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}}, BodyText: "控制台"},
 	}
 	sess.afterDOM = sess.initialDOM
 	sess.observe = func(*fakeSession) browser.State {
@@ -170,13 +169,13 @@ func TestPageCheckInTier2DOMTransitionAndPreActionAlreadyCheckedIn(t *testing.T)
 			initialDOM: &browser.DOMSnapshot{
 				CapturedAt: time.Unix(100, 0),
 				URL:        "https://site.test/console",
-				Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到", Disabled: false}},
+				Refs:       []browser.Ref{{ID: "e1", Role: "button", Name: "立即签到", Disabled: false}},
 				BodyText:   "每日签到",
 			},
 			afterDOM: &browser.DOMSnapshot{
 				CapturedAt: time.Unix(101, 0),
 				URL:        "https://site.test/console",
-				Refs:       []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
+				Refs:       []browser.Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
 				BodyText:   "每日签到\n今日已签到",
 			},
 		}
@@ -199,7 +198,7 @@ func TestPageCheckInTier2DOMTransitionAndPreActionAlreadyCheckedIn(t *testing.T)
 			fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console"}},
 			initialDOM: &browser.DOMSnapshot{
 				URL:      "https://site.test/console",
-				Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
+				Refs:     []browser.Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
 				BodyText: "控制台\n今日已签到\n明日再来",
 			},
 		}
@@ -225,7 +224,7 @@ func TestPageCheckInFinalActionPreservesOriginServerError(t *testing.T) {
 		fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console"}},
 		initialDOM: &browser.DOMSnapshot{
 			URL:      "https://site.test/console",
-			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+			Refs:     []browser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
 			BodyText: "控制台",
 		},
 		stateAfterExec: &browser.State{URL: "https://site.test/console", DocumentStatus: 520},
@@ -262,7 +261,7 @@ func TestPageCheckInRejectsModelDoneWithoutLocalEvidence(t *testing.T) {
 			fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console"}},
 			initialDOM: &browser.DOMSnapshot{
 				URL:      "https://site.test/console",
-				Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+				Refs:     []browser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
 				BodyText: "点击立即签到领取奖励",
 			},
 		}
@@ -281,12 +280,12 @@ func TestPageCheckInRejectsModelDoneWithoutLocalEvidence(t *testing.T) {
 				fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console"}},
 				initialDOM: &browser.DOMSnapshot{
 					URL:      "https://site.test/console",
-					Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+					Refs:     []browser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
 					BodyText: "控制台",
 				},
 				afterDOM: &browser.DOMSnapshot{
 					URL:      "https://site.test/console",
-					Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+					Refs:     []browser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
 					BodyText: "控制台",
 				},
 			}
@@ -312,7 +311,7 @@ func TestPageCheckInRejectsModelDoneWithoutLocalEvidence(t *testing.T) {
 }
 
 func TestPageCheckInContinuesAfterFirstClickUntilConfirmationEvidence(t *testing.T) {
-	initial := &browser.DOMSnapshot{URL: "https://site.test/console", Refs: []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}}, BodyText: "控制台"}
+	initial := &browser.DOMSnapshot{URL: "https://site.test/console", Refs: []browser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}}, BodyText: "控制台"}
 	success := browser.State{URL: "https://site.test/console", Completed: true, Outcome: provider.CheckInOutcomeSucceeded, EvidenceLevel: provider.EvidenceNetwork, EvidenceSummary: "check-in response confirmed"}
 	sess := &pageCheckInSession{fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console", Ready: true, DocumentStatus: 200}}, initialDOM: initial, afterDOM: initial, execStates: []browser.State{{URL: "https://site.test/console"}, success}}
 	vision := &scriptedVision{fn: func(step int) (llm.Decision, string, error) {
@@ -330,7 +329,7 @@ func TestPageCheckInContinuesAfterFirstClickUntilConfirmationEvidence(t *testing
 
 func TestPageCheckInChallengeAfterClickIsTracedAtActualStep(t *testing.T) {
 	store, id := testStore(t)
-	initial := &browser.DOMSnapshot{URL: "https://site.test/console", Refs: []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}}, BodyText: "控制台"}
+	initial := &browser.DOMSnapshot{URL: "https://site.test/console", Refs: []browser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}}, BodyText: "控制台"}
 	sess := &pageCheckInSession{fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console", Ready: true, DocumentStatus: 200}}, initialDOM: initial, afterDOM: initial, stateAfterExec: &browser.State{URL: "https://site.test/console", Challenge: true, DocumentStatus: 200}}
 	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
 		return llm.Decision{Action: llm.ActionClickRef, Ref: "@e1"}, "deepseek", nil
@@ -361,14 +360,14 @@ func TestPageCheckInChallengeAfterClickIsTracedAtActualStep(t *testing.T) {
 	}
 }
 
-func TestPageCheckInFatalAgentBrowserErrorsFailClosedImmediately(t *testing.T) {
+func TestPageCheckInFatalBrowserEngineErrorsFailClosedImmediately(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		err  error
 		cat  string
 	}{
-		{"missing binary", agentbrowser.ErrUnavailable, string(agentbrowser.CategoryUnavailable)},
-		{"shared remote CDP", agentbrowser.ErrSharedCDPUnsupported, string(agentbrowser.CategorySharedCDPUnsupported)},
+		{"missing binary", browser.ErrEngineUnavailable, string(browser.CategoryUnavailable)},
+		{"origin violation", browser.ErrOriginViolation, string(browser.CategoryOriginViolation)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sess := &pageCheckInSession{
@@ -376,7 +375,7 @@ func TestPageCheckInFatalAgentBrowserErrorsFailClosedImmediately(t *testing.T) {
 				snapErr:     tc.err,
 			}
 			vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
-				t.Error("VLM must not run when agent-browser fails closed")
+				t.Error("VLM must not run when native browser engine fails closed")
 				return llm.Decision{Action: llm.ActionFailed}, "deepseek", nil
 			}}
 			s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return sess, nil }}, vision, nil, baseAccess(0, "browser_action"), func(o *Options) { o.MaxSteps = 5 })
@@ -396,7 +395,7 @@ func TestPageCheckInRelocatesAfterLocalLogin(t *testing.T) {
 		},
 		initialDOM: &browser.DOMSnapshot{
 			URL:      "https://site.test/checkin",
-			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
+			Refs:     []browser.Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
 			BodyText: "今日已签到",
 		},
 	}
@@ -427,7 +426,7 @@ func TestPageCheckInDismissClickDoesNotMarkActionExecuted(t *testing.T) {
 		fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console"}},
 		initialDOM: &browser.DOMSnapshot{
 			URL: "https://site.test/console",
-			Refs: []agentbrowser.Ref{
+			Refs: []browser.Ref{
 				{ID: "e1", Role: "button", Name: "关闭"},
 				{ID: "e2", Role: "button", Name: "立即签到"},
 			},
@@ -435,7 +434,7 @@ func TestPageCheckInDismissClickDoesNotMarkActionExecuted(t *testing.T) {
 		},
 		afterDOM: &browser.DOMSnapshot{
 			URL: "https://site.test/console",
-			Refs: []agentbrowser.Ref{
+			Refs: []browser.Ref{
 				{ID: "e2", Role: "button", Name: "立即签到"},
 			},
 			BodyText: "立即签到",
@@ -514,7 +513,7 @@ func TestPageCheckInSPADelayedRedirectHitsLocalLoginWithoutWastingVLM(t *testing
 		},
 		initialDOM: &browser.DOMSnapshot{
 			URL:      "https://site.test/dashboard",
-			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
+			Refs:     []browser.Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
 			BodyText: "控制台\n今日已签到",
 		},
 	}
@@ -571,7 +570,7 @@ func TestPageCheckInPostLoginWaitPreventsDuplicateLocalLoginSubmissions(t *testi
 		},
 		initialDOM: &browser.DOMSnapshot{
 			URL:      "https://site.test/dashboard",
-			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+			Refs:     []browser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
 			BodyText: "控制台\n立即签到",
 		},
 		stateAfterExec: &browser.State{
@@ -627,7 +626,7 @@ func TestPageCheckInSameOriginIframeAlreadyCheckedInSkipsVLM(t *testing.T) {
 		fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/custom/daily-checkin", Ready: true, DocumentStatus: 200}},
 		initialDOM: &browser.DOMSnapshot{
 			URL: "https://site.test/custom/daily-checkin",
-			Refs: []agentbrowser.Ref{
+			Refs: []browser.Ref{
 				{ID: "e14", Role: "link", Name: "每日签到"},
 				{ID: "e22", Role: "button", Name: "已领取，等待下次 12:00", Disabled: true},
 			},
@@ -663,7 +662,7 @@ func TestPageCheckInRepeatedModelDoneWithoutEvidenceFailsBounded(t *testing.T) {
 		fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console", Ready: true, DocumentStatus: 200}},
 		initialDOM: &browser.DOMSnapshot{
 			URL:      "https://site.test/console",
-			Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+			Refs:     []browser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
 			BodyText: "控制台\n点击下方按钮签到",
 		},
 	}
@@ -696,7 +695,7 @@ func TestPageCheckInUnverifiedDoneCounterResetsOnReloadAndLoginRelocation(t *tes
 			fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/console", Ready: true, DocumentStatus: 200}},
 			initialDOM: &browser.DOMSnapshot{
 				URL:      "https://site.test/console",
-				Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+				Refs:     []browser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
 				BodyText: "控制台\n点击下方按钮签到",
 			},
 		}
@@ -736,7 +735,7 @@ func TestPageCheckInUnverifiedDoneCounterResetsOnReloadAndLoginRelocation(t *tes
 			fakeSession: &fakeSession{state: browser.State{URL: "https://site.test/checkin", Ready: true, DocumentStatus: 200}},
 			initialDOM: &browser.DOMSnapshot{
 				URL:      "https://site.test/checkin",
-				Refs:     []agentbrowser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
+				Refs:     []browser.Ref{{ID: "e1", Role: "button", Name: "立即签到"}},
 				BodyText: "控制台\n点击下方按钮签到",
 			},
 		}

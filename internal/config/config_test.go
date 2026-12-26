@@ -101,14 +101,14 @@ evidence:
 	}
 	cfg := load()
 	b := cfg.Browser
-	if b.Binary != "/local/browser" || b.AgentBrowserBin != "/local/agent" || !b.Headful || b.Stealth {
+	if b.Binary != "/local/browser" || b.DeprecatedAgentBrowserBin != "" || !b.Headful || b.Stealth {
 		t.Fatalf("unexpected YAML browser settings: %+v", b)
 	}
 	if cfg.Solver != (SolverConfig{Timeout: 4 * time.Minute, VLMTimeout: time.Minute, VLMMaxTokens: 4096}) || cfg.Evidence != (EvidenceConfig{SaveScreenshots: true, ChallengeTraceRetentionDays: 3, ChallengeTraceMaxRows: 50}) {
 		t.Fatalf("unexpected YAML limits: %+v %+v", cfg.Solver, cfg.Evidence)
 	}
 
-	// Legacy alias env vars remain supported for backward compatibility, with strict bool/duration parsing.
+	// Legacy alias env vars remain supported (and deprecated agent-browser envs warn and are ignored without failing startup).
 	env = map[string]string{
 		"ACH_BROWSER_BIN": "/env/chrome", "ACH_AGENT_BROWSER_BIN": "legacy-agent",
 		"ACH_BROWSER_HEADFUL": "off", "ACH_BROWSER_STEALTH": "1",
@@ -117,7 +117,7 @@ evidence:
 	}
 	cfg = load()
 	b = cfg.Browser
-	if b.Binary != "/env/chrome" || b.AgentBrowserBin != "legacy-agent" || b.Headful || !b.Stealth {
+	if b.Binary != "/env/chrome" || b.DeprecatedAgentBrowserBin != "" || b.Headful || !b.Stealth {
 		t.Fatalf("legacy alias browser overrides: %+v", b)
 	}
 	if cfg.Solver != (SolverConfig{Timeout: 6 * time.Minute, VLMTimeout: 110 * time.Second, VLMMaxTokens: 3072}) || cfg.Evidence != (EvidenceConfig{SaveScreenshots: true, ChallengeTraceRetentionDays: 14, ChallengeTraceMaxRows: 500}) {
@@ -136,7 +136,7 @@ evidence:
 		"ACH_BROWSER_SAVE_SCREENSHOTS":  "true",
 	}
 	cfg = load()
-	if cfg.Browser.AgentBrowserBin != "canonical-agent" || cfg.Solver.VLMTimeout != 45*time.Second || cfg.Solver.VLMMaxTokens != 4096 || cfg.Evidence.SaveScreenshots {
+	if cfg.Browser.DeprecatedAgentBrowserBin != "" || cfg.Solver.VLMTimeout != 45*time.Second || cfg.Solver.VLMMaxTokens != 4096 || cfg.Evidence.SaveScreenshots {
 		t.Fatalf("canonical env vars did not override legacy aliases: browser=%+v solver=%+v evidence=%+v", cfg.Browser, cfg.Solver, cfg.Evidence)
 	}
 }

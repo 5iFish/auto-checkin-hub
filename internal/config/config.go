@@ -45,8 +45,10 @@ type ScheduleConfig struct {
 }
 
 type BrowserConfig struct {
-	Binary          string `yaml:"bin"`
-	AgentBrowserBin string `yaml:"agent_browser_bin"`
+	Binary string `yaml:"bin"`
+	// Deprecated and ignored: native go-rod CDP replaced external agent-browser CLI.
+	// Kept only so existing YAML files do not fail KnownFields decoding.
+	DeprecatedAgentBrowserBin string `yaml:"agent_browser_bin,omitempty"`
 	// Deprecated and rejected when non-empty: remote shared CDP is no longer supported.
 	CDPURL  string `yaml:"cdp_url,omitempty"`
 	Headful bool   `yaml:"headful"`
@@ -104,6 +106,10 @@ func LoadWithEnvironment(path string, lookup func(string) (string, bool)) (Confi
 				return Config{}, fmt.Errorf("decode config: %w", err)
 			}
 		}
+	}
+	if strings.TrimSpace(cfg.Browser.DeprecatedAgentBrowserBin) != "" {
+		log.Printf("config deprecation warning: browser.agent_browser_bin is deprecated and ignored; native go-rod CDP engine is always used")
+		cfg.Browser.DeprecatedAgentBrowserBin = ""
 	}
 	if len(cfg.Browser.PersistentAccountIDs) > 0 || len(cfg.PersistentBrowserAccountIDs) > 0 {
 		log.Printf("config deprecation warning: browser.persistent_account_ids / persistent_browser_account_ids is deprecated and ignored; resident browser sessions are promoted automatically when blocked")
@@ -184,10 +190,10 @@ func (c *Config) applyEnvironment(lookup func(string) (string, bool)) error {
 	if value, ok := lookup("ACH_BROWSER_CDP_URL"); ok {
 		c.Browser.CDPURL = value
 	}
-	if value, _, ok := lookupEnvWithAlias(lookup, "ACH_BROWSER_AGENT_BIN", "ACH_AGENT_BROWSER_BIN"); ok {
-		c.Browser.AgentBrowserBin = value
-	} else if _, hasCanonical := lookup("ACH_BROWSER_AGENT_BIN"); hasCanonical {
-		c.Browser.AgentBrowserBin = ""
+	for _, key := range []string{"ACH_BROWSER_AGENT_BIN", "ACH_AGENT_BROWSER_BIN"} {
+		if value, ok := lookup(key); ok && strings.TrimSpace(value) != "" {
+			log.Printf("config deprecation warning: %s is deprecated and ignored; native go-rod CDP engine is always used", key)
+		}
 	}
 	if value, ok := lookup("ACH_BROWSER_PERSISTENT_ACCOUNT_IDS"); ok && strings.TrimSpace(value) != "" {
 		log.Printf("config deprecation warning: ACH_BROWSER_PERSISTENT_ACCOUNT_IDS is deprecated and ignored; resident browser sessions are promoted automatically when blocked")
