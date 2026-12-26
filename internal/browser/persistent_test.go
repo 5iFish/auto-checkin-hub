@@ -137,7 +137,7 @@ func TestDeadPersistentSessionIsRebuilt(t *testing.T) {
 	underlying := &retainedTestSession{}
 	manager.persistent[path] = &persistentSession{session: underlying, options: options, accountID: 8}
 	rebuilt := &retainedTestSession{alive: true}
-	manager.openPersistent = func(context.Context, OpenOptions) (Session, error) { return rebuilt, nil }
+	manager.openSession = func(context.Context, OpenOptions) (Session, error) { return rebuilt, nil }
 	lease, err := manager.Open(context.Background(), options)
 	if err != nil {
 		t.Fatal(err)
@@ -213,7 +213,7 @@ func TestPersistedAutoResidentMarkerEnablesRestartProfileReuse(t *testing.T) {
 	manager := NewManager(Config{DataDir: t.TempDir(), AutoResidentAccountIDs: []int64{42}})
 	options := OpenOptions{AccountID: 42, ProfileKey: "account:42", AllowedOrigins: []string{"https://site.test"}}
 	underlying := &retainedTestSession{alive: true}
-	manager.openPersistent = func(context.Context, OpenOptions) (Session, error) { return underlying, nil }
+	manager.openSession = func(context.Context, OpenOptions) (Session, error) { return underlying, nil }
 	lease, err := manager.Open(context.Background(), options)
 	if err != nil {
 		t.Fatal(err)
@@ -236,7 +236,7 @@ func TestResidentStateIsRestoredAfterManagerRestart(t *testing.T) {
 		return stored, nil
 	}})
 	rebuilt := &retainedTestSession{alive: true}
-	manager.openPersistent = func(context.Context, OpenOptions) (Session, error) { return rebuilt, nil }
+	manager.openSession = func(context.Context, OpenOptions) (Session, error) { return rebuilt, nil }
 	lease, err := manager.Open(context.Background(), OpenOptions{AccountID: 77, ProfileKey: "account:77", AllowedOrigins: []string{"https://site.test"}})
 	if err != nil {
 		t.Fatal(err)
@@ -295,7 +295,7 @@ func TestResidentBrowserLimitEvictsLeastRecentlyUsedIdleSession(t *testing.T) {
 	second := &retainedTestSession{alive: true}
 	opened := []*retainedTestSession{first, second}
 	next := 0
-	manager.openPersistent = func(context.Context, OpenOptions) (Session, error) {
+	manager.openSession = func(context.Context, OpenOptions) (Session, error) {
 		if next >= len(opened) {
 			return nil, errors.New("unexpected persistent browser open")
 		}
@@ -365,7 +365,7 @@ func TestResidentBrowserEvictsLeastRecentlyUsedIdleEntry(t *testing.T) {
 		manager.persistent[path] = &persistentSession{session: session, options: options, profilePath: path, accountID: item.id, lastUsed: now.Add(-item.age)}
 	}
 	newest := &retainedTestSession{alive: true}
-	manager.openPersistent = func(context.Context, OpenOptions) (Session, error) { return newest, nil }
+	manager.openSession = func(context.Context, OpenOptions) (Session, error) { return newest, nil }
 	newestOptions := persistentTestOptions(4)
 	newestPath, err := ProfilePath(manager.config.DataDir, newestOptions.ProfileKey)
 	if err != nil {
@@ -402,7 +402,7 @@ func TestResidentBrowserLimitDoesNotEvictActiveSession(t *testing.T) {
 	active := &retainedTestSession{alive: true}
 	manager.persistent[activePath] = &persistentSession{session: active, options: activeOptions, profilePath: activePath, accountID: 8, leased: true, lastUsed: time.Now().Add(-time.Hour)}
 	opened := false
-	manager.openPersistent = func(context.Context, OpenOptions) (Session, error) {
+	manager.openSession = func(context.Context, OpenOptions) (Session, error) {
 		opened = true
 		return &retainedTestSession{alive: true}, nil
 	}
@@ -440,7 +440,7 @@ func TestEvictedResidentStateIsSavedAndRestoredOnReopen(t *testing.T) {
 		8:  {first, reopened},
 		10: {second},
 	}
-	manager.openPersistent = func(_ context.Context, options OpenOptions) (Session, error) {
+	manager.openSession = func(_ context.Context, options OpenOptions) (Session, error) {
 		queue := queues[options.AccountID]
 		if len(queue) == 0 {
 			return nil, fmt.Errorf("no test session for account %d", options.AccountID)
@@ -511,7 +511,7 @@ func TestResidentOpenFailureReleasesReservedSlot(t *testing.T) {
 				},
 			})
 			first := &retainedTestSession{alive: true}
-			manager.openPersistent = func(context.Context, OpenOptions) (Session, error) { return first, nil }
+			manager.openSession = func(context.Context, OpenOptions) (Session, error) { return first, nil }
 			firstLease, err := manager.Open(context.Background(), persistentTestOptions(8))
 			if err != nil {
 				t.Fatal(err)
@@ -523,7 +523,7 @@ func TestResidentOpenFailureReleasesReservedSlot(t *testing.T) {
 			if tc.restoreErr != nil {
 				loadState = []byte("saved-state")
 			}
-			manager.openPersistent = func(context.Context, OpenOptions) (Session, error) {
+			manager.openSession = func(context.Context, OpenOptions) (Session, error) {
 				if tc.openErr != nil {
 					return nil, tc.openErr
 				}
@@ -546,7 +546,7 @@ func TestResidentOpenFailureReleasesReservedSlot(t *testing.T) {
 			}
 			manager.config.LoadResidentState = nil
 			retry := &retainedTestSession{alive: true}
-			manager.openPersistent = func(context.Context, OpenOptions) (Session, error) { return retry, nil }
+			manager.openSession = func(context.Context, OpenOptions) (Session, error) { return retry, nil }
 			retryLease, err := manager.Open(context.Background(), persistentTestOptions(10))
 			if err != nil {
 				t.Fatalf("resident slot stayed unavailable after failure: %v", err)
@@ -592,128 +592,152 @@ func TestOpenRetiresStaleResidentWhenCapacityIsBusy(t *testing.T) {
 	}
 }
 
-func TestAdoptResidentProfilePreservesLoginData(t *testing.T) {
-	dataDir := t.TempDir()
-	owned, err := newSharedPoolProfile(dataDir)
+func TestSingleLifecycleNormalSessionRestoresSavesAndClosesBeforeReleasingSlot(t *testing.T) {
+	saved := map[int64][]byte{}
+	saved[51] = []byte(`{"cookies":[{"name":"cf","value":"initial","domain":"one.test","path":"/"}]}`)
+	manager := NewManager(Config{
+		DataDir: t.TempDir(),
+		LoadResidentState: func(accountID int64) ([]byte, error) {
+			return append([]byte(nil), saved[accountID]...), nil
+		},
+		SaveResidentState: func(accountID int64, state []byte) error {
+			saved[accountID] = append([]byte(nil), state...)
+			return nil
+		},
+	})
+	first := &retainedTestSession{alive: true, captured: []byte(`{"cookies":[{"name":"cf","value":"updated-51","domain":"one.test","path":"/"}]}`)}
+	second := &retainedTestSession{alive: true, captured: []byte(`{"cookies":[{"name":"cf","value":"updated-52","domain":"two.test","path":"/"}]}`)}
+	queues := map[int64]*retainedTestSession{51: first, 52: second}
+	manager.openSession = func(_ context.Context, options OpenOptions) (Session, error) {
+		return queues[options.AccountID], nil
+	}
+
+	s1, err := manager.Open(context.Background(), OpenOptions{AccountID: 51, ProfileKey: "account:51", AllowedOrigins: []string{"https://one.test"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	canonical, err := ProfilePath(dataDir, "account:71")
+	if string(first.restored) != `{"cookies":[{"name":"cf","value":"initial","domain":"one.test","path":"/"}]}` {
+		t.Fatalf("normal session did not restore saved runtime_state: %q", first.restored)
+	}
+	// Global max 1 live Chromium: a second normal account cannot open while account 51 is active.
+	if _, err := manager.Open(context.Background(), OpenOptions{AccountID: 52, ProfileKey: "account:52", AllowedOrigins: []string{"https://two.test"}}); err == nil {
+		t.Fatal("second concurrent normal browser was allowed while max live Chromium is 1")
+	}
+	if err := s1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !first.closed {
+		t.Fatal("normal session did not close Chromium on Close()")
+	}
+	if string(saved[51]) != `{"cookies":[{"name":"cf","value":"updated-51","domain":"one.test","path":"/"}]}` {
+		t.Fatalf("normal session did not persist latest runtime_state on Close(): %q", saved[51])
+	}
+	if manager.PersistentConfigured(51) {
+		t.Fatal("non-blocked normal session should not be marked resident")
+	}
+
+	// Once account 51 closed and released the global slot, account 52 opens cleanly.
+	s2, err := manager.Open(context.Background(), OpenOptions{AccountID: 52, ProfileKey: "account:52", AllowedOrigins: []string{"https://two.test"}})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("account 52 failed to open after account 51 closed: %v", err)
 	}
-	if err := prepareProfileDirectory(canonical); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(canonical, "old-profile"), []byte("stale"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(owned, "Default"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(owned, "Default", "Cookies"), []byte("login-state"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := adoptResidentProfile(owned, canonical); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(owned); !os.IsNotExist(err) {
-		t.Fatalf("owned profile still exists after adoption: %v", err)
-	}
-	got, err := os.ReadFile(filepath.Join(canonical, "Default", "Cookies"))
-	if err != nil || string(got) != "login-state" {
-		t.Fatalf("adopted profile lost login data: %q err=%v", got, err)
-	}
-	if _, err := os.Stat(filepath.Join(canonical, "old-profile")); !os.IsNotExist(err) {
-		t.Fatalf("stale canonical profile was not replaced: %v", err)
-	}
-	if _, err := os.Stat(canonical + ".replaced"); !os.IsNotExist(err) {
-		t.Fatalf("profile replacement backup was left behind: %v", err)
+	if err := s2.Close(); err != nil || !second.closed {
+		t.Fatalf("account 52 did not close cleanly: err=%v closed=%t", err, second.closed)
 	}
 }
 
-func TestSharedPoolReusesProcessIsolatesProxyAndClosesWhenIdle(t *testing.T) {
-	manager := NewManager(Config{DataDir: t.TempDir()})
-	starts, stops := 0, 0
-	var received []OpenOptions
-	manager.poolFactory = func() (*sharedBrowserPool, error) {
-		starts++
-		return &sharedBrowserPool{sessions: map[Session]bool{}, stop: func() { stops++ }}, nil
+func TestSingleLifecycleNormalSessionEvictsIdleResidentAndPromotesInPlace(t *testing.T) {
+	saved := map[int64][]byte{}
+	persisted := map[int64]bool{}
+	manager := NewManager(Config{
+		DataDir:                t.TempDir(),
+		AutoResidentAccountIDs: []int64{61},
+		PersistResident: func(accountID int64, enabled bool) error {
+			persisted[accountID] = enabled
+			return nil
+		},
+		SaveResidentState: func(accountID int64, state []byte) error {
+			saved[accountID] = append([]byte(nil), state...)
+			return nil
+		},
+		LoadResidentState: func(accountID int64) ([]byte, error) {
+			return append([]byte(nil), saved[accountID]...), nil
+		},
+	})
+	resident61 := &retainedTestSession{alive: true, captured: []byte(`{"cookies":[{"name":"r61","value":"v61","domain":"site.test","path":"/"}]}`)}
+	normal62 := &retainedTestSession{alive: true, captured: []byte(`{"cookies":[{"name":"n62","value":"v62","domain":"site.test","path":"/"}]}`)}
+	reopened61 := &retainedTestSession{alive: true}
+	queues := map[int64][]*retainedTestSession{
+		61: {resident61, reopened61},
+		62: {normal62},
 	}
-	manager.poolOpen = func(_ context.Context, options OpenOptions, _ *sharedBrowserPool) (Session, error) {
-		received = append(received, options)
-		return &retainedTestSession{alive: true}, nil
+	manager.openSession = func(_ context.Context, options OpenOptions) (Session, error) {
+		q := queues[options.AccountID]
+		if len(q) == 0 {
+			return nil, fmt.Errorf("unexpected open for account %d", options.AccountID)
+		}
+		queues[options.AccountID] = q[1:]
+		return q[0], nil
 	}
-	first, err := manager.Open(context.Background(), OpenOptions{AccountID: 51, ProfileKey: "account:51", AllowedOrigins: []string{"https://one.test"}})
+
+	// Open and release resident account 61 (remains live & idle).
+	lease61, err := manager.Open(context.Background(), persistentTestOptions(61))
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := manager.Open(context.Background(), OpenOptions{AccountID: 52, ProfileKey: "account:52", Proxy: &Proxy{URL: "http://proxy.test:8123"}, AllowedOrigins: []string{"https://two.test"}})
+	if err := lease61.Close(); err != nil || resident61.closed {
+		t.Fatalf("resident 61 did not stay alive after lease close: err=%v closed=%t", err, resident61.closed)
+	}
+
+	// Normal account 62 needs Chromium: idle resident 61 is saved + evicted first.
+	lease62, err := manager.Open(context.Background(), persistentTestOptions(62))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if starts != 1 || len(received) != 2 || received[0].Proxy != nil || received[1].Proxy == nil || received[1].Proxy.URL != "http://proxy.test:8123" {
-		t.Fatalf("pool or context proxy bindings are wrong: starts=%d options=%+v", starts, received)
+	if !resident61.closed || string(saved[61]) == "" {
+		t.Fatalf("idle resident 61 was not saved and evicted for normal account 62: closed=%t saved=%q", resident61.closed, saved[61])
 	}
-	if err := first.Close(); err != nil || stops != 0 {
-		t.Fatalf("pool closed while another job owned a context: err=%v stops=%d", err, stops)
+
+	// Account 62 hits a challenge and promotes in-place (exact same session, zero transfer).
+	if err := lease62.(interface{ PromoteResident(State) error }).PromoteResident(State{Challenge: true}); err != nil {
+		t.Fatal(err)
 	}
-	if err := second.Close(); err != nil || stops != 1 {
-		t.Fatalf("idle shared pool was not closed: err=%v stops=%d", err, stops)
+	if !persisted[62] || !manager.PersistentConfigured(62) {
+		t.Fatal("in-place promotion did not persist resident marker for account 62")
 	}
-	if manager.PersistentConfigured(51) || manager.PersistentConfigured(52) {
-		t.Fatal("ordinary non-blocked sessions were promoted")
+	if err := lease62.Close(); err != nil || normal62.closed {
+		t.Fatalf("promoted session 62 must stay alive after Close(): err=%v closed=%t", err, normal62.closed)
 	}
+
+	// Reopening resident 61 evicts idle resident 62 (saving 62) and restores saved state for 61.
+	lease61Again, err := manager.Open(context.Background(), persistentTestOptions(61))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !normal62.closed || string(saved[62]) == "" {
+		t.Fatalf("promoted resident 62 was not saved and evicted: closed=%t saved=%q", normal62.closed, saved[62])
+	}
+	if string(reopened61.restored) != string(saved[61]) {
+		t.Fatalf("reopened resident 61 did not restore evicted state: got %q want %q", reopened61.restored, saved[61])
+	}
+	_ = lease61Again.Close()
 }
 
-func TestBlockedSharedSessionPinsProcessAndLeavesFreshPoolForOrdinaryJobs(t *testing.T) {
-	manager := NewManager(Config{DataDir: t.TempDir()})
-	starts, stops := 0, 0
-	manager.poolFactory = func() (*sharedBrowserPool, error) {
-		starts++
-		return &sharedBrowserPool{sessions: map[Session]bool{}, stop: func() { stops++ }}, nil
+func TestDecodeResidentCookiesFiltersExpired(t *testing.T) {
+	future := time.Now().Add(time.Hour).Unix()
+	past := time.Now().Add(-time.Hour).Unix()
+	raw := []byte(fmt.Sprintf(`{"cookies":[
+		{"name":"cf_clearance","value":"valid","domain":".site.test","path":"/","secure":true,"httpOnly":true,"expires":%d},
+		{"name":"session","value":"sessval","domain":"site.test","session":true},
+		{"name":"old","value":"expired","domain":"site.test","path":"/","expires":%d}
+	]}`, future, past))
+	cookies := DecodeResidentCookies(raw)
+	if len(cookies) != 2 {
+		t.Fatalf("expected 2 non-expired cookies, got %+v", cookies)
 	}
-	manager.poolOpen = func(_ context.Context, _ OpenOptions, _ *sharedBrowserPool) (Session, error) {
-		return &retainedTestSession{alive: true}, nil
+	if cookies[0].Name != "cf_clearance" || cookies[1].Name != "session" || cookies[1].Path != "/" {
+		t.Fatalf("unexpected decoded cookies: %+v", cookies)
 	}
-	options := OpenOptions{AccountID: 61, ProfileKey: "account:61", AllowedOrigins: []string{"https://site.test"}}
-	blocked, err := manager.Open(context.Background(), options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	other, err := manager.Open(context.Background(), OpenOptions{AccountID: 62, ProfileKey: "account:62", AllowedOrigins: []string{"https://other.test"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	blockedUnderlying := blocked.(*managedSession).Session.(*retainedTestSession)
-	otherUnderlying := other.(*managedSession).Session.(*retainedTestSession)
-	if err := blocked.(interface{ PromoteResident(State) error }).PromoteResident(State{Challenge: true}); err != nil {
-		t.Fatal(err)
-	}
-	if blockedUnderlying.closed || !otherUnderlying.closed || stops != 0 {
-		t.Fatalf("pin did not preserve only the blocked session: blocked_closed=%t other_closed=%t stopped=%d", blockedUnderlying.closed, otherUnderlying.closed, stops)
-	}
-	if err := blocked.Close(); err != nil || blockedUnderlying.closed {
-		t.Fatalf("job release closed the pinned session: err=%v closed=%t", err, blockedUnderlying.closed)
-	}
-	ordinary, err := manager.Open(context.Background(), OpenOptions{AccountID: 63, ProfileKey: "account:63", AllowedOrigins: []string{"https://next.test"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if starts != 2 || ordinary.(*managedSession).pool == nil || ordinary.(*managedSession).pool == blocked.(*managedSession).pool {
-		t.Fatal("ordinary job did not receive a fresh shared pool after pinning")
-	}
-	if err := ordinary.Close(); err != nil || stops != 1 {
-		t.Fatalf("fresh shared pool did not close when idle: err=%v stops=%d", err, stops)
-	}
-	resident, err := manager.Open(context.Background(), options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resident.(*persistentLease).Session != blockedUnderlying {
-		t.Fatal("resident account did not reuse its pinned session")
-	}
-	_ = resident.Close()
 }
 
 func TestTakeoverInputRejectsOutOfBoundsEvents(t *testing.T) {

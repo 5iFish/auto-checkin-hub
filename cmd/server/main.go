@@ -141,12 +141,13 @@ func run(configPath string) error {
 					return
 				}
 				rt.ResidentState = append(json.RawMessage(nil), state...)
+				if cookies := browser.DecodeResidentCookies(state); len(cookies) > 0 {
+					rt.BrowserCookies = cookies
+				}
 			})
 		},
 		ClearResidentState: func(accountID int64) error {
-			return store.UpdateAccountRuntimeState(context.Background(), accountID, func(rt *storage.AccountRuntimeState) {
-				rt.ResidentState = nil
-			})
+			return store.ClearAccountBrowserRuntimeState(context.Background(), accountID)
 		},
 	})
 	defer func() {

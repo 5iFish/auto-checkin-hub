@@ -5,7 +5,9 @@ import (
 	"errors"
 	"net/url"
 	"strings"
+	"time"
 
+	"github.com/5iFish/auto-checkin-hub/internal/provider"
 	"github.com/go-rod/rod/lib/proto"
 )
 
@@ -152,4 +154,57 @@ func sensitiveStorageKey(key string) bool {
 		}
 	}
 	return false
+}
+
+// DecodeResidentCookies extracts non-expired ChallengeCookies from a serialized
+// resident browser state snapshot so persistence hooks can synchronize
+// AccountRuntimeState.BrowserCookies alongside ResidentState.
+func DecodeResidentCookies(encoded []byte) []provider.ChallengeCookie {
+	if len(encoded) == 0 {
+		return nil
+	}
+	var state residentBrowserState
+	if err := json.Unmarshal(encoded, &state); err != nil || len(state.Cookies) == 0 {
+		return nil
+	}
+	now := time.Now()
+	out := make([]provider.ChallengeCookie, 0, len(state.Cookies))
+	for _, c := range state.Cookies {
+		if c == nil || c.Name == "" || c.Domain == "" {
+			continue
+		}
+		var expires time.Time
+		if !c.Session && c.Expires > 0 {
+			expires = time.Unix(int64(c.Expires), 0).UTC()
+			if !expires.After(now) {
+				continue
+			}
+		}
+		path := c.Path
+		if path == "" {
+			path = "/"
+		}
+		candidate := Cookie{
+			Name:     c.Name,
+			Value:    c.Value,
+			Domain:   c.Domain,
+			Path:     path,
+			Secure:   c.Secure,
+			HTTPOnly: c.HTTPOnly,
+			Expires:  expires,
+		}
+		if ShouldSkipSavedCookie(candidate) {
+			continue
+		}
+		out = append(out, provider.ChallengeCookie{
+			Name:     c.Name,
+			Value:    c.Value,
+			Domain:   c.Domain,
+			Path:     path,
+			Secure:   c.Secure,
+			HTTPOnly: c.HTTPOnly,
+			Expires:  expires,
+		})
+	}
+	return out
 }

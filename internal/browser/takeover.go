@@ -239,11 +239,11 @@ func (t *persistentTakeover) LoginCleared(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	if t.manager.config.SaveResidentState != nil {
-		state, captureErr := t.session.CaptureResidentState()
+		captured, captureErr := t.session.CaptureResidentState()
 		if captureErr != nil {
 			return false, captureErr
 		}
-		if saveErr := t.manager.config.SaveResidentState(t.entry.accountID, state); saveErr != nil {
+		if saveErr := t.manager.config.SaveResidentState(t.entry.accountID, captured); saveErr != nil {
 			return false, saveErr
 		}
 	}

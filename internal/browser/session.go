@@ -2,8 +2,6 @@ package browser
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,819 +24,7 @@ import (
 	"github.com/go-rod/rod/lib/proto"
 )
 
-const defaultNavigateTimeout = 30 * time.Second
-
-const maxResidentBrowsers = 1
-
-type Config struct {
-	DataDir string
-	Binary  string
-	Headful bool
-	// Stealth 控制是否移除 Chromium 的 enable-automation 默认标记，并关闭
-	// AutomationControlled Blink feature；不改写浏览器原生 UA 或页面指纹。
-	Stealth bool
-	// NavigateTimeout 控制页面导航与 WaitLoad 的单次子超时；默认 30s。
-	NavigateTimeout        time.Duration
-	AutoResidentAccountIDs []int64
-	PersistResident        func(int64, bool) error
-	LoadResidentState      func(int64) ([]byte, error)
-	SaveResidentState      func(int64, []byte) error
-	ClearResidentState     func(int64) error
-}
-
-type Manager struct {
-	config          Config
-	mu              sync.Mutex
-	active          map[string]bool
-	persistent      map[string]*persistentSession
-	openPersistent  func(context.Context, OpenOptions) (Session, error)
-	autoResidents   map[int64]bool
-	sharedPool      *sharedBrowserPool
-	poolFactory     func() (*sharedBrowserPool, error)
-	poolOpen        func(context.Context, OpenOptions, *sharedBrowserPool) (Session, error)
-	residentPending int
-	maxResidents    int
-}
-
-type sharedBrowserPool struct {
-	launcher    *launcher.Launcher
-	endpoint    string
-	profilePath string
-	profileMu   sync.Mutex
-	sessions    map[Session]bool
-	starting    int
-	closing     bool
-	stop        func()
-}
-
-type persistentSession struct {
-	session          Session
-	leased           bool
-	options          OpenOptions
-	proxyFingerprint string
-	accountID        int64
-	loginRequired    bool
-	challenge        bool
-	observed         bool
-	lastUsed         time.Time
-	profilePath      string
-}
-
-func NewManager(config Config) *Manager {
-	manager := &Manager{
-		config:        config,
-		active:        map[string]bool{},
-		persistent:    map[string]*persistentSession{},
-		autoResidents: map[int64]bool{},
-		maxResidents:  maxResidentBrowsers,
-	}
-	for _, id := range config.AutoResidentAccountIDs {
-		manager.autoResidents[id] = true
-	}
-	manager.openPersistent = manager.openFresh
-	manager.poolFactory = manager.startSharedPool
-	manager.poolOpen = func(ctx context.Context, options OpenOptions, pool *sharedBrowserPool) (Session, error) {
-		opened, err := manager.openFreshEndpoint(ctx, options, pool.endpoint, true)
-		if err != nil {
-			return nil, err
-		}
-		session, ok := opened.(*rodSession)
-		if !ok {
-			_ = opened.Close()
-			return nil, errors.New("shared browser returned an unsupported session")
-		}
-		session.pool = pool
-		return session, nil
-	}
-	return manager
-}
-
-// ProfilePath 只使用哈希目录名，拒绝空身份，避免路径穿越及明文身份泄露。
-func ProfilePath(dataDir, key string) (string, error) {
-	if dataDir == "" || strings.TrimSpace(key) == "" {
-		return "", errors.New("浏览器数据目录与 Profile 身份不能为空")
-	}
-	digest := sha256.Sum256([]byte(key))
-	return filepath.Join(dataDir, "profiles", hex.EncodeToString(digest[:16])), nil
-}
-
-func prepareProfileDirectory(path string) error {
-	if err := os.MkdirAll(path, 0700); err != nil {
-		return err
-	}
-	return os.Chmod(path, 0700)
-}
-
-func newSharedPoolProfile(dataDir string) (string, error) {
-	profilesDir := filepath.Join(dataDir, "profiles")
-	if err := prepareProfileDirectory(profilesDir); err != nil {
-		return "", err
-	}
-	path, err := os.MkdirTemp(profilesDir, "shared-pool-")
-	if err != nil {
-		return "", err
-	}
-	if err := prepareProfileDirectory(path); err != nil {
-		_ = os.RemoveAll(path)
-		return "", err
-	}
-	return path, nil
-}
-
-func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error) {
-	storagePlan, err := normalizeStorageInjection(options)
-	if err != nil {
-		return nil, err
-	}
-	if !m.persistentEnabled(options.AccountID) {
-		return m.openPooled(ctx, options)
-	}
-	path, err := ProfilePath(m.config.DataDir, options.ProfileKey)
-	if err != nil {
-		return nil, err
-	}
-	fingerprint := proxyFingerprint(options.Proxy)
-	var stale *persistentSession
-	var evicted []*persistentSession
-	m.mu.Lock()
-	entry := m.persistent[path]
-	if entry != nil {
-		if entry.leased {
-			m.mu.Unlock()
-			return nil, errors.New("该持久化浏览器会话正在使用")
-		}
-		if entry.proxyFingerprint != fingerprint || !sameOrigins(entry.options.AllowedOrigins, options.AllowedOrigins) {
-			delete(m.persistent, path)
-			stale = entry
-			entry = nil
-		}
-		if entry != nil && !isSessionAlive(entry.session) {
-			delete(m.persistent, path)
-			stale = entry
-			entry = nil
-		}
-	}
-	reused := entry != nil
-	if entry == nil {
-		evicted, err = m.reserveResidentSlotLocked()
-		if err != nil {
-			m.mu.Unlock()
-			if stale != nil {
-				m.retireEvictedResident(stale, false)
-			}
-			return nil, err
-		}
-		m.mu.Unlock()
-		if stale != nil {
-			m.retireEvictedResident(stale, false)
-		}
-		for _, candidate := range evicted {
-			m.retireEvictedResident(candidate, true)
-		}
-		// A persistent browser must not inherit the job context: the solver ends
-		// that context after each run, while the browser intentionally remains live.
-		session, openErr := m.openPersistent(context.Background(), options)
-		if openErr != nil {
-			m.releaseReservedResidentSlot()
-			return nil, openErr
-		}
-		if m.config.LoadResidentState != nil {
-			state, loadErr := m.config.LoadResidentState(options.AccountID)
-			if loadErr != nil {
-				_ = session.Close()
-				m.releaseReservedResidentSlot()
-				return nil, loadErr
-			}
-			if len(state) != 0 {
-				restorer, ok := session.(interface{ RestoreResidentState([]byte) error })
-				if !ok {
-					_ = session.Close()
-					m.releaseReservedResidentSlot()
-					return nil, errors.New("persistent browser cannot restore saved session state")
-				}
-				if restoreErr := restorer.RestoreResidentState(state); restoreErr != nil {
-					_ = session.Close()
-					m.releaseReservedResidentSlot()
-					return nil, restoreErr
-				}
-			}
-		}
-		m.mu.Lock()
-		if existing := m.persistent[path]; existing != nil {
-			m.mu.Unlock()
-			_ = session.Close()
-			m.releaseReservedResidentSlot()
-			return nil, errors.New("持久化浏览器会话并发初始化冲突")
-		}
-		entry = &persistentSession{session: session, options: options, profilePath: path, proxyFingerprint: fingerprint, accountID: options.AccountID, lastUsed: time.Now()}
-		m.persistent[path] = entry
-		m.residentPending--
-	}
-	entry.leased = true
-	entry.lastUsed = time.Now()
-	m.mu.Unlock()
-	if reused {
-		if rod, ok := entry.session.(*rodSession); ok {
-			if configureErr := rod.configureStorageInjectionForOptions(storagePlan, options); configureErr != nil {
-				m.mu.Lock()
-				if current := m.persistent[path]; current == entry {
-					current.leased = false
-					current.lastUsed = time.Now()
-				}
-				m.mu.Unlock()
-				return nil, configureErr
-			}
-		}
-		m.mu.Lock()
-		if current := m.persistent[path]; current == entry {
-			current.options = options
-		}
-		m.mu.Unlock()
-	}
-	return &persistentLease{Session: entry.session, report: func(state State) {
-		if (state.LoginRequired || state.TOTPRequired) && m.config.ClearResidentState != nil {
-			if err := m.config.ClearResidentState(options.AccountID); err != nil {
-				log.Printf("browser resident_state_clear_failed account=%d reason=%v", options.AccountID, err)
-			}
-		}
-		m.mu.Lock()
-		if current := m.persistent[path]; current == entry {
-			current.observed = true
-			current.loginRequired = state.LoginRequired || state.TOTPRequired
-			current.challenge = state.Challenge
-			current.lastUsed = time.Now()
-		}
-		m.mu.Unlock()
-	}, release: func() {
-		m.mu.Lock()
-		if current := m.persistent[path]; current == entry {
-			current.leased = false
-			current.lastUsed = time.Now()
-		}
-		m.mu.Unlock()
-	}}, nil
-}
-
-// reserveResidentSlotLocked reserves capacity for one new resident browser.
-// Caller must hold m.mu. Idle residents are evicted least-recently-used first
-// so the live Chromium count never exceeds maxResidentBrowsers.
-func (m *Manager) reserveResidentSlotLocked() ([]*persistentSession, error) {
-	if m.residentPending < 0 {
-		m.residentPending = 0
-	}
-	limit := m.maxResidents
-	if limit <= 0 {
-		limit = maxResidentBrowsers
-	}
-	needed := len(m.persistent) + m.residentPending - limit + 1
-	if needed <= 0 {
-		m.residentPending++
-		return nil, nil
-	}
-	type candidate struct {
-		path  string
-		entry *persistentSession
-	}
-	candidates := make([]candidate, 0, len(m.persistent))
-	for path, entry := range m.persistent {
-		if entry.leased {
-			continue
-		}
-		candidates = append(candidates, candidate{path: path, entry: entry})
-	}
-	if len(candidates) < needed {
-		return nil, errors.New("当前常驻浏览器正在使用，无法容纳新的常驻会话")
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].entry.lastUsed.Equal(candidates[j].entry.lastUsed) {
-			return candidates[i].path < candidates[j].path
-		}
-		return candidates[i].entry.lastUsed.Before(candidates[j].entry.lastUsed)
-	})
-	evicted := make([]*persistentSession, 0, needed)
-	for i := 0; i < needed; i++ {
-		delete(m.persistent, candidates[i].path)
-		evicted = append(evicted, candidates[i].entry)
-	}
-	m.residentPending++
-	return evicted, nil
-}
-
-func (m *Manager) releaseReservedResidentSlot() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.releaseReservedResidentSlotLocked()
-}
-
-func (m *Manager) releaseReservedResidentSlotLocked() {
-	if m.residentPending > 0 {
-		m.residentPending--
-	}
-}
-
-func (m *Manager) canonicalProfilePath(entry *persistentSession) string {
-	if entry == nil {
-		return ""
-	}
-	if entry.profilePath != "" {
-		return entry.profilePath
-	}
-	path, err := ProfilePath(m.config.DataDir, entry.options.ProfileKey)
-	if err != nil {
-		return ""
-	}
-	return path
-}
-
-func (m *Manager) retireEvictedResident(entry *persistentSession, saveState bool) {
-	if entry == nil {
-		return
-	}
-	if saveState && m.config.SaveResidentState != nil {
-		if capturer, ok := entry.session.(interface{ CaptureResidentState() ([]byte, error) }); ok {
-			state, captureErr := capturer.CaptureResidentState()
-			if captureErr != nil {
-				log.Printf("browser resident_state_capture_failed account=%d reason=%v", entry.accountID, captureErr)
-			} else if saveErr := m.config.SaveResidentState(entry.accountID, state); saveErr != nil {
-				log.Printf("browser resident_state_save_failed account=%d reason=%v", entry.accountID, saveErr)
-			}
-		}
-	}
-	ownedProfile := ""
-	if rod, ok := entry.session.(*rodSession); ok {
-		ownedProfile = rod.takeOwnedProfile()
-	}
-	closeErr := entry.session.Close()
-	if closeErr != nil {
-		log.Printf("browser resident_close_failed account=%d reason=%v", entry.accountID, closeErr)
-	}
-	m.adoptOwnedProfile(entry, ownedProfile, closeErr)
-}
-
-func (m *Manager) adoptOwnedProfile(entry *persistentSession, ownedProfile string, closeErr error) {
-	if ownedProfile == "" {
-		return
-	}
-	if closeErr != nil {
-		if rod, ok := entry.session.(*rodSession); !ok || rod.browserProcessAlive() {
-			log.Printf("browser resident_profile_adopt_skipped account=%d profile=%s reason=close_failed", entry.accountID, filepath.Base(ownedProfile))
-			return
-		}
-	}
-	if err := adoptResidentProfile(ownedProfile, m.canonicalProfilePath(entry)); err != nil {
-		log.Printf("browser resident_profile_adopt_failed account=%d profile=%s reason=%v", entry.accountID, filepath.Base(ownedProfile), err)
-	}
-}
-
-// adoptResidentProfile moves a promoted shared-pool profile onto the account's
-// stable profile path once its Chromium process has exited, so login state
-// survives eviction and later runs reuse the same on-disk profile.
-func adoptResidentProfile(owned, canonical string) error {
-	if owned == "" || canonical == "" || filepath.Clean(owned) == filepath.Clean(canonical) {
-		return nil
-	}
-	if err := prepareProfileDirectory(filepath.Dir(canonical)); err != nil {
-		return err
-	}
-	backup := canonical + ".replaced"
-	if err := os.RemoveAll(backup); err != nil {
-		return err
-	}
-	movedExisting := false
-	if _, err := os.Stat(canonical); err == nil {
-		if err := os.Rename(canonical, backup); err != nil {
-			return err
-		}
-		movedExisting = true
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	if err := os.Rename(owned, canonical); err != nil {
-		if movedExisting {
-			_ = os.Rename(backup, canonical)
-		}
-		return err
-	}
-	if movedExisting {
-		_ = os.RemoveAll(backup)
-	}
-	return nil
-}
-
-func (m *Manager) openPooled(ctx context.Context, options OpenOptions) (Session, error) {
-	_, err := ProfilePath(m.config.DataDir, options.ProfileKey)
-	if err != nil {
-		return nil, err
-	}
-	m.mu.Lock()
-	pool := m.sharedPool
-	if pool != nil && pool.launcher != nil && !launcherProcessExists(pool.launcher.PID()) {
-		pool.closing = true
-		m.sharedPool = nil
-		stopSharedPool(pool)
-		pool = nil
-	}
-	if pool != nil && pool.closing {
-		pool = nil
-	}
-	if pool == nil {
-		created, createErr := m.poolFactory()
-		if createErr != nil {
-			m.mu.Unlock()
-			return nil, createErr
-		}
-		pool = created
-		m.sharedPool = pool
-	}
-	pool.starting++
-	m.mu.Unlock()
-
-	opened, err := m.poolOpen(context.Background(), options, pool)
-	if err != nil {
-		m.mu.Lock()
-		pool.starting--
-		if m.sharedPool == pool && len(pool.sessions) == 0 && pool.starting == 0 {
-			m.sharedPool = nil
-			pool.closing = true
-			stopSharedPool(pool)
-		}
-		m.mu.Unlock()
-		return nil, err
-	}
-	m.mu.Lock()
-	pool.starting--
-	if m.sharedPool != pool || pool.closing {
-		m.mu.Unlock()
-		_ = opened.Close()
-		return nil, errors.New("shared browser pool changed during session initialization")
-	}
-	pool.sessions[opened] = true
-	m.mu.Unlock()
-	return &managedSession{Session: opened, manager: m, options: options, pool: pool}, nil
-}
-
-func (m *Manager) startSharedPool() (*sharedBrowserPool, error) {
-	bin := m.config.Binary
-	if bin == "" {
-		var found bool
-		bin, found = launcher.LookPath()
-		if !found {
-			return nil, ErrUnavailable
-		}
-	} else if resolved, err := exec.LookPath(bin); err == nil {
-		bin = resolved
-	} else {
-		return nil, ErrUnavailable
-	}
-	profile, err := newSharedPoolProfile(m.config.DataDir)
-	if err != nil {
-		return nil, err
-	}
-	cleanupProfile := func() {
-		if removeErr := os.RemoveAll(profile); removeErr != nil {
-			log.Printf("browser shared_pool_profile_cleanup_failed profile=%s reason=%v", filepath.Base(profile), removeErr)
-		}
-	}
-	process := buildLauncher(context.Background(), bin, profile, m.config.Headful, m.config.Stealth, "")
-	endpoint, err := process.Launch()
-	if err != nil {
-		log.Printf("browser shared_pool_start_failed profile=%s reason=%v", filepath.Base(profile), err)
-		cleanupProfile()
-		return nil, fmt.Errorf("start shared Chromium pool: %w", err)
-	}
-	resolved, err := resolveCDP(context.Background(), endpoint)
-	if err != nil {
-		log.Printf("browser shared_pool_connect_failed profile=%s reason=%v", filepath.Base(profile), err)
-		process.Kill()
-		waitForBrowserExit(process.PID(), 2*time.Second)
-		cleanupProfile()
-		return nil, err
-	}
-	return &sharedBrowserPool{launcher: process, endpoint: resolved, profilePath: profile, sessions: map[Session]bool{}, stop: process.Kill}, nil
-}
-
-type managedSession struct {
-	Session
-	manager  *Manager
-	options  OpenOptions
-	pool     *sharedBrowserPool
-	mu       sync.Mutex
-	resident bool
-}
-
-func (s *managedSession) PromoteResident(state State) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.resident {
-		return nil
-	}
-	path, err := ProfilePath(s.manager.config.DataDir, s.options.ProfileKey)
-	if err != nil {
-		return err
-	}
-	fingerprint := proxyFingerprint(s.options.Proxy)
-	s.manager.mu.Lock()
-	if current := s.manager.persistent[path]; current != nil {
-		if current.session == s.Session {
-			s.resident = true
-			current.lastUsed = time.Now()
-			s.manager.mu.Unlock()
-			return nil
-		}
-		s.manager.mu.Unlock()
-		return errors.New("a different resident browser already exists for this profile")
-	}
-	evicted, err := s.manager.reserveResidentSlotLocked()
-	if err != nil {
-		s.manager.mu.Unlock()
-		return err
-	}
-	s.manager.mu.Unlock()
-	for _, candidate := range evicted {
-		s.manager.retireEvictedResident(candidate, true)
-	}
-	s.manager.mu.Lock()
-	if current := s.manager.persistent[path]; current != nil {
-		s.manager.releaseReservedResidentSlotLocked()
-		if current.session == s.Session {
-			s.resident = true
-			current.lastUsed = time.Now()
-			s.manager.mu.Unlock()
-			return nil
-		}
-		s.manager.mu.Unlock()
-		return errors.New("a different resident browser already exists for this profile")
-	}
-	entry := &persistentSession{session: s.Session, options: s.options, profilePath: path, proxyFingerprint: fingerprint, accountID: s.options.AccountID, leased: true, observed: true, loginRequired: state.LoginRequired || state.TOTPRequired, challenge: state.Challenge, lastUsed: time.Now()}
-	var drain []Session
-	if s.pool != nil && s.manager.sharedPool == s.pool {
-		s.pool.closing = true
-		blockedSession, isRodSession := s.Session.(*rodSession)
-		for other := range s.pool.sessions {
-			if other != s.Session {
-				drain = append(drain, other)
-			}
-		}
-		s.manager.sharedPool = nil
-		if isRodSession {
-			blockedSession.pool = nil
-			blockedSession.launcher = s.pool.launcher
-			blockedSession.ownedProfilePath = s.pool.detachProfile()
-		}
-		s.pool = nil
-	}
-	s.manager.persistent[path] = entry
-	s.manager.residentPending--
-	delete(s.manager.active, path)
-	s.manager.autoResidents[s.options.AccountID] = true
-	s.resident = true
-	s.manager.mu.Unlock()
-	if s.manager.config.PersistResident != nil {
-		if err := s.manager.config.PersistResident(s.options.AccountID, true); err != nil {
-			log.Printf("browser resident_marker_persist_failed account=%d reason=%v", s.options.AccountID, err)
-		}
-	}
-	for _, other := range drain {
-		_ = other.Close()
-	}
-	return nil
-}
-
-func (s *managedSession) Close() error {
-	s.mu.Lock()
-	resident := s.resident
-	s.mu.Unlock()
-	if resident {
-		path, err := ProfilePath(s.manager.config.DataDir, s.options.ProfileKey)
-		if err == nil {
-			s.manager.mu.Lock()
-			if entry := s.manager.persistent[path]; entry != nil && entry.session == s.Session {
-				entry.leased = false
-				entry.lastUsed = time.Now()
-			}
-			s.manager.mu.Unlock()
-		}
-		return nil
-	}
-	if s.pool != nil {
-		return s.manager.closePooledSession(s.pool, s.Session)
-	}
-	return s.Session.Close()
-}
-
-func (m *Manager) closePooledSession(pool *sharedBrowserPool, session Session) error {
-	m.mu.Lock()
-	delete(pool.sessions, session)
-	last := len(pool.sessions) == 0 && pool.starting == 0 && m.sharedPool == pool
-	if last {
-		pool.closing = true
-		m.sharedPool = nil
-	}
-	m.mu.Unlock()
-	err := session.Close()
-	if last {
-		stopSharedPool(pool)
-	}
-	return err
-}
-
-func stopSharedPool(pool *sharedBrowserPool) {
-	if pool.stop != nil {
-		pool.stop()
-	} else if pool.launcher != nil {
-		pool.launcher.Kill()
-	}
-	if pool.launcher != nil && !waitForBrowserExit(pool.launcher.PID(), 2*time.Second) {
-		log.Printf("browser shared_pool_exit_timeout profile=%s", pool.profileName())
-		return
-	}
-	pool.cleanupProfile()
-}
-
-func (p *sharedBrowserPool) detachProfile() string {
-	p.profileMu.Lock()
-	defer p.profileMu.Unlock()
-	path := p.profilePath
-	p.profilePath = ""
-	return path
-}
-
-func (p *sharedBrowserPool) cleanupProfile() {
-	path := p.detachProfile()
-	if path == "" {
-		return
-	}
-	if err := os.RemoveAll(path); err != nil {
-		log.Printf("browser shared_pool_profile_cleanup_failed profile=%s reason=%v", filepath.Base(path), err)
-	}
-}
-
-func (p *sharedBrowserPool) profileName() string {
-	p.profileMu.Lock()
-	defer p.profileMu.Unlock()
-	if p.profilePath == "" {
-		return ""
-	}
-	return filepath.Base(p.profilePath)
-}
-
-func (m *Manager) persistentEnabled(accountID int64) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.autoResidents[accountID]
-}
-
-type persistentLease struct {
-	Session
-	once    sync.Once
-	release func()
-	report  func(State)
-}
-
-func (l *persistentLease) Close() error            { l.once.Do(l.release); return nil }
-func (l *persistentLease) ReportState(state State) { l.report(state) }
-
-type PersistentStateReporter interface{ ReportState(State) }
-
-func sameOrigins(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func proxyFingerprint(p *Proxy) string {
-	if p == nil {
-		return ""
-	}
-	sum := sha256.Sum256([]byte(p.URL + "\x00" + p.Username + "\x00" + p.Password))
-	return hex.EncodeToString(sum[:])
-}
-
-func (m *Manager) PersistentStatuses() []PersistentStatus {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	statuses := make([]PersistentStatus, 0, len(m.autoResidents))
-	seen := map[int64]bool{}
-	for path, entry := range m.persistent {
-		alive := isSessionAlive(entry.session)
-		statuses = append(statuses, PersistentStatus{AccountID: entry.accountID, Profile: filepath.Base(path), Configured: true, Resident: alive, Active: entry.leased, Alive: alive, Observed: entry.observed, LoginRequired: entry.loginRequired, Challenge: entry.challenge})
-		seen[entry.accountID] = true
-	}
-	for id := range m.autoResidents {
-		if !seen[id] {
-			statuses = append(statuses, PersistentStatus{AccountID: id, Configured: true})
-			seen[id] = true
-		}
-	}
-	return statuses
-}
-
-type PersistentStatus struct {
-	AccountID     int64  `json:"account_id"`
-	Profile       string `json:"profile"`
-	Configured    bool   `json:"configured"`
-	Resident      bool   `json:"resident"`
-	Active        bool   `json:"active"`
-	Alive         bool   `json:"alive"`
-	Observed      bool   `json:"observed"`
-	LoginRequired bool   `json:"login_required"`
-	Challenge     bool   `json:"challenge"`
-}
-
-func isSessionAlive(session Session) bool {
-	if live, ok := session.(interface{ Alive() bool }); ok {
-		return live.Alive()
-	}
-	live, ok := session.(*rodSession)
-	if !ok {
-		return true
-	}
-	_, err := (proto.BrowserGetVersion{}).Call(live.browser)
-	return err == nil
-}
-
-func (m *Manager) ResetPersistent(accountID int64) error {
-	if !m.persistentEnabled(accountID) {
-		return errors.New("账号未启用持久化浏览器")
-	}
-	path, err := ProfilePath(m.config.DataDir, fmt.Sprintf("account:%d", accountID))
-	if err != nil {
-		return err
-	}
-	m.mu.Lock()
-	entry := m.persistent[path]
-	if entry != nil && entry.leased {
-		m.mu.Unlock()
-		return errors.New("持久化浏览器会话正在使用")
-	}
-	if m.config.PersistResident != nil {
-		if err := m.config.PersistResident(accountID, false); err != nil {
-			m.mu.Unlock()
-			return err
-		}
-	}
-	if m.config.ClearResidentState != nil {
-		if err := m.config.ClearResidentState(accountID); err != nil {
-			m.mu.Unlock()
-			return err
-		}
-	}
-	delete(m.autoResidents, accountID)
-	if entry == nil {
-		m.mu.Unlock()
-		return os.RemoveAll(path)
-	}
-	delete(m.persistent, path)
-	m.mu.Unlock()
-	closeErr := entry.session.Close()
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.RemoveAll(path)
-}
-
-func (m *Manager) Close() error {
-	m.mu.Lock()
-	entries := make([]*persistentSession, 0, len(m.persistent))
-	for _, entry := range m.persistent {
-		entries = append(entries, entry)
-	}
-	m.persistent = map[string]*persistentSession{}
-	pool := m.sharedPool
-	m.sharedPool = nil
-	m.mu.Unlock()
-	var result error
-	for _, entry := range entries {
-		ownedProfile := ""
-		if rod, ok := entry.session.(*rodSession); ok {
-			ownedProfile = rod.takeOwnedProfile()
-		}
-		closeErr := entry.session.Close()
-		if closeErr != nil {
-			result = errors.Join(result, closeErr)
-		}
-		m.adoptOwnedProfile(entry, ownedProfile, closeErr)
-	}
-	if pool != nil {
-		for session := range pool.sessions {
-			result = errors.Join(result, session.Close())
-		}
-		stopSharedPool(pool)
-	}
-	return result
-}
-
 func (m *Manager) openFresh(ctx context.Context, options OpenOptions) (Session, error) {
-	return m.openFreshEndpoint(ctx, options, "", false)
-}
-
-func (m *Manager) openFreshEndpoint(ctx context.Context, options OpenOptions, cdpEndpoint string, ownedPool bool) (Session, error) {
 	if len(options.AllowedOrigins) == 0 {
 		return nil, errors.New("浏览器需要明确的授权来源白名单")
 	}
@@ -871,8 +56,6 @@ func (m *Manager) openFreshEndpoint(ctx context.Context, options OpenOptions, cd
 	life, cancel := context.WithCancel(ctx)
 	var launch *launcher.Launcher
 	var bridge *proxyBridge
-	remote := cdpEndpoint != ""
-	endpoint := cdpEndpoint
 	fail := func() {
 		cancel()
 		if launch != nil {
@@ -883,18 +66,18 @@ func (m *Manager) openFreshEndpoint(ctx context.Context, options OpenOptions, cd
 		}
 		release()
 	}
-	if !remote {
-		// 上一个容器被重建后，Profile 里会残留指向旧容器主机名的 Chromium 锁，
-		// 直接启动会被 Chromium 拒绝。仅在确认锁指向的主机与进程都不存在、且没有进程
-		// 使用该 Profile 时清理，无法确认时保留锁。
-		if report, cleaned, lockErr := CleanupStaleProfileLock(path); lockErr != nil {
-			log.Printf("browser stale_lock_check_failed profile=%s reason=%v", filepath.Base(path), lockErr)
-		} else if cleaned {
-			log.Printf("browser stale_lock_removed profile=%s lock_target=%s reason=%s", filepath.Base(path), report.LockTarget, report.Reason)
-		} else if report.LockTarget != "" {
-			log.Printf("browser lock_retained profile=%s lock_target=%s reason=%s", filepath.Base(path), report.LockTarget, report.Reason)
-		}
+
+	// 上一个容器被重建后，Profile 里会残留指向旧容器主机名的 Chromium 锁，
+	// 直接启动会被 Chromium 拒绝。仅在确认锁指向的主机与进程都不存在、且没有进程
+	// 使用该 Profile 时清理，无法确认时保留锁。
+	if report, cleaned, lockErr := CleanupStaleProfileLock(path); lockErr != nil {
+		log.Printf("browser stale_lock_check_failed profile=%s reason=%v", filepath.Base(path), lockErr)
+	} else if cleaned {
+		log.Printf("browser stale_lock_removed profile=%s lock_target=%s reason=%s", filepath.Base(path), report.LockTarget, report.Reason)
+	} else if report.LockTarget != "" {
+		log.Printf("browser lock_retained profile=%s lock_target=%s reason=%s", filepath.Base(path), report.LockTarget, report.Reason)
 	}
+
 	proxyURL := ""
 	if options.Proxy != nil {
 		parsed, e := url.Parse(strings.TrimSpace(options.Proxy.URL))
@@ -921,77 +104,54 @@ func (m *Manager) openFreshEndpoint(ctx context.Context, options OpenOptions, cd
 			proxyURL = parsed.String()
 		}
 	}
-	if !remote {
-		bin := m.config.Binary
-		if bin == "" {
-			var found bool
-			bin, found = launcher.LookPath()
-			if !found {
-				fail()
-				return nil, ErrUnavailable
-			}
-		} else if bin, err = exec.LookPath(bin); err != nil {
+
+	bin := m.config.Binary
+	if bin == "" {
+		var found bool
+		bin, found = launcher.LookPath()
+		if !found {
 			fail()
 			return nil, ErrUnavailable
 		}
-		launch = buildLauncher(life, bin, path, m.config.Headful, m.config.Stealth, proxyURL)
-		endpoint, err = launch.Launch()
-		if err != nil {
-			if options.Proxy != nil {
-				// 启动失败可能只是 Profile 锁或浏览器自身问题；只有探测确认代理本身不可达时
-				// 才把它归为代理故障，避免误判后把代理标记为不健康。
-				if probeErr := ProbeProxy(context.Background(), *options.Proxy, "", 10*time.Second); probeErr != nil {
-					fail()
-					return nil, fmt.Errorf("启动浏览器失败且代理不可达: %w", probeErr)
-				}
+	} else if bin, err = exec.LookPath(bin); err != nil {
+		fail()
+		return nil, ErrUnavailable
+	}
+	launch = buildLauncher(life, bin, path, m.config.Headful, m.config.Stealth, proxyURL)
+	endpoint, err := launch.Launch()
+	if err != nil {
+		if options.Proxy != nil {
+			// 启动失败可能只是 Profile 锁或浏览器自身问题；只有探测确认代理本身不可达时
+			// 才把它归为代理故障，避免误判后把代理标记为不健康。
+			if probeErr := ProbeProxy(context.Background(), *options.Proxy, "", 10*time.Second); probeErr != nil {
+				fail()
+				return nil, fmt.Errorf("启动浏览器失败且代理不可达: %w", probeErr)
 			}
-			fail()
-			return nil, fmt.Errorf("启动浏览器失败: %w", err)
 		}
+		fail()
+		return nil, fmt.Errorf("启动浏览器失败: %w", err)
 	}
-	if remote {
-		endpoint, err = resolveCDP(life, endpoint)
-		if err != nil {
-			fail()
-			return nil, err
-		}
-	}
+
 	root := rod.New().NoDefaultDevice().Context(life).ControlURL(endpoint)
 	if err := root.Connect(); err != nil {
 		fail()
 		return nil, fmt.Errorf("连接浏览器失败: %w", err)
 	}
-	b := root
-	if remote {
-		// 不接管远程默认 Profile，创建隔离 context；持久化由远端管理者负责。
-		params := proto.TargetCreateBrowserContext{ProxyServer: proxyURL}
-		res, e := params.Call(root)
-		if e != nil {
-			fail()
-			return nil, e
-		}
-		copy := *root
-		copy.BrowserContextID = res.BrowserContextID
-		b = &copy
-	}
-	page, err := b.Page(proto.TargetCreateTarget{URL: "about:blank"})
+	page, err := root.Page(proto.TargetCreateTarget{URL: "about:blank"})
 	if err != nil {
-		_ = b.Close()
+		_ = root.Close()
 		fail()
 		return nil, err
 	}
-	if !remote {
-		// 专用 Chromium 模式下关闭启动时默认生成的空闲 about:blank 标签页，
-		// 确保该浏览器进程内仅存在当前任务唯一页面 target。
-		closeOtherBlankTargets(b, page.TargetID)
-	}
+	// 关闭启动时默认生成的空闲 about:blank 标签页，确保该浏览器进程内仅存在当前任务唯一页面 target。
+	closeOtherBlankTargets(root, page.TargetID)
 	if err = page.SetViewport(&proto.EmulationSetDeviceMetricsOverride{Width: 1280, Height: 900, DeviceScaleFactor: 1}); err != nil {
-		_ = b.Close()
+		_ = root.Close()
 		fail()
 		return nil, err
 	}
 	s := &rodSession{
-		browser:         b,
+		browser:         root,
 		page:            page,
 		launcher:        launch,
 		bridge:          bridge,
@@ -1006,7 +166,6 @@ func (m *Manager) openFreshEndpoint(ctx context.Context, options OpenOptions, cd
 		viewportHeight:  900,
 		requestMethods:  map[proto.NetworkRequestID]string{},
 		responses:       map[proto.NetworkRequestID]responseRecord{},
-		pool:            nil,
 	}
 	if err := s.startRequestGuard(life, options.Proxy); err != nil {
 		_ = s.Close()
@@ -1151,8 +310,6 @@ type rodSession struct {
 	options          OpenOptions
 	random           *rand.Rand
 	cdpEndpoint      string
-	pool             *sharedBrowserPool
-	ownedProfilePath string
 	navigateTimeout  time.Duration
 	axGeneration     uint64
 	axRefs           map[string]Ref
@@ -1271,35 +428,14 @@ func (s *rodSession) Navigate(ctx context.Context, raw string) error {
 	if err := p.Navigate(raw); err != nil {
 		return err
 	}
-	if err := p.WaitLoad(); err != nil {
-		// 仅在独立导航子超时且父 ctx 未取消时检查 readyState；若 DOM 已 interactive/complete 则放行至 Observe。
-		if ctx.Err() == nil && errors.Is(navCtx.Err(), context.DeadlineExceeded) {
-			readyCtx, readyCancel := context.WithTimeout(ctx, 2*time.Second)
-			readyRes, evalErr := s.page.Context(readyCtx).Eval(`() => document.readyState || ""`)
-			readyCancel()
-			if evalErr == nil {
-				readyState := strings.TrimSpace(readyRes.Value.Str())
-				if readyState == "interactive" || readyState == "complete" {
-					origin, _ := Origin(raw)
-					log.Printf("browser navigate WaitLoad timed out after %s on %s with readyState=%s; proceeding to observe", navTimeout, origin, readyState)
-					if err := s.authorized(ctx); err != nil {
-						return err
-					}
-					return s.finishStorageInjection(ctx)
-				}
-			}
-		}
+	if err := p.WaitLoad(); err != nil && !errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
 	if err := s.authorized(ctx); err != nil {
 		return err
 	}
-	return s.finishStorageInjection(ctx)
-}
-
-func (s *rodSession) authorized(ctx context.Context) error {
-	_, err := s.authorizedURL(ctx)
-	return err
+	s.finishStorageInjectionForURL(raw)
+	return nil
 }
 
 func (s *rodSession) authorizedURL(ctx context.Context) (string, error) {
@@ -1311,6 +447,11 @@ func (s *rodSession) authorizedURL(ctx context.Context) (string, error) {
 		return "", errors.New("当前页面超出授权来源")
 	}
 	return info.URL, nil
+}
+
+func (s *rodSession) authorized(ctx context.Context) error {
+	_, err := s.authorizedURL(ctx)
+	return err
 }
 
 func (s *rodSession) cleanStaleCookies(ctx context.Context) error {
@@ -1343,6 +484,9 @@ func (s *rodSession) SetCookies(ctx context.Context, cookies []Cookie) error {
 	p := s.page.Context(ctx)
 	params := make([]*proto.NetworkCookieParam, 0, len(cookies))
 	for _, c := range cookies {
+		if c.Name == "" {
+			continue
+		}
 		host := strings.ToLower(strings.TrimPrefix(c.Domain, "."))
 		allowed := false
 		for _, origin := range s.options.AllowedOrigins {
@@ -1850,11 +994,7 @@ func (s *rodSession) Close() error {
 		s.opMu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if s.browser.BrowserContextID != "" && s.launcher != nil {
-			err = (proto.BrowserClose{}).Call(s.browser)
-		} else {
-			err = s.browser.Context(ctx).Close()
-		}
+		err = s.browser.Context(ctx).Close()
 		s.cancel()
 		stopped := true
 		if s.launcher != nil {
@@ -1872,33 +1012,9 @@ func (s *rodSession) Close() error {
 		}
 		if stopped {
 			s.release()
-			s.cleanupOwnedProfile()
 		}
 	})
 	return err
-}
-
-func (s *rodSession) takeOwnedProfile() string {
-	path := s.ownedProfilePath
-	s.ownedProfilePath = ""
-	return path
-}
-
-func (s *rodSession) browserProcessAlive() bool {
-	if s == nil || s.launcher == nil || runtime.GOOS != "linux" {
-		return false
-	}
-	return launcherProcessExists(s.launcher.PID())
-}
-
-func (s *rodSession) cleanupOwnedProfile() {
-	path := s.takeOwnedProfile()
-	if path == "" {
-		return
-	}
-	if err := os.RemoveAll(path); err != nil {
-		log.Printf("browser shared_pool_profile_cleanup_failed profile=%s reason=%v", filepath.Base(path), err)
-	}
 }
 
 func waitForBrowserExit(pid int, timeout time.Duration) bool {
