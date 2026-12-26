@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -42,6 +43,12 @@ func TestBuildLauncherHeadful(t *testing.T) {
 		wantXVFB := headful && runtime.GOOS == "linux"
 		if launch.Has(flags.XVFB) != wantXVFB || wantXVFB && launch.Get(flags.XVFB) != "-a" {
 			t.Fatalf("headful=%v, unexpected xvfb-run setting %q", headful, launch.Get(flags.XVFB))
+		}
+		if wantXVFB {
+			wantFlags := []string{"-a", "-s", "-screen 0 1280x720x24"}
+			if got, ok := launch.GetFlags(flags.XVFB); !ok || !reflect.DeepEqual(got, wantFlags) {
+				t.Fatalf("headful=%v, unexpected xvfb-run args: ok=%t got %v want %v", headful, ok, got, wantFlags)
+			}
 		}
 	}
 }
@@ -90,6 +97,15 @@ func TestBuildLauncherDisablesComponentDownloadsAndPreservesStealth(t *testing.T
 		"--disable-default-apps",
 		"--disable-sync",
 		"--metrics-recording-only",
+		"--js-flags=--max-old-space-size=256",
+		"--renderer-process-limit=1",
+		"--disable-extensions",
+		"--disk-cache-size=33554432",
+		"--media-cache-size=16777216",
+		"--disable-gpu",
+		"--disable-software-rasterizer",
+		"--disable-background-timer-throttling",
+		"--disable-renderer-backgrounding",
 		"--disable-blink-features=AutomationControlled",
 	} {
 		if !strings.Contains(joined, flag) {

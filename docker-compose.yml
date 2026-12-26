@@ -10,7 +10,9 @@ services:
       - "127.0.0.1:8080:8080"
     volumes:
       - ./data:/app/data
-    shm_size: 512mb
+    mem_limit: ${ACH_CONTAINER_MEM_LIMIT:-512m}
+    memswap_limit: ${ACH_CONTAINER_MEMSWAP_LIMIT:-768m}
+    shm_size: ${ACH_CONTAINER_SHM_SIZE:-128m}
     environment:
       ACH_SERVER_ADDR: 0.0.0.0:8080
       ACH_DATA_DIR: /app/data

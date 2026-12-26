@@ -1151,7 +1151,8 @@ func (s *rodSession) Close() error {
 func buildLauncher(ctx context.Context, bin, userDataDir string, headful, stealthMode bool, proxyURL string) *launcher.Launcher {
 	l := launcher.New().Context(ctx).Bin(bin).UserDataDir(userDataDir).Headless(!headful).Leakless(false)
 	if headful && runtime.GOOS == "linux" {
-		l.XVFB("-a")
+		// 显式指定 Xvfb 1280x720x24 虚拟屏，避免默认超大分辨率或高位深占用额外帧缓冲内存。
+		l.XVFB("-a", "-s", "-screen 0 1280x720x24")
 	}
 	// 禁止低内存主机上 Chromium 后台下载 100MB+ 组件与无关网络请求，避免磁盘与 Swap 抖动，同时不影响 Stealth 指纹。
 	l.Set("disable-component-update")
@@ -1160,6 +1161,17 @@ func buildLauncher(ctx context.Context, bin, userDataDir string, headful, stealt
 	l.Set("disable-default-apps")
 	l.Set("disable-sync")
 	l.Set("metrics-recording-only")
+	// 低内存 1.6 GiB 宿主机收敛：限制 V8 堆、渲染进程数、磁盘/媒体缓存与 GPU/软件光栅化进程，
+	// 不影响 2D Canvas、AX 树、CDP 截图及原生 UA/Stealth 指纹；保留 go-rod 默认的后台计时器不节流
+	// 参数，避免 Cloudflare Turnstile 计时挑战在 Xvfb 窗口中被节流失败，空闲内存回收交由短生命周期
+	// 与 ResidentIdleTTL 彻底释放。
+	l.Set("js-flags", "--max-old-space-size=256")
+	l.Set("renderer-process-limit", "1")
+	l.Set("disable-extensions")
+	l.Set("disk-cache-size", "33554432")
+	l.Set("media-cache-size", "16777216")
+	l.Set("disable-gpu")
+	l.Set("disable-software-rasterizer")
 	if stealthMode {
 		l.Delete("enable-automation")
 		l.Set("disable-blink-features", "AutomationControlled")
