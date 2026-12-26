@@ -482,7 +482,7 @@
           ev,
           seg.full || seg.name,
           [{ color: seg.color, text: `${fmtCompact(seg.tokens)} tokens · ${seg.share.toFixed(2)}%` }],
-          `缓存率 ${ratioPct(seg.cache, seg.prompt)} · 请求 ${fmtCompact(seg.calls)} · 折算 ${seg.costKnown ? `$${seg.cost.toFixed(2)}` : "—"}`
+          `缓存率 ${ratioPct(seg.cache, seg.prompt)} · 请求 ${fmtCompact(seg.calls)} · 折算 ${seg.costKnown ? `$${formatMoney(seg.cost) ?? "0.00"}` : "—"}`
         );
       });
       circle.addEventListener("mouseleave", () => {
@@ -781,7 +781,7 @@
         span.append(`${label} `, el("strong", value, strongCls));
         return span;
       };
-      const costText = r.costKnown ? `$${r.cost.toFixed(2)}` : "—";
+      const costText = r.costKnown ? `$${formatMoney(r.cost) ?? "0.00"}` : "—";
       metrics.append(
         met("缓存率", ratioPct(r.cache, r.prompt), "rank-strong-cache"),
         met("请求数", fmtCompact(r.calls)),
@@ -826,7 +826,7 @@
     document.querySelector("#kpi-cache").textContent = ratioPct(totals.cache_tokens || 0, totals.prompt_tokens || 0);
     document.querySelector("#kpi-cache-sub").textContent = `缓存 ${fmtCompact(totals.cache_tokens)} tokens`;
     const costKnownAny = (s.accounts || []).some((a) => a.cost_known);
-    document.querySelector("#kpi-cost").textContent = costKnownAny || totalTokens === 0 ? `$${Number(totals.cost_usd || 0).toFixed(2)}` : "—";
+    document.querySelector("#kpi-cost").textContent = costKnownAny || totalTokens === 0 ? `$${formatMoney(totals.cost_usd || 0) ?? "0.00"}` : "—";
     document.querySelector("#kpi-cost-sub").textContent = s.partial_cost ? "部分站点未公布汇率" : "按各站汇率折算";
     document.querySelector("#kpi-rate").textContent = `${Number(s.avg_rpm || 0).toFixed(2)} / ${fmtCompact(s.avg_tpm || 0)}`;
     document.querySelector("#kpi-rate-sub").textContent = "平均 RPM / TPM";
@@ -1201,13 +1201,16 @@
     if (value === undefined || value === null || !Number.isFinite(Number(value))) return null;
     const num = Number(value);
     if (account?.site_type === "sub2api") {
-      return `$${(num / 1e6).toFixed(2)}`;
+      const formatted = formatMoneyRatio(num, 1e6);
+      return formatted === null ? null : `$${formatted}`;
     }
     const perUnit = Number(account?.profile?.metadata?.quota_per_unit || 0);
     if (perUnit > 0) {
-      return `$${(num / perUnit).toFixed(2)}`;
+      const formatted = formatMoneyRatio(num, perUnit);
+      return formatted === null ? null : `$${formatted}`;
     }
-    return `${num.toFixed(2)} quota`;
+    const formatted = formatMoney(num);
+    return formatted === null ? null : `${formatted} quota`;
   }
 
   async function openBrowserTakeover(account) {

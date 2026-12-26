@@ -1362,10 +1362,7 @@ func formatQuotaDecimal(value int64, perUnit int64) string {
 	if perUnit <= 0 {
 		return formatRawQuota(value)
 	}
-	if value == 0 {
-		return "0.00"
-	}
-	return strconv.FormatFloat(float64(value)/float64(perUnit), 'f', 2, 64)
+	return provider.FormatMoneyRatio(value, perUnit)
 }
 
 func formatRawQuota(value int64) string {

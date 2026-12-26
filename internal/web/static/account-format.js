@@ -1,9 +1,60 @@
 "use strict";
 
+function formatCents(centsBigInt, neg) {
+  if (centsBigInt === 0n) return "0.00";
+  const dollars = centsBigInt / 100n;
+  const cents = String(centsBigInt % 100n).padStart(2, "0");
+  return `${neg ? "-" : ""}${dollars.toString()}.${cents}`;
+}
+
 function formatMoney(value) {
-  if (value === null || value === undefined || (typeof value === "string" && value.trim() === "")) return null;
+  if (value === null || value === undefined || typeof value === "boolean") return null;
+  if (typeof value === "string" && value.trim() === "") return null;
   const number = Number(value);
-  return Number.isFinite(number) ? number.toFixed(2) : null;
+  if (!Number.isFinite(number)) return null;
+  const str = typeof value === "number" ? String(value) : String(value).trim();
+  const match = /^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(str);
+  if (!match) return null;
+  const neg = match[1] === "-";
+  const intPart = match[2] || "";
+  const fracPart = match[3] || match[4] || "";
+  const exp = match[5] ? parseInt(match[5], 10) : 0;
+  const digits = (intPart + fracPart).replace(/^0+/, "");
+  if (!digits) return "0.00";
+  const scale = fracPart.length - exp;
+  const shift = 2 - scale;
+  let cents;
+  if (shift >= 0) {
+    cents = BigInt(digits + "0".repeat(shift));
+  } else {
+    const cut = -shift;
+    const len = digits.length;
+    const keep = len > cut ? digits.slice(0, len - cut) : "0";
+    const firstDropped = len >= cut ? digits[len - cut] : "0";
+    cents = BigInt(keep) + (firstDropped >= "5" ? 1n : 0n);
+  }
+  return formatCents(cents, neg);
+}
+
+function formatMoneyRatio(numerator, denominator) {
+  if (numerator === null || numerator === undefined || denominator === null || denominator === undefined) return null;
+  if (typeof numerator === "boolean" || typeof denominator === "boolean") return null;
+  const num = Number(numerator);
+  const den = Number(denominator);
+  if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0) return null;
+  if (Number.isSafeInteger(num) && Number.isSafeInteger(den)) {
+    const neg = num < 0;
+    const absNum = BigInt(Math.abs(num));
+    const denBig = BigInt(den);
+    const scaled = absNum * 100n;
+    let cents = scaled / denBig;
+    const rem = scaled % denBig;
+    if (rem * 2n >= denBig) {
+      cents += 1n;
+    }
+    return formatCents(cents, neg);
+  }
+  return formatMoney(num / den);
 }
 
 function formatAccountBalance(profile, siteType) {
@@ -17,7 +68,10 @@ function formatAccountBalance(profile, siteType) {
   const perUnit = Number(profile.metadata?.quota_per_unit);
   const quota = profile.quota;
   if (Number.isFinite(perUnit) && perUnit > 0) {
-    if (Number.isFinite(quota)) return `$${(quota / perUnit).toFixed(2)}`;
+    if (Number.isFinite(quota)) {
+      const formatted = formatMoneyRatio(quota, perUnit);
+      if (formatted !== null) return `$${formatted}`;
+    }
     // Older cached profiles omitted a zero quota when serialized.
     if (/^0(?:\.0+)?$/.test(balance)) return "$0.00";
   }
@@ -91,5 +145,5 @@ function formatBatchCompletionSummary(completedJobs, labelForStatus) {
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { formatMoney, formatAccountBalance, describeTakeoverAction, formatBatchCompletionSummary };
+  module.exports = { formatMoney, formatMoneyRatio, formatAccountBalance, describeTakeoverAction, formatBatchCompletionSummary };
 }

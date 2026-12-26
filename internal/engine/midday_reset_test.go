@@ -365,8 +365,8 @@ func TestChatFlowsAIMiddayResetSameCalendarDayManualAndScheduled(t *testing.T) {
 				t.Fatalf("expected usage cache refreshed after afternoon check-in, ok=%v err=%v", ok, err)
 			}
 			profileMap, _ := cache["profile"].(map[string]any)
-			if profileMap == nil || profileMap["balance"] != "2.5" || profileMap["quota"] != float64(2_500_000) {
-				t.Fatalf("expected refreshed balance 2.5 (quota 2500000) in usage_cache, got %+v", profileMap)
+			if profileMap == nil || profileMap["balance"] != "2.50" || profileMap["quota"] != float64(2_500_000) {
+				t.Fatalf("expected refreshed balance 2.50 (quota 2500000) in usage_cache, got %+v", profileMap)
 			}
 			logs, err := store.RecentCheckInLogs(ctx, id, time.Now())
 			if err != nil {
@@ -382,8 +382,8 @@ func TestChatFlowsAIMiddayResetSameCalendarDayManualAndScheduled(t *testing.T) {
 			if succeededLog == nil {
 				t.Fatalf("expected succeeded network check-in log persisted, got logs=%+v", logs)
 			}
-			if succeededLog.QuotaBefore == nil || *succeededLog.QuotaBefore != 1_000_000 || succeededLog.QuotaAfter == nil || *succeededLog.QuotaAfter != 2_500_000 || succeededLog.Reward != "1.5" {
-				t.Fatalf("expected quota_before=1000000 quota_after=2500000 reward=1.5 in log, got %+v", *succeededLog)
+			if succeededLog.QuotaBefore == nil || *succeededLog.QuotaBefore != 1_000_000 || succeededLog.QuotaAfter == nil || *succeededLog.QuotaAfter != 2_500_000 || succeededLog.Reward != "1.50" {
+				t.Fatalf("expected quota_before=1000000 quota_after=2500000 reward=1.50 in log, got %+v", *succeededLog)
 			}
 		})
 	}

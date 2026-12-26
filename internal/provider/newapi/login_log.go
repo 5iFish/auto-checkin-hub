@@ -70,5 +70,9 @@ func formatCreditAmount(raw string) string {
 	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
 		return ""
 	}
-	return fmt.Sprintf("$%.2f", val)
+	formatted, ok := provider.FormatMoneyString(raw)
+	if !ok {
+		return ""
+	}
+	return "$" + formatted
 }

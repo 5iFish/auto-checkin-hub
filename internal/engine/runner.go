@@ -1042,11 +1042,7 @@ func (r *Runner) refreshUsageCacheAfterCheckIn(ctx context.Context, account stor
 				profile.Metadata = map[string]string{}
 			}
 			profile.Metadata["quota_per_unit"] = strconv.FormatInt(perUnit, 10)
-			if profile.Quota == 0 {
-				profile.Balance = "0.00"
-			} else {
-				profile.Balance = strconv.FormatFloat(float64(profile.Quota)/float64(perUnit), 'f', 2, 64)
-			}
+			profile.Balance = provider.FormatMoneyRatio(profile.Quota, perUnit)
 		}
 	}
 	usage, err := p.GetUsage(refreshCtx, session)

@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/5iFish/auto-checkin-hub/internal/provider"
 )
 
 func decodeMap(raw []byte) map[string]any {
@@ -95,12 +97,11 @@ func valueBool(value any) bool {
 	return false
 }
 func formatBalance(value any) string {
-	raw := valueString(value)
-	amount, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsNaN(amount) || math.IsInf(amount, 0) {
+	formatted, ok := provider.FormatMoneyString(valueString(value))
+	if !ok {
 		return ""
 	}
-	return strconv.FormatFloat(amount, 'f', 2, 64)
+	return formatted
 }
 
 // Public quota uses micro-dollar units; metadata retains full precision for calculations.
@@ -109,5 +110,5 @@ func moneyString(units int64) string {
 	return strconv.FormatFloat(float64(units)/1_000_000, 'f', -1, 64)
 }
 func moneyDisplayString(units int64) string {
-	return strconv.FormatFloat(float64(units)/1_000_000, 'f', 2, 64)
+	return provider.FormatMoneyRatio(units, 1_000_000)
 }

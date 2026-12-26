@@ -1,14 +1,45 @@
 "use strict";
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { formatMoney, formatAccountBalance, describeTakeoverAction, formatBatchCompletionSummary } = require("./static/account-format.js");
+const { formatMoney, formatMoneyRatio, formatAccountBalance, describeTakeoverAction, formatBatchCompletionSummary } = require("./static/account-format.js");
 
-test("formatMoney always returns two decimals and safely rejects empty or invalid values", () => {
-  for (const [value, expected] of [[0, "0.00"], [2, "2.00"], [2.5, "2.50"], [1.236, "1.24"], [1.235, "1.24"]]) {
+test("formatMoney always returns two decimals with half-up rounding and safely rejects empty or invalid values", () => {
+  for (const [value, expected] of [
+    [0, "0.00"],
+    [-0, "0.00"],
+    [-0.004, "0.00"],
+    [2, "2.00"],
+    [2.5, "2.50"],
+    [0.125, "0.13"],
+    ["0.125", "0.13"],
+    [1.005, "1.01"],
+    ["1.005", "1.01"],
+    [1.236, "1.24"],
+    [1.235, "1.24"],
+    [2.675, "2.68"],
+    [35.855, "35.86"],
+    [-0.125, "-0.13"],
+    [-1.005, "-1.01"],
+    ["1.25e-1", "0.13"],
+  ]) {
     assert.equal(formatMoney(value), expected);
   }
+  for (const [num, den, expected] of [
+    [0, 1_000_000, "0.00"],
+    [125_000, 1_000_000, "0.13"],
+    [1_005_000, 1_000_000, "1.01"],
+    [1_235_000, 1_000_000, "1.24"],
+    [2_675_000, 1_000_000, "2.68"],
+    [35_855_000, 1_000_000, "35.86"],
+    [62_500, 500_000, "0.13"],
+    [-125_000, 1_000_000, "-0.13"],
+  ]) {
+    assert.equal(formatMoneyRatio(num, den), expected);
+  }
+  assert.equal(formatMoneyRatio(100, 0), null);
   assert.equal(formatMoney(null), null);
   assert.equal(formatMoney(""), null);
+  assert.equal(formatMoney(false), null);
   assert.equal(formatMoney("not-a-number"), null);
   assert.equal(formatMoney(Infinity), null);
 });
@@ -18,6 +49,8 @@ test("known quota rate includes zero and legacy omitted zero", () => {
   assert.equal(formatAccountBalance({ quota: 0, balance: "0.00", metadata }, "newapi"), "$0.00");
   assert.equal(formatAccountBalance({ balance: "0.00", metadata }, "newapi"), "$0.00");
   assert.equal(formatAccountBalance({ quota: 2500000, metadata }, "newapi"), "$2.50");
+  assert.equal(formatAccountBalance({ quota: 1005000, metadata }, "newapi"), "$1.01");
+  assert.equal(formatAccountBalance({ quota: 125000, metadata }, "newapi"), "$0.13");
   assert.equal(formatAccountBalance({ quota: null, metadata }, "newapi"), "—");
 });
 
@@ -33,6 +66,8 @@ test("preserve labeled, raw quota and Sub2API balances", () => {
   assert.equal(formatAccountBalance({ quota: 2500000 }, "newapi"), "2500000 配额");
   assert.equal(formatAccountBalance({ quota: 2500000, balance: "$2.5 USD" }, "newapi"), "$2.50 USD");
   assert.equal(formatAccountBalance({ balance: "2.5" }, "sub2api"), "$2.50 USD");
+  assert.equal(formatAccountBalance({ balance: "1.005" }, "sub2api"), "$1.01 USD");
+  assert.equal(formatAccountBalance({ balance: "0.125" }, "sub2api"), "$0.13 USD");
   assert.equal(formatAccountBalance({ balance: "1.236" }, "sub2api"), "$1.24 USD");
   assert.equal(formatAccountBalance({ balance: "bad" }, "sub2api"), "—");
   assert.equal(formatAccountBalance(null, "newapi"), "—");
