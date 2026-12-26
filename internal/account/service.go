@@ -162,7 +162,7 @@ func (s *Service) Create(ctx context.Context, in Input) (Summary, error) {
 	if in.Config != nil {
 		cfg = *in.Config
 	}
-	cfg.Normalize()
+	cfg = cfg.Normalize()
 	if in.CheckInMode == "browser_action" && cfg.CheckIn.PagePath == "" {
 		cfg.CheckIn.PagePath = DefaultPagePath(in.SiteType)
 	}
@@ -225,7 +225,7 @@ func (s *Service) Update(ctx context.Context, id int64, in Input) (Summary, erro
 	if in.Config != nil {
 		cfg = *in.Config
 	}
-	cfg.Normalize()
+	cfg = cfg.Normalize()
 	if in.CheckInMode == "browser_action" && cfg.CheckIn.PagePath == "" {
 		cfg.CheckIn.PagePath = DefaultPagePath(in.SiteType)
 	}

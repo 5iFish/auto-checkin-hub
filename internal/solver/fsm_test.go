@@ -406,3 +406,52 @@ func TestFSMTurnstileStateResetsAcrossSubsequentChallenges(t *testing.T) {
 		t.Fatalf("expected no stale Turnstile wait on second challenge, got slept=%v", slept)
 	}
 }
+
+func TestFSMBudgetExhaustedPreservesTokenWhenAutoVerifyEnabled(t *testing.T) {
+	target := "https://example.com/challenge"
+	sess := &fsmTestSession{
+		states: []browser.State{
+			// Passive check: challenge active.
+			{URL: target, DocumentStatus: http.StatusOK, Challenge: true},
+			// Step 1 observe: challenge active -> VLM clicks @e1.
+			{URL: target, DocumentStatus: http.StatusOK, Challenge: true},
+			// Final observation (budget exhausted after 1 step): challenge cleared with Turnstile token.
+			{URL: target, DocumentStatus: http.StatusOK, PageObserved: true, Token: "turnstile-final-token"},
+		},
+		cookies: []browser.Cookie{{Name: "cf_clearance", Value: "cf-final", Domain: "example.com", Path: "/"}},
+	}
+	vision := &fsmTestVision{
+		decisions: []llm.Decision{{Action: llm.ActionClickRef, Ref: "@e1"}},
+	}
+	s, err := New(Options{
+		Browser:                fsmTestFactory{session: sess},
+		Vision:                 vision,
+		MaxSteps:               1,
+		PassiveChecks:          1,
+		TurnstilePassiveChecks: 1,
+		PollInterval:           time.Millisecond,
+		Sleep:                  func(context.Context, time.Duration) error { return nil },
+		Resolve: func(context.Context, provider.ChallengeRequest) (Access, error) {
+			return Access{
+				AccountID:      31,
+				ProfileKey:     "acct:31",
+				AllowedOrigins: []string{"https://example.com"},
+				AutoVerify:     true,
+				Goal:           browser.Goal{Kind: string(provider.ChallengeTurnstile)},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	res, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{
+		Type: provider.ChallengeTurnstile,
+		URL:  target,
+	})
+	if err != nil {
+		t.Fatalf("SolveDetailed: %v", err)
+	}
+	if res.Solution.Token != "turnstile-final-token" {
+		t.Fatalf("expected final-step Turnstile token preserved when auto_verify=true, got %q", res.Solution.Token)
+	}
+}

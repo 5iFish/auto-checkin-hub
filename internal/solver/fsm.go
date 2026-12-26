@@ -754,7 +754,9 @@ func (f *roundFSM) finalizeBudgetExhausted(ctx context.Context) (Result, error) 
 		}
 		if isSecurityChallengeGoal(f.access.Goal.Kind) {
 			state.Completed = false
-			state.Token = ""
+			if !f.autoVerify {
+				state.Token = ""
+			}
 		}
 		f.lastObservedState = state
 		if err := f.checkDocument(ctx, state, "final", maxSteps); err != nil {

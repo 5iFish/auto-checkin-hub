@@ -423,3 +423,18 @@ test("persistent browser login takeover has authenticated ticket, live controls,
   assert.match(appJS, /persistentBrowserSessions = new Map\(browserSessions\.map/);
   assert.match(appJS, /await loadAccounts\(\);\s*await runCheckin\(account\.id\)/);
 });
+
+test("system info UI elements and contract match /api/v1/system/info payload fields", () => {
+  // Verify index.html declares all system status elements updated by app.js.
+  for (const id of ["version", "providers", "browser-status", "browser-engine-status", "trace-retention"]) {
+    assert.match(indexHTML, new RegExp(`id="${id}"`), `index.html missing #${id}`);
+  }
+  // Verify app.js reads structured fields returned by GET /api/v1/system/info without legacy agent-browser references.
+  assert.match(appJS, /system\?\.account_capabilities\?\.sites/);
+  assert.match(appJS, /system\.browser\?\.status/);
+  assert.match(appJS, /system\.evidence\?\.challenge_trace_retention_days/);
+  assert.match(appJS, /system\.evidence\?\.challenge_trace_max_rows/);
+  assert.match(appJS, /system\.browser_engine \|\| system\.browser/);
+  assert.doesNotMatch(appJS, /agent-browser|agent_browser/);
+  assert.doesNotMatch(indexHTML, /agent-browser|agent_browser/);
+});

@@ -392,3 +392,272 @@ func TestMigrationV7SeparatesLegacyHubDBIdempotently(t *testing.T) {
 		t.Fatalf("clearing browser runtime state must preserve account_config: err=%v cfg=%+v", err, acctAfterClear.Config)
 	}
 }
+
+func TestMigrationV6ToV7Production8AccountEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	vault, err := NewVault(bytes.Repeat([]byte{0x47}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := openRawSQLite(t, dataDir)
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []struct {
+		v     int
+		stmts []string
+	}{
+		{1, schemaV1}, {2, schemaV2}, {3, schemaV3}, {4, schemaV4}, {5, schemaV5}, {6, schemaV6},
+	} {
+		for _, stmt := range m.stmts {
+			if _, err := db.ExecContext(ctx, stmt); err != nil {
+				t.Fatalf("seed v%d failed: %v", m.v, err)
+			}
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO schema_migrations(version) VALUES (?)`, m.v); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	insertAcct := func(name, siteType, baseURL, authMode, checkinMode string) int64 {
+		res, err := db.ExecContext(ctx, `INSERT INTO accounts(name, site_type, base_url, enabled, auth_mode, checkin_mode, checkin_at, jitter_minutes, timezone)
+			VALUES (?, ?, ?, 1, ?, ?, '08:30', 15, 'Asia/Shanghai')`, name, siteType, baseURL, authMode, checkinMode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	insertCred := func(aid int64, name, val string) {
+		ct, err := vault.Encrypt([]byte(val), []byte(fmt.Sprintf("account:%d:credential:%s", aid, name)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO credentials(account_id, name, ciphertext, version) VALUES (?, ?, ?, 1)`, aid, name, ct); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insertSetting := func(key, valJSON string) {
+		if _, err := db.ExecContext(ctx, `INSERT INTO settings(key, value_json) VALUES (?, ?)`, key, valJSON); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 8 realistic production accounts spanning newapi/sub2api, auth modes, aliases, configs, runtime state, and baselines.
+	a1 := insertAcct("acct1-newapi-pat", "newapi", "https://s1.example.test", "token", "api")
+	insertCred(a1, "pat", "pat-value-1")
+	insertCred(a1, "user_id", "101")
+
+	a2 := insertAcct("acct2-newapi-cookie", "newapi", "https://s2.example.test", "cookie", "browser_action")
+	insertCred(a2, "cookie", "session=s2")
+	insertCred(a2, "new_api_refresh", "sid.refresh.2")
+	insertCred(a2, "checkin_page_path", "/welfare")
+	insertCred(a2, "challenge_auto_verify", "true")
+	insertCred(a2, "browser_action_baseline", "100000")
+	insertCred(a2, "browser_action_baseline_at", "2026-12-25T00:00:00Z")
+
+	a3 := insertAcct("acct3-newapi-oauth", "newapi", "https://s3.example.test", "oauth", "browser_action")
+	insertCred(a3, "oauth_cookie", "user_session=gh3")
+	insertCred(a3, "oauth_provider", "GitHub")
+	insertCred(a3, "oauth_site_cookie", "site=s3")
+	insertCred(a3, "oauth_session", `{"AccountID":3,"Cookie":"site=s3"}`)
+	insertCred(a3, "oauth_state", "state-3")
+
+	a4 := insertAcct("acct4-newapi-pw", "newapi", "https://s4.example.test", "password", "login")
+	insertCred(a4, "email", "u4@example.test")
+	insertCred(a4, "password", "pw-4")
+	insertCred(a4, "totp_secret", "JBSWY3DPEHPK3PXP")
+	insertCred(a4, "login_username_selector", "#email")
+
+	a5 := insertAcct("acct5-sub2api-token", "sub2api", "https://s5.example.test", "token", "api")
+	insertCred(a5, "token", "sub-jwt-5")
+	insertCred(a5, "checkin_path", "/api/v1/user/checkin")
+	insertCred(a5, "upstream_user_id", "5001")
+	insertCred(a5, "access_expires_at", "1893456000")
+
+	a6 := insertAcct("acct6-sub2api-pw-spa", "sub2api", "https://s6.example.test", "password", "browser_action")
+	insertCred(a6, "email", "u6@example.test")
+	insertCred(a6, "password", "pw-6")
+	insertCred(a6, "browser_token_storage_key", "auth_token")
+	insertCred(a6, "browser_user_storage_key", "auth_uid")
+	insertCred(a6, "checkin_response_url", "/api/v1/checkin")
+	insertCred(a6, "browser_action_quota_before", "20000")
+
+	a7 := insertAcct("acct7-newapi-cookie-login", "newapi", "https://s7.example.test", "cookie", "login")
+	insertCred(a7, "refresh_cookie", "sid.refresh.7")
+	insertCred(a7, "last_checkin_date", "2026-12-25")
+	insertCred(a7, "last_checkin_path", "/api/user/self")
+
+	a8 := insertAcct("acct8-sub2api-cookie", "sub2api", "https://s8.example.test", "cookie", "browser_action")
+	insertCred(a8, "cookie", "sub=s8")
+	insertCred(a8, "browser_cookies", `[{"name":"cf_clearance","value":"cf8","domain":".s8.example.test","path":"/","secure":true,"http_only":true}]`)
+	insertCred(a8, "challenge_origin", "https://s8.example.test")
+
+	// Legacy settings: schedule, dashboard_preferences with retain_redacted_screenshots, browser.resident_state.<id>
+	insertSetting("schedule", `{"checkin_at":"08:15","jitter_minutes":20,"timezone":"Asia/Shanghai"}`)
+	insertSetting("dashboard_preferences", `{"auto_refresh_seconds":60,"retain_redacted_screenshots":true}`)
+	residentCT, err := vault.Encrypt([]byte(`{"cookies":[{"name":"sid","value":"res-2","domain":"s2.example.test","path":"/"}]}`), []byte(fmt.Sprintf("browser-resident-state:%d", a2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	residentJSON, err := json.Marshal(residentCT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertSetting(fmt.Sprintf("browser.resident_state.%d", a2), string(residentJSON))
+
+	// Legacy proxy with encrypted account_id bound to a3.
+	proxyRes, err := db.ExecContext(ctx, `INSERT INTO proxies(name, proxy_url, auth_ciphertext, version) VALUES ('legacy-p1', 'http://127.0.0.1:7890', X'', 1)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyID, err := proxyRes.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyProxyPlain, _ := json.Marshal(map[string]any{
+		"username":      "puser",
+		"password":      "ppass",
+		"account_id":    a3,
+		"enabled":       true,
+		"healthy":       true,
+		"failure_count": 0,
+	})
+	legacyProxyCT, err := vault.Encrypt(legacyProxyPlain, proxyAAD(proxyID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE proxies SET auth_ciphertext = ? WHERE id = ?`, legacyProxyCT, proxyID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	verify := func(s *Store, stage string) {
+		t.Helper()
+		// All 8 accounts present.
+		accts, err := s.ListAccounts(ctx)
+		if err != nil || len(accts) != 8 {
+			t.Fatalf("%s: expected 8 accounts, got len=%d err=%v", stage, len(accts), err)
+		}
+		// Zero non-canonical keys or ephemeral baseline keys in credentials.
+		rows, err := s.db.QueryContext(ctx, `SELECT account_id, name FROM credentials`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var aid int64
+			var name string
+			if err := rows.Scan(&aid, &name); err != nil {
+				t.Fatal(err)
+			}
+			if !IsSecretKey(name) {
+				t.Fatalf("%s: unexpected non-secret key %q in credentials for account %d", stage, name, aid)
+			}
+		}
+
+		// Spot-check secret canonicalization (zero credential loss across aliases).
+		expectSecret := func(aid int64, key, want string) {
+			rec, err := s.GetCredential(ctx, aid, key)
+			if err != nil || string(rec.Value) != want {
+				t.Fatalf("%s: account %d secret %s = %q (err=%v), want %q", stage, aid, key, string(rec.Value), err, want)
+			}
+		}
+		expectSecret(a1, "access_token", "pat-value-1")
+		expectSecret(a2, "cookie", "session=s2")
+		expectSecret(a2, "refresh_cookie", "sid.refresh.2")
+		expectSecret(a3, "oauth_cookie", "user_session=gh3")
+		expectSecret(a4, "username", "u4@example.test")
+		expectSecret(a4, "password", "pw-4")
+		expectSecret(a4, "totp_secret", "JBSWY3DPEHPK3PXP")
+		expectSecret(a5, "access_token", "sub-jwt-5")
+		expectSecret(a6, "username", "u6@example.test")
+		expectSecret(a6, "password", "pw-6")
+		expectSecret(a7, "refresh_cookie", "sid.refresh.7")
+		expectSecret(a8, "cookie", "sub=s8")
+
+		// Check migrated configs & proxy binding.
+		acct3, err := s.GetAccount(ctx, a3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if acct3.ProxyID != proxyID || acct3.Config.OAuthProvider != "github" {
+			t.Fatalf("%s: acct3 migration mismatch: proxy_id=%d oauth=%q", stage, acct3.ProxyID, acct3.Config.OAuthProvider)
+		}
+		acct2, err := s.GetAccount(ctx, a2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !acct2.Config.Verification.AutoVerify || acct2.Config.CheckIn.PagePath != "/welfare" {
+			t.Fatalf("%s: acct2 config mismatch: %+v", stage, acct2.Config)
+		}
+		acct6, err := s.GetAccount(ctx, a6)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if acct6.Config.BrowserSPA.LocalTokenKey != "auth_token" || acct6.Config.Verification.ResponseURL != "/api/v1/checkin" {
+			t.Fatalf("%s: acct6 config mismatch: %+v", stage, acct6.Config)
+		}
+
+		// Check runtime states migrated cleanly.
+		rt2, _, err := s.GetAccountRuntimeState(ctx, a2)
+		if err != nil || !bytes.Contains(rt2.ResidentState, []byte("res-2")) {
+			t.Fatalf("%s: acct2 resident state missing: err=%v rt=%+v", stage, err, rt2)
+		}
+		rt8, _, err := s.GetAccountRuntimeState(ctx, a8)
+		if err != nil || len(rt8.BrowserCookies) != 1 || rt8.BrowserCookies[0].Value != "cf8" || rt8.ChallengeOrigin != "https://s8.example.test" {
+			t.Fatalf("%s: acct8 runtime state mismatch: err=%v rt=%+v", stage, err, rt8)
+		}
+
+		// Check legacy settings: schedule preserved intact, dashboard_preferences split into evidence_preferences, resident_state migrated & deleted.
+		var sched map[string]any
+		if ok, err := s.GetSetting(ctx, "schedule", &sched); err != nil || !ok || sched["checkin_at"] != "08:15" || sched["timezone"] != "Asia/Shanghai" {
+			t.Fatalf("%s: schedule setting should be preserved intact: ok=%t err=%v val=%+v", stage, ok, err, sched)
+		}
+		var evPref struct {
+			RetainRedactedScreenshots bool `json:"retain_redacted_screenshots"`
+		}
+		if ok, err := s.GetSetting(ctx, "evidence_preferences", &evPref); err != nil || !ok || !evPref.RetainRedactedScreenshots {
+			t.Fatalf("%s: evidence_preferences not migrated: ok=%t err=%v val=%+v", stage, ok, err, evPref)
+		}
+		var dashPref map[string]any
+		if ok, err := s.GetSetting(ctx, "dashboard_preferences", &dashPref); err != nil || !ok {
+			t.Fatalf("%s: dashboard_preferences missing: ok=%t err=%v", stage, ok, err)
+		}
+		if _, leaked := dashPref["retain_redacted_screenshots"]; leaked {
+			t.Fatalf("%s: retain_redacted_screenshots should be stripped from dashboard_preferences: %+v", stage, dashPref)
+		}
+		var legacyResCount int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM settings WHERE key LIKE 'browser.resident_state.%'`).Scan(&legacyResCount); err != nil || legacyResCount != 0 {
+			t.Fatalf("%s: legacy resident_state settings remaining=%d err=%v", stage, legacyResCount, err)
+		}
+		// Check proxy encrypted payload stripped legacy account_id while preserving credentials.
+		p, err := s.GetProxy(ctx, proxyID)
+		if err != nil || p.Username != "puser" || p.Password != "ppass" {
+			t.Fatalf("%s: proxy credentials lost: err=%v proxy=%+v", stage, err, p)
+		}
+	}
+
+	store1, err := Open(dataDir, vault)
+	if err != nil {
+		t.Fatalf("first Open failed: %v", err)
+	}
+	verify(store1, "after first v6->v7 upgrade")
+	if err := store1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store2, err := Open(dataDir, vault)
+	if err != nil {
+		t.Fatalf("second Open (idempotency check) failed: %v", err)
+	}
+	defer store2.Close()
+	verify(store2, "after second idempotent open")
+}

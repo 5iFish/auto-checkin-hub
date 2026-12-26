@@ -157,3 +157,48 @@ func TestAccountConfigDirectClearAndAliasCanonicalization(t *testing.T) {
 		t.Fatalf("existing secret must be preserved when omitted on update: %+v", updated.ConfiguredSecrets)
 	}
 }
+
+func TestAccountConfigNormalizationOnCreateAndUpdate(t *testing.T) {
+	ctx := context.Background()
+	store := testSub2Store(t)
+	service := NewService(store, provider.NewRegistry(newapi.New(nil), sub2api.New(nil)), nil, nil)
+
+	created, err := service.Create(ctx, Input{
+		Name: "norm-test", SiteType: provider.SiteNewAPI, BaseURL: "https://newapi.example",
+		AuthMode: "oauth", CheckInMode: "browser_action",
+		Config: &storage.AccountConfig{
+			UserID:        " 42 ",
+			OAuthProvider: "  GitHub ",
+			CheckIn: storage.CheckInConfig{
+				PagePath: " /welfare ",
+			},
+		},
+		Secrets: map[string]string{
+			"oauth_cookie": "user_session=abc",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create with unnormalized config should succeed after Normalize(): %v", err)
+	}
+	if created.Config.OAuthProvider != "github" || created.Config.UserID != "42" || created.Config.CheckIn.PagePath != "/welfare" {
+		t.Fatalf("expected normalized config on create, got %+v", created.Config)
+	}
+
+	updated, err := service.Update(ctx, created.ID, Input{
+		Name: "norm-test", SiteType: provider.SiteNewAPI, BaseURL: "https://newapi.example",
+		AuthMode: "oauth", CheckInMode: "browser_action",
+		Config: &storage.AccountConfig{
+			UserID:        " 99 ",
+			OAuthProvider: "  LinuxDo ",
+			CheckIn: storage.CheckInConfig{
+				PagePath: " /console ",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("update with unnormalized config should succeed after Normalize(): %v", err)
+	}
+	if updated.Config.OAuthProvider != "linuxdo" || updated.Config.UserID != "99" || updated.Config.CheckIn.PagePath != "/console" {
+		t.Fatalf("expected normalized config on update, got %+v", updated.Config)
+	}
+}

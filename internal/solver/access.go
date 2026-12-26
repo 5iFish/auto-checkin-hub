@@ -56,8 +56,7 @@ func StoreResolver(store *storage.Store) func(context.Context, provider.Challeng
 			versions[name] = record.Version
 			text[name] = string(record.Value)
 		}
-		cfg := account.Config
-		cfg.Normalize()
+		cfg := account.Config.Normalize()
 		access := Access{
 			AccountID:          account.ID,
 			ProfileKey:         fmt.Sprintf("account:%d", account.ID),
