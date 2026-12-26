@@ -25,7 +25,11 @@ import (
 //go:embed static/*
 var assets embed.FS
 
-const settingsKey = "schedule"
+const (
+	settingsKey               = "schedule"
+	engineDiagSuccessCacheTTL = 30 * time.Minute
+	engineDiagFailureCacheTTL = 2 * time.Minute
+)
 
 var Version = "dev"
 
@@ -53,6 +57,8 @@ type Server struct {
 	takeoverMu                  sync.Mutex
 	takeoverTickets             map[string]takeoverTicket
 	version                     string
+	probeEngine                 func(context.Context, string) browser.EngineDiagnostic
+	now                         func() time.Time
 	diagMu                      sync.Mutex
 	diagProbeMu                 sync.Mutex
 	diagCached                  browser.EngineDiagnostic
@@ -109,7 +115,19 @@ func newWithBrowserSessions(cfg config.Config, store *storage.Store, authenticat
 			registered[p.Type()] = p
 		}
 	}
-	s := &Server{config: cfg, store: store, auth: authenticator, providers: registered, accounts: accounts, notifications: notifier, browserSessions: browserManager, takeoverTickets: map[string]takeoverTicket{}, version: Version}
+	s := &Server{
+		config:          cfg,
+		store:           store,
+		auth:            authenticator,
+		providers:       registered,
+		accounts:        accounts,
+		notifications:   notifier,
+		browserSessions: browserManager,
+		takeoverTickets: map[string]takeoverTicket{},
+		version:         Version,
+		probeEngine:     browser.ProbeEngine,
+		now:             time.Now,
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
@@ -199,44 +217,78 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 	}
 	return s.auth.Middleware(next)
 }
+func (s *Server) currentTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func (s *Server) engineDiagCacheValidLocked(bin string, now time.Time) bool {
+	if s.diagCachedAt.IsZero() || s.diagCachedBin != bin {
+		return false
+	}
+	ttl := engineDiagFailureCacheTTL
+	if s.diagCached.Available {
+		ttl = engineDiagSuccessCacheTTL
+	}
+	return now.Sub(s.diagCachedAt) < ttl
+}
+
+// cachedBrowserEngineDiagnostic returns the last lazily-probed browser engine
+// diagnostic without ever spawning a Chromium subprocess on the healthcheck path.
+func (s *Server) cachedBrowserEngineDiagnostic() browser.EngineDiagnostic {
+	bin := strings.TrimSpace(s.config.Browser.Binary)
+	s.diagMu.Lock()
+	defer s.diagMu.Unlock()
+	if !s.diagCachedAt.IsZero() && s.diagCachedBin == bin {
+		return s.diagCached
+	}
+	return browser.EngineDiagnostic{Engine: browser.EngineName}
+}
+
 func (s *Server) browserEngineDiagnostic(ctx context.Context) browser.EngineDiagnostic {
 	bin := strings.TrimSpace(s.config.Browser.Binary)
 	s.diagMu.Lock()
-	if !s.diagCachedAt.IsZero() && s.diagCachedBin == bin && time.Since(s.diagCachedAt) < 30*time.Second {
+	if s.engineDiagCacheValidLocked(bin, s.currentTime()) {
 		cached := s.diagCached
 		s.diagMu.Unlock()
 		return cached
 	}
 	s.diagMu.Unlock()
 
-	// Coalesce concurrent cache-miss probes so health/system-info bursts only
+	// Coalesce concurrent cache-miss probes so system-info bursts only
 	// probe local Chromium availability once.
 	s.diagProbeMu.Lock()
 	defer s.diagProbeMu.Unlock()
 
 	s.diagMu.Lock()
-	if !s.diagCachedAt.IsZero() && s.diagCachedBin == bin && time.Since(s.diagCachedAt) < 30*time.Second {
+	if s.engineDiagCacheValidLocked(bin, s.currentTime()) {
 		cached := s.diagCached
 		s.diagMu.Unlock()
 		return cached
 	}
 	s.diagMu.Unlock()
 
+	probeFn := s.probeEngine
+	if probeFn == nil {
+		probeFn = browser.ProbeEngine
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	diag := browser.ProbeEngine(probeCtx, bin)
+	diag := probeFn(probeCtx, bin)
 	if ctx.Err() == nil {
 		s.diagMu.Lock()
 		s.diagCached = diag
 		s.diagCachedBin = bin
-		s.diagCachedAt = time.Now()
+		s.diagCachedAt = s.currentTime()
 		s.diagMu.Unlock()
 	}
 	return diag
 }
 
-func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	diag := s.browserEngineDiagnostic(r.Context())
+func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
+	diag := s.cachedBrowserEngineDiagnostic()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "ok",
 		"browser_engine": map[string]any{

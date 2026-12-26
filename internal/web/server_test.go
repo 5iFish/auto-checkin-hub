@@ -7,10 +7,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/account"
 	"github.com/5iFish/auto-checkin-hub/internal/auth"
+	"github.com/5iFish/auto-checkin-hub/internal/browser"
 	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/engine"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
@@ -222,5 +226,133 @@ func TestLoginRejectsMalformedInputAndMethodMismatch(t *testing.T) {
 	}
 	if response := doRequest(handler, http.MethodPut, "/api/v1/settings", "invalid-session", []byte(`{}`)); response.Code != http.StatusUnauthorized {
 		t.Fatalf("invalid session should return 401, got %d", response.Code)
+	}
+}
+
+func TestHealthNeverProbesChromiumAndSystemInfoCachesDiagnostics(t *testing.T) {
+	vault, err := storage.NewVault(bytes.Repeat([]byte{5}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(t.TempDir(), vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	authenticator, err := auth.New(auth.Config{AdminToken: "health-probe-token", SessionKey: vault.DeriveKey("session-signing")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var clockMu sync.Mutex
+	fakeNow := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		fakeNow = fakeNow.Add(d)
+		clockMu.Unlock()
+	}
+
+	var probes atomic.Int32
+	var nextDiagMu sync.Mutex
+	nextDiag := browser.EngineDiagnostic{
+		Engine:    browser.EngineName,
+		Available: true,
+		Version:   "Chromium 135.0.0.0",
+	}
+
+	handler := NewWithOptions(
+		config.Default(),
+		store,
+		authenticator,
+		[]provider.SiteProvider{testProvider{}},
+		nil,
+		nil,
+		nil,
+		func(s *Server) {
+			s.now = func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return fakeNow
+			}
+			s.probeEngine = func(_ context.Context, _ string) browser.EngineDiagnostic {
+				probes.Add(1)
+				nextDiagMu.Lock()
+				defer nextDiagMu.Unlock()
+				return nextDiag
+			}
+		},
+	)
+
+	// Repeated /api/v1/health calls must NEVER invoke browser.ProbeEngine.
+	for i := 0; i < 5; i++ {
+		res := doRequest(handler, http.MethodGet, "/api/v1/health", "", nil)
+		if res.Code != http.StatusOK {
+			t.Fatalf("health #%d status=%d body=%s", i, res.Code, res.Body.String())
+		}
+		if !strings.Contains(res.Body.String(), `"status":"ok"`) || !strings.Contains(res.Body.String(), browser.EngineName) {
+			t.Fatalf("health #%d missing status/engine: %s", i, res.Body.String())
+		}
+	}
+	if got := probes.Load(); got != 0 {
+		t.Fatalf("/api/v1/health must not spawn chromium probes, got %d", got)
+	}
+
+	// /api/v1/system/info lazily probes once and caches success for 30m.
+	info1 := doRequest(handler, http.MethodGet, "/api/v1/system/info", "health-probe-token", nil)
+	if info1.Code != http.StatusOK || !strings.Contains(info1.Body.String(), `"Chromium 135.0.0.0"`) {
+		t.Fatalf("system info #1 unexpected: %d %s", info1.Code, info1.Body.String())
+	}
+	if got := probes.Load(); got != 1 {
+		t.Fatalf("expected 1 probe after system/info, got %d", got)
+	}
+
+	// Subsequent /api/v1/health reflects cached version while still triggering 0 new probes.
+	healthCached := doRequest(handler, http.MethodGet, "/api/v1/health", "", nil)
+	if healthCached.Code != http.StatusOK || !strings.Contains(healthCached.Body.String(), `"Chromium 135.0.0.0"`) {
+		t.Fatalf("health did not reflect cached diagnostic: %d %s", healthCached.Code, healthCached.Body.String())
+	}
+	if got := probes.Load(); got != 1 {
+		t.Fatalf("health unexpectedly triggered probe: got %d", got)
+	}
+
+	// Within 30m success TTL, system/info reuses cached result.
+	advance(20 * time.Minute)
+	info2 := doRequest(handler, http.MethodGet, "/api/v1/system/info", "health-probe-token", nil)
+	if info2.Code != http.StatusOK || probes.Load() != 1 {
+		t.Fatalf("expected success cache hit within 30m: code=%d probes=%d", info2.Code, probes.Load())
+	}
+
+	// After 30m, system/info re-probes and caches failure for 2m.
+	nextDiagMu.Lock()
+	nextDiag = browser.EngineDiagnostic{Engine: browser.EngineName, Available: false}
+	nextDiagMu.Unlock()
+	advance(15 * time.Minute)
+	info3 := doRequest(handler, http.MethodGet, "/api/v1/system/info", "health-probe-token", nil)
+	if info3.Code != http.StatusOK || !strings.Contains(info3.Body.String(), `"available":false`) || probes.Load() != 2 {
+		t.Fatalf("expected re-probe after 30m success TTL: code=%d probes=%d body=%s", info3.Code, probes.Load(), info3.Body.String())
+	}
+
+	// Within 2m failure TTL, system/info uses cached failure.
+	advance(1 * time.Minute)
+	info4 := doRequest(handler, http.MethodGet, "/api/v1/system/info", "health-probe-token", nil)
+	if info4.Code != http.StatusOK || probes.Load() != 2 {
+		t.Fatalf("expected failure cache hit within 2m: code=%d probes=%d", info4.Code, probes.Load())
+	}
+
+	// After 2m failure TTL, system/info re-probes and recovers.
+	nextDiagMu.Lock()
+	nextDiag = browser.EngineDiagnostic{Engine: browser.EngineName, Available: true, Version: "Chromium 136.0.0.0"}
+	nextDiagMu.Unlock()
+	advance(2 * time.Minute)
+	info5 := doRequest(handler, http.MethodGet, "/api/v1/system/info", "health-probe-token", nil)
+	if info5.Code != http.StatusOK || !strings.Contains(info5.Body.String(), `"Chromium 136.0.0.0"`) || probes.Load() != 3 {
+		t.Fatalf("expected recovery probe after 2m failure TTL: code=%d probes=%d body=%s", info5.Code, probes.Load(), info5.Body.String())
+	}
+
+	// Health still never triggers probes even after TTL expires.
+	advance(1 * time.Hour)
+	_ = doRequest(handler, http.MethodGet, "/api/v1/health", "", nil)
+	if got := probes.Load(); got != 3 {
+		t.Fatalf("health triggered probe after cache expiry: got %d", got)
 	}
 }
