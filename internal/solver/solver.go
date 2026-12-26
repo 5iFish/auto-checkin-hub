@@ -81,16 +81,17 @@ type Options struct {
 }
 
 const (
-	defaultTurnstileWaitSteps    = 12
-	defaultChallengeWaitTimeout  = 75 * time.Second
-	challengeWaitIncrement       = 2 * time.Second
-	browserActionSettleChecks    = 3
-	postLoginWaitChecks          = 5
-	maxConsecutiveVLMFailures    = 3
-	maxConsecutiveUnverifiedDone = 3
-	maxConsecutiveStaticRetries  = 2
-	maxServerErrorReloads        = 2
-	proxyProbeTimeout            = 10 * time.Second
+	defaultTurnstileWaitSteps       = 12
+	defaultChallengeWaitTimeout     = 75 * time.Second
+	challengeWaitIncrement          = 2 * time.Second
+	browserActionSettleChecks       = 3
+	postLoginWaitChecks             = 5
+	maxConsecutiveVLMFailures       = 3
+	maxConsecutiveUnverifiedDone    = 3
+	maxConsecutiveStaticRetries     = 2
+	maxConsecutiveNoProgressScrolls = 2
+	maxServerErrorReloads           = 2
+	proxyProbeTimeout               = 10 * time.Second
 )
 
 func defaultSolverTimeout() time.Duration {

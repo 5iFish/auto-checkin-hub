@@ -12,14 +12,21 @@ import (
 // loopGuard encapsulates consecutive failure/retry/unverified-done counters
 // so the FSM stops early instead of burning step budget on static or broken loops.
 type loopGuard struct {
-	consecutiveVLMFailures    int
-	lastVLMErr                *ClassifiedError
-	consecutiveUnverifiedDone int
-	consecutiveStaticRetries  int
-	lastRetryStep             int
-	lastRetryState            browser.State
-	lastRetryImage            []byte
-	lastRetryTree             string
+	consecutiveVLMFailures         int
+	lastVLMErr                     *ClassifiedError
+	consecutiveUnverifiedDone      int
+	consecutiveStaticRetries       int
+	lastRetryStep                  int
+	lastRetryState                 browser.State
+	lastRetryImage                 []byte
+	lastRetryTree                  string
+	consecutiveNoProgressScrolls   int
+	stalledScrollDir               string
+	pendingScrollDir               string
+	pendingScrollURL               string
+	pendingScrollImage             []byte
+	pendingScrollTree              string
+	pendingScrollAlreadyCountedDir string
 }
 
 func (g *loopGuard) recordVLMFailure(category string) (int, *ClassifiedError, bool) {
@@ -82,6 +89,82 @@ func (g *loopGuard) recordUnverifiedDone() bool {
 
 func (g *loopGuard) resetUnverifiedDone() {
 	g.consecutiveUnverifiedDone = 0
+}
+
+// recordScrollExecuted records an executed scroll action.
+// When the browser reports exact scroll displacement via ScrollStateReporter:
+//   - moved == true resets stall counters (while still comparing snapshots if desired? No, real DOM scroll moved -> progress!).
+//   - moved == false immediately increments the no-progress scroll counter so the next VLM prompt gets ScrollStalledDirection (or stops immediately on the 2nd stall).
+//
+// When outcome == nil (e.g. mock sessions without ScrollStateReporter), it stores the pre-scroll snapshot for comparison against the next snapshot in evaluateScrollProgress.
+func (g *loopGuard) recordScrollExecuted(dir string, state browser.State, snapshot browser.Snapshot, outcome *browser.ScrollOutcome, actionExecuted bool) (stop bool, count int) {
+	dir = strings.ToLower(strings.TrimSpace(dir))
+	if dir == "" {
+		dir = "down"
+	}
+	if outcome != nil {
+		if outcome.Moved {
+			g.resetScrollStall()
+			return false, 0
+		}
+		g.consecutiveNoProgressScrolls++
+		g.stalledScrollDir = dir
+		g.pendingScrollDir = ""
+		g.pendingScrollURL = ""
+		g.pendingScrollImage = nil
+		g.pendingScrollTree = ""
+		g.pendingScrollAlreadyCountedDir = dir
+		if g.consecutiveNoProgressScrolls >= maxConsecutiveNoProgressScrolls && !actionExecuted {
+			return true, g.consecutiveNoProgressScrolls
+		}
+		return false, g.consecutiveNoProgressScrolls
+	}
+	g.pendingScrollDir = dir
+	g.pendingScrollURL = state.URL
+	g.pendingScrollImage = snapshot.Image
+	g.pendingScrollTree = snapshot.SanitizedTree
+	g.pendingScrollAlreadyCountedDir = ""
+	return false, g.consecutiveNoProgressScrolls
+}
+
+// evaluateScrollProgress compares the newly captured snapshot against the pre-scroll
+// snapshot when the browser did not provide a ScrollStateReporter outcome.
+func (g *loopGuard) evaluateScrollProgress(state browser.State, snapshot browser.Snapshot, actionExecuted bool) (stop bool, dir string, count int) {
+	if g.pendingScrollDir == "" {
+		return false, g.stalledScrollDir, g.consecutiveNoProgressScrolls
+	}
+	prevDir := g.pendingScrollDir
+	unchanged := g.pendingScrollURL == state.URL &&
+		g.pendingScrollTree == snapshot.SanitizedTree &&
+		bytes.Equal(g.pendingScrollImage, snapshot.Image)
+	g.pendingScrollDir = ""
+	g.pendingScrollURL = ""
+	g.pendingScrollImage = nil
+	g.pendingScrollTree = ""
+	if unchanged {
+		g.consecutiveNoProgressScrolls++
+		g.stalledScrollDir = prevDir
+		if g.consecutiveNoProgressScrolls >= maxConsecutiveNoProgressScrolls && !actionExecuted {
+			return true, g.stalledScrollDir, g.consecutiveNoProgressScrolls
+		}
+		return false, g.stalledScrollDir, g.consecutiveNoProgressScrolls
+	}
+	g.resetScrollStall()
+	return false, "", 0
+}
+
+func (g *loopGuard) stalledDirection() string {
+	return g.stalledScrollDir
+}
+
+func (g *loopGuard) resetScrollStall() {
+	g.consecutiveNoProgressScrolls = 0
+	g.stalledScrollDir = ""
+	g.pendingScrollDir = ""
+	g.pendingScrollURL = ""
+	g.pendingScrollImage = nil
+	g.pendingScrollTree = ""
+	g.pendingScrollAlreadyCountedDir = ""
 }
 
 func reloadURL(currentURL, fallbackURL string, allowedOrigins []string) string {

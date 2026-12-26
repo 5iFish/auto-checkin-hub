@@ -80,10 +80,12 @@ func (f fsmTestFactory) Open(context.Context, browser.OpenOptions) (browser.Sess
 type fsmTestVision struct {
 	decisions []llm.Decision
 	attempts  []int
+	requests  []llm.DecisionRequest
 }
 
 func (v *fsmTestVision) Decide(_ context.Context, req llm.DecisionRequest) (llm.Decision, string, error) {
 	v.attempts = append(v.attempts, req.Attempt)
+	v.requests = append(v.requests, req)
 	if len(v.decisions) == 0 {
 		return llm.Decision{Action: llm.ActionRetry}, "fsm-vlm", nil
 	}
@@ -454,4 +456,361 @@ func TestFSMBudgetExhaustedPreservesTokenWhenAutoVerifyEnabled(t *testing.T) {
 	if res.Solution.Token != "turnstile-final-token" {
 		t.Fatalf("expected final-step Turnstile token preserved when auto_verify=true, got %q", res.Solution.Token)
 	}
+}
+
+type fsmDOMTestSession struct {
+	*fsmTestSession
+	domState *browser.DOMSnapshot
+}
+
+func (s *fsmDOMTestSession) CaptureDOMState(context.Context, browser.Goal) (*browser.DOMSnapshot, error) {
+	return s.domState, nil
+}
+
+type fsmScrollTestSession struct {
+	*fsmTestSession
+	scrollOutcomes []browser.ScrollOutcome
+	scrollIdx      int
+	snapshots      []browser.Snapshot
+	snapIdx        int
+}
+
+func (s *fsmScrollTestSession) Snapshot(ctx context.Context) (browser.Snapshot, error) {
+	if len(s.snapshots) > 0 {
+		idx := s.snapIdx
+		if idx >= len(s.snapshots) {
+			idx = len(s.snapshots) - 1
+		}
+		s.snapIdx++
+		return s.snapshots[idx], nil
+	}
+	return s.fsmTestSession.Snapshot(ctx)
+}
+
+func (s *fsmScrollTestSession) Execute(ctx context.Context, d llm.Decision) error {
+	if d.Action == llm.ActionScroll {
+		s.scrollIdx++
+	}
+	return s.fsmTestSession.Execute(ctx, d)
+}
+
+func (s *fsmScrollTestSession) LastScrollOutcome() browser.ScrollOutcome {
+	if len(s.scrollOutcomes) == 0 {
+		return browser.ScrollOutcome{Direction: "down", Moved: false}
+	}
+	idx := s.scrollIdx - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(s.scrollOutcomes) {
+		idx = len(s.scrollOutcomes) - 1
+	}
+	return s.scrollOutcomes[idx]
+}
+
+func TestFSMPassivePhaseResolvesAlreadyCheckedInAtStepZeroWithZeroVLMCalls(t *testing.T) {
+	target := "https://apikey.casa/redeem"
+	now := time.Date(2026, 12, 26, 5, 10, 0, 0, time.UTC)
+	sess := &fsmDOMTestSession{
+		fsmTestSession: &fsmTestSession{
+			states: []browser.State{
+				{URL: target, DocumentStatus: http.StatusOK, Ready: true, PageObserved: true},
+			},
+			cookies: []browser.Cookie{{Name: "session", Value: "tok", Domain: "apikey.casa", Path: "/"}},
+		},
+		domState: &browser.DOMSnapshot{
+			URL:        target,
+			Refs:       []browser.Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
+			BodyText:   "每日签到\n今日奖励：$20\n今日已签到\n请先输入有效兑换码，如果过期请联系管理员",
+			Timezone:   "Asia/Shanghai",
+			CapturedAt: now,
+		},
+	}
+	vision := &fsmTestVision{
+		decisions: []llm.Decision{{Action: llm.ActionDone}},
+	}
+	s, err := New(Options{
+		Browser:                fsmTestFactory{session: sess},
+		Vision:                 vision,
+		MaxSteps:               5,
+		PassiveChecks:          2,
+		TurnstilePassiveChecks: 2,
+		PollInterval:           time.Millisecond,
+		Sleep:                  func(context.Context, time.Duration) error { return nil },
+		Resolve: func(context.Context, provider.ChallengeRequest) (Access, error) {
+			return Access{
+				AccountID:      7,
+				ProfileKey:     "acct:7",
+				AllowedOrigins: []string{"https://apikey.casa"},
+				Goal:           browser.Goal{Kind: "browser_action", Timezone: "Asia/Shanghai"},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	res, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{URL: target})
+	if err != nil {
+		t.Fatalf("SolveDetailed: %v", err)
+	}
+	if res.Solution.ActionOutcome != provider.CheckInOutcomeAlreadyCheckedIn {
+		t.Fatalf("expected already_checked_in, got %q", res.Solution.ActionOutcome)
+	}
+	if len(vision.attempts) != 0 {
+		t.Fatalf("expected 0 VLM calls when step=0 passive DOM resolves already_checked_in, got %d", len(vision.attempts))
+	}
+}
+
+func TestFSMPassivePhaseAndPreVLMDetectCheckInPausedAsPermanentWithZeroVLMCalls(t *testing.T) {
+	target := "https://sub.omniai.cc/custom/daily-checkin"
+	now := time.Date(2026, 12, 26, 5, 30, 0, 0, time.UTC)
+	pausedDOM := &browser.DOMSnapshot{
+		URL:        target,
+		BodyText:   "Daily Check-in\n26 Today\nCheck-in is paused\nClaimed",
+		Timezone:   "Asia/Shanghai",
+		CapturedAt: now,
+	}
+
+	t.Run("step=0 passive DOMStateCapturer stops immediately as permanent checkin_paused", func(t *testing.T) {
+		sess := &fsmDOMTestSession{
+			fsmTestSession: &fsmTestSession{
+				states: []browser.State{
+					{URL: target, DocumentStatus: http.StatusOK, Ready: true, PageObserved: true},
+				},
+			},
+			domState: pausedDOM,
+		}
+		vision := &fsmTestVision{decisions: []llm.Decision{{Action: llm.ActionScroll, Direction: "down", Pixels: 400}}}
+		s, err := New(Options{
+			Browser:                fsmTestFactory{session: sess},
+			Vision:                 vision,
+			MaxSteps:               10,
+			PassiveChecks:          2,
+			TurnstilePassiveChecks: 2,
+			PollInterval:           time.Millisecond,
+			Sleep:                  func(context.Context, time.Duration) error { return nil },
+			Resolve: func(context.Context, provider.ChallengeRequest) (Access, error) {
+				return Access{
+					AccountID:      9,
+					ProfileKey:     "acct:9",
+					AllowedOrigins: []string{"https://sub.omniai.cc"},
+					Goal:           browser.Goal{Kind: "browser_action", Timezone: "Asia/Shanghai"},
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = s.SolveDetailed(context.Background(), provider.ChallengeRequest{URL: target})
+		var classified *ClassifiedError
+		if !errors.As(err, &classified) || classified.Category != "checkin_paused" || !classified.NonRetryable() {
+			t.Fatalf("expected permanent checkin_paused error, got %v", err)
+		}
+		if len(vision.attempts) != 0 {
+			t.Fatalf("expected 0 VLM calls for paused check-in, got %d", len(vision.attempts))
+		}
+	})
+
+	t.Run("step=1 Snapshot.DOMState stops before VLM call as permanent checkin_paused", func(t *testing.T) {
+		sess := &fsmTestSession{
+			states: []browser.State{
+				{URL: target, DocumentStatus: http.StatusOK, Ready: true, PageObserved: true},
+			},
+			snapshot: browser.Snapshot{
+				Image:         []byte("paused-snap"),
+				MIMEType:      "image/png",
+				Width:         1280,
+				Height:        900,
+				SanitizedTree: "heading[Daily Check-in]",
+				DOMState:      pausedDOM,
+			},
+		}
+		vision := &fsmTestVision{decisions: []llm.Decision{{Action: llm.ActionScroll, Direction: "down", Pixels: 400}}}
+		s, err := New(Options{
+			Browser:                fsmTestFactory{session: sess},
+			Vision:                 vision,
+			MaxSteps:               10,
+			PassiveChecks:          0,
+			TurnstilePassiveChecks: 0,
+			PollInterval:           time.Millisecond,
+			Sleep:                  func(context.Context, time.Duration) error { return nil },
+			Resolve: func(context.Context, provider.ChallengeRequest) (Access, error) {
+				return Access{
+					AccountID:      9,
+					ProfileKey:     "acct:9",
+					AllowedOrigins: []string{"https://sub.omniai.cc"},
+					Goal:           browser.Goal{Kind: "browser_action", Timezone: "Asia/Shanghai"},
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = s.SolveDetailed(context.Background(), provider.ChallengeRequest{URL: target})
+		var classified *ClassifiedError
+		if !errors.As(err, &classified) || classified.Category != "checkin_paused" || !classified.NonRetryable() {
+			t.Fatalf("expected permanent checkin_paused error, got %v", err)
+		}
+		if len(vision.attempts) != 0 {
+			t.Fatalf("expected 0 VLM calls for pre-VLM paused check-in, got %d", len(vision.attempts))
+		}
+	})
+}
+
+func TestFSMNoProgressScrollLoopFeedsHintThenEarlyStopsAsPermanent(t *testing.T) {
+	target := "https://sub.omniai.cc/custom/daily-checkin"
+
+	t.Run("with ScrollStateReporter reporting Moved=false", func(t *testing.T) {
+		sess := &fsmScrollTestSession{
+			fsmTestSession: &fsmTestSession{
+				states: []browser.State{
+					{URL: target, DocumentStatus: http.StatusOK, Ready: true, PageObserved: true},
+				},
+			},
+			scrollOutcomes: []browser.ScrollOutcome{
+				{Direction: "down", Moved: false},
+				{Direction: "down", Moved: false},
+			},
+		}
+		vision := &fsmTestVision{
+			decisions: []llm.Decision{
+				{Action: llm.ActionScroll, Direction: "down", Pixels: 400},
+				{Action: llm.ActionScroll, Direction: "down", Pixels: 400},
+			},
+		}
+		s, err := New(Options{
+			Browser:                fsmTestFactory{session: sess},
+			Vision:                 vision,
+			MaxSteps:               10,
+			PassiveChecks:          0,
+			TurnstilePassiveChecks: 0,
+			PollInterval:           time.Millisecond,
+			Sleep:                  func(context.Context, time.Duration) error { return nil },
+			Resolve: func(context.Context, provider.ChallengeRequest) (Access, error) {
+				return Access{
+					AccountID:      9,
+					ProfileKey:     "acct:9",
+					AllowedOrigins: []string{"https://sub.omniai.cc"},
+					Goal:           browser.Goal{Kind: "browser_action"},
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = s.SolveDetailed(context.Background(), provider.ChallengeRequest{URL: target})
+		var classified *ClassifiedError
+		if !errors.As(err, &classified) || classified.Category != "no_progress_scroll_loop" || !classified.NonRetryable() {
+			t.Fatalf("expected permanent no_progress_scroll_loop error, got %v", err)
+		}
+		if len(vision.requests) != maxConsecutiveNoProgressScrolls {
+			t.Fatalf("expected early stop after %d VLM calls, got %d", maxConsecutiveNoProgressScrolls, len(vision.requests))
+		}
+		if vision.requests[0].ScrollStalledDirection != "" {
+			t.Fatalf("step 1 should have empty ScrollStalledDirection, got %q", vision.requests[0].ScrollStalledDirection)
+		}
+		if vision.requests[1].ScrollStalledDirection != "down" {
+			t.Fatalf("step 2 must receive ScrollStalledDirection=down after first stalled scroll, got %q", vision.requests[1].ScrollStalledDirection)
+		}
+	})
+
+	t.Run("without ScrollStateReporter uses unchanged snapshot comparison", func(t *testing.T) {
+		sess := &fsmTestSession{
+			states: []browser.State{
+				{URL: target, DocumentStatus: http.StatusOK, Ready: true, PageObserved: true},
+			},
+		}
+		vision := &fsmTestVision{
+			decisions: []llm.Decision{
+				{Action: llm.ActionScroll, Direction: "down", Pixels: 400},
+				{Action: llm.ActionScroll, Direction: "down", Pixels: 400},
+				{Action: llm.ActionScroll, Direction: "down", Pixels: 400},
+			},
+		}
+		s, err := New(Options{
+			Browser:                fsmTestFactory{session: sess},
+			Vision:                 vision,
+			MaxSteps:               10,
+			PassiveChecks:          0,
+			TurnstilePassiveChecks: 0,
+			PollInterval:           time.Millisecond,
+			Sleep:                  func(context.Context, time.Duration) error { return nil },
+			Resolve: func(context.Context, provider.ChallengeRequest) (Access, error) {
+				return Access{
+					AccountID:      9,
+					ProfileKey:     "acct:9",
+					AllowedOrigins: []string{"https://sub.omniai.cc"},
+					Goal:           browser.Goal{Kind: "browser_action"},
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = s.SolveDetailed(context.Background(), provider.ChallengeRequest{URL: target})
+		var classified *ClassifiedError
+		if !errors.As(err, &classified) || classified.Category != "no_progress_scroll_loop" || !classified.NonRetryable() {
+			t.Fatalf("expected permanent no_progress_scroll_loop error, got %v", err)
+		}
+		if len(vision.requests) != maxConsecutiveNoProgressScrolls {
+			t.Fatalf("expected early stop at %d VLM calls without extra 3rd call, got %d", maxConsecutiveNoProgressScrolls, len(vision.requests))
+		}
+		if vision.requests[1].ScrollStalledDirection != "down" {
+			t.Fatalf("step 2 must receive ScrollStalledDirection=down, got %q", vision.requests[1].ScrollStalledDirection)
+		}
+	})
+
+	t.Run("moving scroll resets stall counter", func(t *testing.T) {
+		sess := &fsmScrollTestSession{
+			fsmTestSession: &fsmTestSession{
+				states: []browser.State{
+					{URL: target, DocumentStatus: http.StatusOK, Ready: true, PageObserved: true},
+				},
+			},
+			scrollOutcomes: []browser.ScrollOutcome{
+				{Direction: "down", Moved: true, DeltaY: 400},
+				{Direction: "down", Moved: true, DeltaY: 400},
+			},
+		}
+		vision := &fsmTestVision{
+			decisions: []llm.Decision{
+				{Action: llm.ActionScroll, Direction: "down", Pixels: 400},
+				{Action: llm.ActionScroll, Direction: "down", Pixels: 400},
+				{Action: llm.ActionFailed},
+			},
+		}
+		s, err := New(Options{
+			Browser:                fsmTestFactory{session: sess},
+			Vision:                 vision,
+			MaxSteps:               5,
+			PassiveChecks:          0,
+			TurnstilePassiveChecks: 0,
+			PollInterval:           time.Millisecond,
+			Sleep:                  func(context.Context, time.Duration) error { return nil },
+			Resolve: func(context.Context, provider.ChallengeRequest) (Access, error) {
+				return Access{
+					AccountID:      9,
+					ProfileKey:     "acct:9",
+					AllowedOrigins: []string{"https://sub.omniai.cc"},
+					Goal:           browser.Goal{Kind: "browser_action"},
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, err = s.SolveDetailed(context.Background(), provider.ChallengeRequest{URL: target})
+		var classified *ClassifiedError
+		if errors.As(err, &classified) && classified.Category == "no_progress_scroll_loop" {
+			t.Fatalf("moving scroll must not trigger no_progress_scroll_loop: %v", err)
+		}
+		if len(vision.requests) != 3 {
+			t.Fatalf("expected 3 VLM calls (2 moving scrolls + 1 failed), got %d", len(vision.requests))
+		}
+		for i, req := range vision.requests {
+			if req.ScrollStalledDirection != "" {
+				t.Fatalf("step %d should have empty ScrollStalledDirection when scroll moved, got %q", i+1, req.ScrollStalledDirection)
+			}
+		}
+	})
 }

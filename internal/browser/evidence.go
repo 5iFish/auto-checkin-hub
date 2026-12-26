@@ -702,17 +702,117 @@ type domCheckInAnalysis struct {
 
 var domDatePattern = regexp.MustCompile(`\b(20\d{2})[-/.](0?[1-9]|1[0-2])[-/.](0?[1-9]|[12]\d|3[01])\b`)
 
+var historicalCheckInStatsPattern = regexp.MustCompile(`(?:已签到\s*\d+\s*天|累计(?:已)?签到\s*\d+|连续(?:已)?签到\s*\d+|本月(?:已)?签到\s*\d+|共(?:已)?签到\s*\d+|checked\s+in\s+(?:for\s+)?\d+\s+days?|\d+\s+days?\s+checked\s+in|total\s+check-?ins?\s*[:：]?\s*\d+)`)
+
+func hasDOMCheckInFailureLine(lower string) bool {
+	if lower == "" {
+		return false
+	}
+	for _, bad := range []string{
+		"签到失败", "打卡失败", "领取失败", "无法签到", "无法领取",
+		"签到未成功", "领取未成功", "未能签到", "未能领取", "签到异常", "领取异常",
+		"名额已满", "已抢光", "已领完", "已发完", "系统维护", "维护中", "暂不可用",
+		"请求过于频繁", "操作过于频繁", "请先登录", "未登录", "登录已过期", "登录已失效", "请重新登录",
+		"验证失败", "人机验证失败",
+		"check-in failed", "checkin failed", "failed to check in",
+		"claim failed", "failed to claim", "unable to claim", "cannot claim", "could not check in",
+		"check-in error", "checkin error", "claim error",
+		"not successful", "unsuccessful",
+		"sold out", "quota full", "limit reached", "under maintenance", "temporarily unavailable",
+		"please login", "please sign in", "login required", "session expired",
+		"rate limit", "too many requests", "verification failed", "challenge failed", "captcha failed",
+	} {
+		if strings.Contains(lower, bad) {
+			return true
+		}
+	}
+	return false
+}
+
 func domHasFailureState(dom *DOMSnapshot) bool {
 	if dom == nil {
 		return false
 	}
 	for _, rawLine := range strings.Split(dom.BodyText, "\n") {
 		line := normalizeMatchText(rawLine)
-		if line != "" && !containsHistoricalDate(line, dom.CapturedAt, dom.Timezone) && hasNetworkFailureOrBlockedMessage(line) {
+		if line != "" && !containsHistoricalDate(line, dom.CapturedAt, dom.Timezone) && hasDOMCheckInFailureLine(line) {
 			return true
 		}
 	}
 	return false
+}
+
+var pausedCheckInPhrases = []string{
+	"check-in is paused", "checkin is paused", "check in is paused",
+	"daily check-in is paused", "daily check-in paused",
+	"check-in paused", "checkin paused", "check in paused",
+	"check-in is suspended", "check-in suspended",
+	"check-in temporarily paused", "check-in has been paused",
+	"check-in is temporarily disabled", "check-in is closed", "check-in closed",
+	"签到已暂停", "暂停签到", "每日签到已暂停", "今日签到已暂停", "今日暂停签到",
+	"签到功能已暂停", "签到暂停", "已暂停签到", "暂停每日签到",
+	"签到暂未开放", "签到功能已关闭", "签到已关闭",
+}
+
+func isConditionalPausedLine(lower string) bool {
+	for _, cond := range []string{"如果", "若", "如需", "说明", "规则", "if ", "when ", "rules", "guide"} {
+		if strings.Contains(lower, cond) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesPausedCheckInLine(lower string) bool {
+	if lower == "" || len([]rune(lower)) > 200 || isConditionalPausedLine(lower) {
+		return false
+	}
+	for _, phrase := range pausedCheckInPhrases {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+// EvaluateDOMPaused deterministically identifies pages where daily check-in is
+// explicitly paused/suspended/closed and no actionable, completed, or failure
+// check-in state is present.
+func EvaluateDOMPaused(dom *DOMSnapshot, allowedOrigins []string) (string, bool) {
+	if dom == nil || !AllowedURL(dom.URL, allowedOrigins) {
+		return "", false
+	}
+	if domHasFailureState(dom) || dom.SuccessSelectorMatched || dom.AlreadySelectorMatched {
+		return "", false
+	}
+	state := analyzeDOMCheckInState(dom)
+	if len(state.actionableButtons) > 0 || len(state.doneButtons) > 0 || len(state.alreadySignals) > 0 || len(state.successSignals) > 0 {
+		return "", false
+	}
+	now := dom.CapturedAt
+	if now.IsZero() {
+		now = time.Now()
+	}
+	for _, ref := range dom.Refs {
+		role := strings.ToLower(strings.TrimSpace(ref.Role))
+		if role != "button" && role != "" {
+			continue
+		}
+		name := normalizeMatchText(ref.Name)
+		if ref.Disabled && matchesPausedCheckInLine(name) && !containsHistoricalDate(name, now, dom.Timezone) {
+			return "page indicates check-in is paused", true
+		}
+	}
+	for _, rawLine := range strings.Split(dom.BodyText, "\n") {
+		line := normalizeMatchText(rawLine)
+		if line == "" || containsHistoricalDate(line, now, dom.Timezone) {
+			continue
+		}
+		if matchesPausedCheckInLine(line) {
+			return "page indicates check-in is paused", true
+		}
+	}
+	return "", false
 }
 
 func analyzeDOMCheckInState(dom *DOMSnapshot) domCheckInAnalysis {
@@ -740,7 +840,8 @@ func analyzeDOMCheckInState(dom *DOMSnapshot) domCheckInAnalysis {
 		if !isButtonRole && !isExplicitActionLink {
 			continue
 		}
-		if (isDoneButtonLabel(name) || (ref.Disabled && isDisabledCycleClaimedButtonLabel(name))) && !containsHistoricalDate(name, now, dom.Timezone) {
+		isBareDone := name == "已签到" || name == "checked in"
+		if ((isDoneButtonLabel(name) && (!isBareDone || ref.Disabled)) || (ref.Disabled && isDisabledCycleClaimedButtonLabel(name))) && !containsHistoricalDate(name, now, dom.Timezone) {
 			out.doneButtons = append(out.doneButtons, ref.ID)
 			out.doneButtonKeys[name+"|done"] = true
 			continue
@@ -838,6 +939,9 @@ var alreadyTextPhrases = []string{
 }
 
 func isNegatedOrInstructionalCheckInLine(line string) bool {
+	if historicalCheckInStatsPattern.MatchString(line) {
+		return true
+	}
 	if isInstructionalOrConditionalCheckInMessage(line) && !hasExplicitCurrentAlreadyMessage(line) {
 		return true
 	}

@@ -129,6 +129,21 @@ func (s *Solver) verifyPageCheckIn(ctx context.Context, session browser.Session,
 				state.EvidenceLevel, state.EvidenceSummary = provider.EvidenceDOMState, summary
 				return state, true, nil
 			}
+			if !actionExecuted {
+				if summary, paused := browser.EvaluateDOMPaused(afterDOM, a.AllowedOrigins); paused {
+					failure := pausedCheckInError()
+					extra := map[string]any{
+						"engine":           browser.EngineName,
+						"error_category":   failure.Category,
+						"evidence_level":   string(provider.EvidenceDOMState),
+						"evidence_summary": summary,
+					}
+					if traceErr := s.trace(ctx, request, a, round, step, "verify", "paused", "", s.options.Now(), nil, nil, extra); traceErr != nil {
+						return state, false, errors.Join(failure, traceErr)
+					}
+					return state, false, failure
+				}
+			}
 		}
 		if i+1 < browserActionSettleChecks {
 			if err := s.options.Sleep(ctx, s.options.PollInterval); err != nil {

@@ -157,6 +157,20 @@ type DOMStateCapturer interface {
 	CaptureDOMState(context.Context, Goal) (*DOMSnapshot, error)
 }
 
+// ScrollOutcome reports the actual scroll displacement observed after ActionScroll.
+type ScrollOutcome struct {
+	Direction string
+	Moved     bool
+	DeltaX    int
+	DeltaY    int
+}
+
+// ScrollStateReporter is an optional Session capability implemented by native
+// go-rod CDP sessions so the solver can detect no-progress scrolls reliably.
+type ScrollStateReporter interface {
+	LastScrollOutcome() ScrollOutcome
+}
+
 func Origin(raw string) (string, error) {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {

@@ -475,3 +475,86 @@ func TestSameOriginIframeMaskingAndLocalTextExtraction(t *testing.T) {
 		}
 	}
 }
+
+func TestMaskScriptExcludesNonSecretInputsAndNewScriptsPreserveSecurityBoundaries(t *testing.T) {
+	if !strings.Contains(maskOverlayScript, "checkbox|radio|button|submit|reset") {
+		t.Fatal("maskOverlayScript must exempt checkbox/radio/button/submit/reset inputs from generic redaction")
+	}
+	if !strings.Contains(maskOverlayScript, `e.matches('[data-sensitive],[autocomplete="one-time-code"]')`) {
+		t.Fatal("maskOverlayScript must still mask checkbox/button inputs explicitly marked data-sensitive or one-time-code")
+	}
+	for _, script := range []struct {
+		name string
+		src  string
+	}{
+		{"sameOriginIframesLoadingScript", sameOriginIframesLoadingScript},
+		{"sameOriginFrameButtonsScript", sameOriginFrameButtonsScript},
+		{"scrollContainerScript", scrollContainerScript},
+	} {
+		for _, required := range []string{
+			"origin!==topOrigin",
+			"!allowed.includes(origin)",
+			"catch(_){return '';}",
+			"hasAttribute('sandbox')",
+			"hasAttribute('srcdoc')",
+			"location.hash",
+			"sso|2fa|mfa|totp|challenge",
+			"toUpperCase()",
+			"http:",
+			"https:",
+			"IFRAME",
+		} {
+			if !strings.Contains(script.src, required) {
+				t.Errorf("%s missing same-origin boundary guard %q", script.name, required)
+			}
+		}
+		for _, forbidden := range []string{"e.value", "document.cookie", "localStorage", "allowed.length>0"} {
+			if strings.Contains(script.src, forbidden) {
+				t.Errorf("%s must never contain %q", script.name, forbidden)
+			}
+		}
+	}
+}
+
+func TestBuildResidentStorageRestoreScript(t *testing.T) {
+	script, ok := buildResidentStorageRestoreScript(
+		"https://apikey.casa",
+		[]residentStorageItem{
+			{Key: "theme", Value: "dark"},
+			{Key: "user_password", Value: "secret"},
+			{Key: "totp_seed", Value: "123456"},
+		},
+		[]residentStorageItem{
+			{Key: "tab_state", Value: "redeem"},
+			{Key: "captcha_token", Value: "skip-me"},
+		},
+	)
+	if !ok {
+		t.Fatal("expected buildResidentStorageRestoreScript to produce script")
+	}
+	for _, want := range []string{
+		"window.top !== window",
+		"location.origin !== expectedOrigin",
+		"localStorage.getItem(item.key) === null",
+		"sessionStorage.getItem(item.key) === null",
+		`"https://apikey.casa"`,
+		`"theme"`,
+		`"tab_state"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("restore script missing %q: %s", want, script)
+		}
+	}
+	for _, forbidden := range []string{"user_password", "totp_seed", "captcha_token"} {
+		if strings.Contains(script, forbidden) {
+			t.Errorf("restore script leaked sensitive key %q", forbidden)
+		}
+	}
+
+	if _, ok := buildResidentStorageRestoreScript("https://apikey.casa", []residentStorageItem{{Key: "password", Value: "x"}}, nil); ok {
+		t.Fatal("expected ok=false when only sensitive keys remain")
+	}
+	if _, ok := buildResidentStorageRestoreScript("javascript:alert(1)", []residentStorageItem{{Key: "k", Value: "v"}}, nil); ok {
+		t.Fatal("expected ok=false for non-http(s) origin")
+	}
+}

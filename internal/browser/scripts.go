@@ -10,7 +10,8 @@ const maskOverlayScript = `(secrets,tokenSelector,allowedOrigins) => {
  const allowed=(allowedOrigins||[]).map(v=>{try{return new URL(String(v||'')).origin.toLowerCase();}catch(_){return '';}}).filter(Boolean);
  const topOrigin=(location.origin||'').toLowerCase();
  const masks=[];
- const sensitive=e=>e.matches('input,textarea,[contenteditable]:not([contenteditable="false"]),[data-sensitive],[autocomplete="one-time-code"]')||/password|secret|token|otp|totp|api.?key/i.test((e.name||'')+' '+(e.id||''));
+ const nonSecretInput=e=>(e.tagName||'').toUpperCase()==='INPUT'&&/^(?:checkbox|radio|button|submit|reset)$/i.test(e.type||'');
+ const sensitive=e=>(!nonSecretInput(e)&&e.matches('input,textarea,[contenteditable]:not([contenteditable="false"]),[data-sensitive],[autocomplete="one-time-code"]'))||e.matches('[data-sensitive],[autocomplete="one-time-code"]')||/password|secret|token|otp|totp|api.?key/i.test((e.name||'')+' '+(e.id||''));
  const canEnterFrame=(frame,depth)=>{
   if(depth>=4)return null;
   try{
@@ -165,6 +166,202 @@ const sameOriginFrameSelectorVisibleScript = `(selector,allowedOrigins) => {
   return false;
  };
  return walk(document,0);
+}`
+
+// sameOriginIframesLoadingScript 检查顶层页面中是否存在仍处于加载中的合法同源内容 iframe，
+// 让 Snapshot / CaptureDOMState 在遮罩与文本采集前短暂等待其就绪，避免首帧整块涂黑或漏读。
+const sameOriginIframesLoadingScript = `(allowedOrigins) => {
+ const allowed=(allowedOrigins||[]).map(v=>{try{return new URL(String(v||'')).origin.toLowerCase();}catch(_){return '';}}).filter(Boolean);
+ const topOrigin=(location.origin||'').toLowerCase();
+ const authRe=/(?:turnstile|hcaptcha|recaptcha|geetest|captcha|oauth|login|auth|signin|sign-in|sso|2fa|mfa|totp|challenge)/i;
+ const walk=(doc,depth)=>{
+  if(!doc||depth>=4)return false;
+  const win=doc.defaultView||window;
+  const visible=e=>{const r=e.getBoundingClientRect(),s=win.getComputedStyle(e);return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'};
+  const roots=[doc];
+  for(let ri=0;ri<roots.length;ri++){
+   for(const e of roots[ri].querySelectorAll('*')){
+    if(e.shadowRoot)roots.push(e.shadowRoot);
+    if((e.tagName||'').toUpperCase()!=='IFRAME'||!visible(e))continue;
+    try{
+     if(e.hasAttribute('sandbox')||e.hasAttribute('srcdoc'))continue;
+     const rawSrc=(e.getAttribute('src')||'').trim();
+     if(rawSrc){
+      const parsed=new URL(rawSrc,win.location.href);
+      const proto=(parsed.protocol||'').toLowerCase();
+      const srcOrigin=(parsed.origin||'').toLowerCase();
+      const srcPath=((parsed.pathname||'')+(parsed.hash||'')).toLowerCase();
+      if((proto!=='http:'&&proto!=='https:')||!srcOrigin||srcOrigin==='null'||srcOrigin!==topOrigin||!allowed.includes(srcOrigin)||authRe.test(srcPath))continue;
+     }
+     const childDoc=e.contentDocument;
+     const childWin=e.contentWindow;
+     if(!childDoc||!childWin||!childDoc.documentElement||!childDoc.body||childDoc.readyState==='loading')return true;
+     const proto=(childWin.location&&childWin.location.protocol||'').toLowerCase();
+     if(rawSrc&&proto==='about:')return true;
+     if(proto!=='http:'&&proto!=='https:')continue;
+     const origin=(childWin.location&&childWin.location.origin||'').toLowerCase();
+     if(!origin||origin==='null'||origin!==topOrigin)continue;
+     if(!allowed.includes(origin))continue;
+     const path=((childWin.location.pathname||'')+(childWin.location.hash||'')).toLowerCase();
+     if(authRe.test(path))continue;
+     if(walk(childDoc,depth+1))return true;
+    }catch(_){}
+   }
+  }
+  return false;
+ };
+ return walk(document,0);
+}`
+
+// sameOriginFrameButtonsScript 仅用于本地确定性 DOM 证据复核（Tier 2），
+// 收集顶层 shadow DOM 及严格同源白名单内非认证 iframe 中可见按钮的文本与 disabled 状态，
+// 绝不读取 input.value、Cookie 或 localStorage，返回值绝不发给视觉模型或写入日志。
+const sameOriginFrameButtonsScript = `(allowedOrigins) => {
+ const allowed=(allowedOrigins||[]).map(v=>{try{return new URL(String(v||'')).origin.toLowerCase();}catch(_){return '';}}).filter(Boolean);
+ const topOrigin=(location.origin||'').toLowerCase();
+ const out=[];
+ const maxButtons=64;
+ const walk=(doc,depth)=>{
+  if(!doc||depth>=4||out.length>=maxButtons)return;
+  const win=doc.defaultView||window;
+  const visible=e=>{const r=e.getBoundingClientRect(),s=win.getComputedStyle(e);return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'};
+  const roots=[doc];
+  for(let ri=0;ri<roots.length;ri++){
+   for(const e of roots[ri].querySelectorAll('*')){
+    if(out.length>=maxButtons)return;
+    if(e.shadowRoot)roots.push(e.shadowRoot);
+    const tag=(e.tagName||'').toUpperCase();
+    if(tag==='IFRAME'){
+     if(!visible(e))continue;
+     try{
+      if(e.hasAttribute('sandbox')||e.hasAttribute('srcdoc'))continue;
+      const childDoc=e.contentDocument;
+      const childWin=e.contentWindow;
+      if(!childDoc||!childWin||!childDoc.documentElement||!childDoc.body||childDoc.readyState==='loading')continue;
+      const proto=(childWin.location&&childWin.location.protocol||'').toLowerCase();
+      if(proto!=='http:'&&proto!=='https:')continue;
+      const origin=(childWin.location&&childWin.location.origin||'').toLowerCase();
+      if(!origin||origin==='null'||origin!==topOrigin)continue;
+      if(!allowed.includes(origin))continue;
+      const path=((childWin.location.pathname||'')+(childWin.location.hash||'')).toLowerCase();
+      if(/(?:turnstile|hcaptcha|recaptcha|geetest|captcha|oauth|login|auth|signin|sign-in|sso|2fa|mfa|totp|challenge)/i.test(path))continue;
+      walk(childDoc,depth+1);
+     }catch(_){}
+     continue;
+    }
+    const role=(e.getAttribute&&e.getAttribute('role')||'').toLowerCase();
+    if((tag==='BUTTON'||role==='button')&&visible(e)){
+     const label=((e.innerText||e.textContent||e.getAttribute('aria-label')||'')+'').replace(/\s+/g,' ').trim().slice(0,120);
+     if(label){
+      const disabled=!!(e.disabled||e.getAttribute('aria-disabled')==='true'||e.hasAttribute('disabled'));
+      out.push({role:'button',name:label,disabled});
+     }
+    }
+   }
+  }
+ };
+ walk(document,0);
+ return out;
+}`
+
+// scrollContainerScript 在主文档、open shadow DOM 及严格同源白名单非认证 iframe 中寻找
+// 最大面积且沿目标方向仍有滚动余量的可见滚动容器并执行滚动，返回真实位移与中心坐标。
+// 绝不读取 input.value、Cookie 或 localStorage。
+const scrollContainerScript = `(dir,pixels,allowedOrigins) => {
+ const allowed=(allowedOrigins||[]).map(v=>{try{return new URL(String(v||'')).origin.toLowerCase();}catch(_){return '';}}).filter(Boolean);
+ const topOrigin=(location.origin||'').toLowerCase();
+ const dx=dir==='left'?-pixels:dir==='right'?pixels:0;
+ const dy=dir==='up'?-pixels:dir==='down'?pixels:0;
+ const vertical=dir==='up'||dir==='down';
+ let best=null;
+ let fallbackTarget=null;
+ const canScrollDir=(el)=>{
+  if(!el)return false;
+  if(dir==='down')return el.scrollTop+el.clientHeight<el.scrollHeight-1;
+  if(dir==='up')return el.scrollTop>1;
+  if(dir==='right')return el.scrollLeft+el.clientWidth<el.scrollWidth-1;
+  if(dir==='left')return el.scrollLeft>1;
+  return false;
+ };
+ const consider=(el,rect,area,isDocScroll)=>{
+  if(area<=0)return;
+  const cx=rect.left+rect.width/2;
+  const cy=rect.top+rect.height/2;
+  const scrollable=vertical?(el.scrollHeight>el.clientHeight+2):(el.scrollWidth>el.clientWidth+2);
+  if(!scrollable)return;
+  if(!fallbackTarget||area>fallbackTarget.area){fallbackTarget={area,x:cx,y:cy};}
+  if(!canScrollDir(el))return;
+  if(!best||area>best.area||(area===best.area&&!isDocScroll&&best.isDocScroll)){
+   best={el,area,x:cx,y:cy,isDocScroll};
+  }
+ };
+ const walk=(doc,depth,ox,oy)=>{
+  if(!doc||depth>=4)return;
+  const win=doc.defaultView||window;
+  const vw=win.innerWidth||0,vh=win.innerHeight||0;
+  const docEl=doc.scrollingElement||doc.documentElement||doc.body;
+  if(docEl&&vw>0&&vh>0){
+   consider(docEl,{left:ox,top:oy,width:vw,height:vh},vw*vh,true);
+  }
+  const visibleRect=e=>{
+   const r=e.getBoundingClientRect(),s=win.getComputedStyle(e);
+   if(r.width<=0||r.height<=0||s.visibility==='hidden'||s.display==='none')return null;
+   const l=Math.max(0,r.left),t=Math.max(0,r.top),ri=Math.min(vw,r.right),bo=Math.min(vh,r.bottom);
+   if(ri<=l||bo<=t)return null;
+   return {left:ox+l,top:oy+t,width:ri-l,height:bo-t,style:s};
+  };
+  const roots=[doc];
+  for(let ri=0;ri<roots.length;ri++){
+   for(const e of roots[ri].querySelectorAll('*')){
+    if(e.shadowRoot)roots.push(e.shadowRoot);
+    const vr=visibleRect(e);
+    if(!vr)continue;
+    if((e.tagName||'').toUpperCase()==='IFRAME'){
+     try{
+      if(e.hasAttribute('sandbox')||e.hasAttribute('srcdoc'))continue;
+      const childDoc=e.contentDocument;
+      const childWin=e.contentWindow;
+      if(!childDoc||!childWin||!childDoc.documentElement||!childDoc.body||childDoc.readyState==='loading')continue;
+      const proto=(childWin.location&&childWin.location.protocol||'').toLowerCase();
+      if(proto!=='http:'&&proto!=='https:')continue;
+      const origin=(childWin.location&&childWin.location.origin||'').toLowerCase();
+      if(!origin||origin==='null'||origin!==topOrigin)continue;
+      if(!allowed.includes(origin))continue;
+      const path=((childWin.location.pathname||'')+(childWin.location.hash||'')).toLowerCase();
+      if(/(?:turnstile|hcaptcha|recaptcha|geetest|captcha|oauth|login|auth|signin|sign-in|sso|2fa|mfa|totp|challenge)/i.test(path))continue;
+      const fr=e.getBoundingClientRect();
+      walk(childDoc,depth+1,ox+fr.left,oy+fr.top);
+     }catch(_){}
+     continue;
+    }
+    const ov=vertical?(vr.style.overflowY||vr.style.overflow||''):(vr.style.overflowX||vr.style.overflow||'');
+    if(/(?:auto|scroll|overlay)/i.test(ov)){
+     consider(e,vr,vr.width*vr.height,false);
+    }
+   }
+  }
+ };
+ walk(document,0,0,0);
+ if(!best){
+  return {
+   moved:false,
+   deltaX:0,
+   deltaY:0,
+   targetX:fallbackTarget?Math.round(fallbackTarget.x):Math.round((window.innerWidth||1280)/2),
+   targetY:fallbackTarget?Math.round(fallbackTarget.y):Math.round((window.innerHeight||900)/2)
+  };
+ }
+ const beforeX=best.el.scrollLeft,beforeY=best.el.scrollTop;
+ try{best.el.scrollBy({left:dx,top:dy,behavior:'instant'});}catch(_){best.el.scrollLeft=beforeX+dx;best.el.scrollTop=beforeY+dy;}
+ const actualX=Math.round(best.el.scrollLeft-beforeX);
+ const actualY=Math.round(best.el.scrollTop-beforeY);
+ return {
+  moved:Math.abs(actualX)>=1||Math.abs(actualY)>=1,
+  deltaX:actualX,
+  deltaY:actualY,
+  targetX:Math.round(best.x),
+  targetY:Math.round(best.y)
+ };
 }`
 
 // inspectScript 的返回值只在本地判断；token/code 不允许进入视觉提示。

@@ -103,38 +103,171 @@ func (s *rodSession) RestoreResidentState(encoded []byte) error {
 	if len(state.Storages) == 0 {
 		return nil
 	}
-	if err := (proto.DOMStorageEnable{}).Call(s.page); err != nil {
-		log.Printf("browser restore_dom_storage_enable_skipped reason=%v", err)
-		return nil
+	currentOrigin := ""
+	if info, err := s.page.Info(); err == nil && info != nil {
+		if o, oErr := Origin(info.URL); oErr == nil {
+			currentOrigin = o
+		}
 	}
+	domStorageEnabled := false
 	for _, storage := range state.Storages {
 		origin, err := normalizedOrigin(storage.Origin)
 		if err != nil || !AllowedURL(origin, allowedOrigins) {
 			continue
 		}
-		for _, pair := range []struct {
-			local bool
-			items []residentStorageItem
-		}{{true, storage.LocalStorage}, {false, storage.SessionStorage}} {
-			if len(pair.items) == 0 {
+		localItems := filterResidentStorageItems(storage.LocalStorage)
+		sessionItems := filterResidentStorageItems(storage.SessionStorage)
+		if len(localItems) == 0 && len(sessionItems) == 0 {
+			continue
+		}
+		// Only call CDP DOMStorage.setDOMStorageItem directly when the active page
+		// is already on the target origin; on freshly opened about:blank pages
+		// Chromium rejects DOMStorage writes with "-32000 Frame not found for the
+		// given storage id", so we install a one-shot origin-scoped EvalOnNewDocument
+		// hook instead.
+		if currentOrigin != "" && strings.EqualFold(currentOrigin, origin) {
+			if !domStorageEnabled {
+				if err := (proto.DOMStorageEnable{}).Call(s.page); err != nil {
+					log.Printf("browser restore_dom_storage_enable_skipped reason=%v", err)
+				} else {
+					domStorageEnabled = true
+				}
+			}
+			if domStorageEnabled && s.applyDOMStorageDirectLocked(origin, localItems, sessionItems) {
 				continue
 			}
-			id := &proto.DOMStorageStorageID{SecurityOrigin: origin, IsLocalStorage: pair.local}
-			for _, item := range pair.items {
-				if sensitiveStorageKey(item.Key) {
-					continue
-				}
-				if err := (proto.DOMStorageSetDOMStorageItem{StorageID: id, Key: item.Key, Value: item.Value}).Call(s.page); err != nil {
-					// On freshly opened about:blank pages, Chromium rejects DOMStorage
-					// writes for origins without an active frame; cookies + persistent
-					// profile LevelDB already carry session continuity.
-					log.Printf("browser restore_dom_storage_skipped origin=%s local=%t reason=%v", origin, pair.local, err)
-					break
-				}
+		}
+		script, ok := buildResidentStorageRestoreScript(origin, localItems, sessionItems)
+		if !ok {
+			continue
+		}
+		remove, err := s.page.EvalOnNewDocument(script)
+		if err != nil {
+			log.Printf("browser restore_dom_storage_hook_skipped origin=%s reason=%v", origin, err)
+			continue
+		}
+		s.registerResidentStorageRestore(origin, remove)
+	}
+	return nil
+}
+
+func (s *rodSession) applyDOMStorageDirectLocked(origin string, localItems, sessionItems []residentStorageItem) bool {
+	for _, pair := range []struct {
+		local bool
+		items []residentStorageItem
+	}{{true, localItems}, {false, sessionItems}} {
+		if len(pair.items) == 0 {
+			continue
+		}
+		id := &proto.DOMStorageStorageID{SecurityOrigin: origin, IsLocalStorage: pair.local}
+		for _, item := range pair.items {
+			if err := (proto.DOMStorageSetDOMStorageItem{StorageID: id, Key: item.Key, Value: item.Value}).Call(s.page); err != nil {
+				return false
 			}
 		}
 	}
-	return nil
+	return true
+}
+
+func filterResidentStorageItems(items []residentStorageItem) []residentStorageItem {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]residentStorageItem, 0, len(items))
+	for _, item := range items {
+		if strings.TrimSpace(item.Key) == "" || sensitiveStorageKey(item.Key) {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+// buildResidentStorageRestoreScript generates a top-frame, origin-scoped script
+// that restores saved localStorage/sessionStorage entries without overwriting
+// keys already populated by explicit Vault storage injection.
+func buildResidentStorageRestoreScript(origin string, localItems, sessionItems []residentStorageItem) (string, bool) {
+	normOrigin, err := normalizedOrigin(origin)
+	if err != nil {
+		return "", false
+	}
+	local := filterResidentStorageItems(localItems)
+	session := filterResidentStorageItems(sessionItems)
+	if len(local) == 0 && len(session) == 0 {
+		return "", false
+	}
+	encoded, err := json.Marshal(map[string]any{
+		"origin":  normOrigin,
+		"local":   local,
+		"session": session,
+	})
+	if err != nil {
+		return "", false
+	}
+	script := `(() => {
+  const config = ` + string(encoded) + `;
+  if (window.top !== window) return;
+  let expectedOrigin = '';
+  try { expectedOrigin = new URL(config.origin).origin; } catch (_) { return; }
+  if (location.origin !== expectedOrigin) return;
+  try {
+    for (const item of config.local || []) {
+      if (localStorage.getItem(item.key) === null) localStorage.setItem(item.key, item.value);
+    }
+  } catch (_) {}
+  try {
+    for (const item of config.session || []) {
+      if (sessionStorage.getItem(item.key) === null) sessionStorage.setItem(item.key, item.value);
+    }
+  } catch (_) {}
+})();`
+	return script, true
+}
+
+func (s *rodSession) registerResidentStorageRestore(origin string, remove func() error) {
+	if remove == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(origin))
+	s.storageMu.Lock()
+	if s.residentRestores == nil {
+		s.residentRestores = map[string]func() error{}
+	}
+	prev := s.residentRestores[key]
+	s.residentRestores[key] = remove
+	s.storageMu.Unlock()
+	if prev != nil {
+		_ = prev()
+	}
+}
+
+func (s *rodSession) finishResidentStorageRestoreForURL(raw string) {
+	current, err := Origin(raw)
+	if err != nil {
+		return
+	}
+	key := strings.ToLower(current)
+	s.storageMu.Lock()
+	remove := s.residentRestores[key]
+	if remove != nil {
+		delete(s.residentRestores, key)
+	}
+	s.storageMu.Unlock()
+	if remove != nil {
+		_ = remove()
+	}
+}
+
+func (s *rodSession) discardResidentStorageRestore() {
+	s.storageMu.Lock()
+	restores := s.residentRestores
+	s.residentRestores = nil
+	s.storageMu.Unlock()
+	for _, remove := range restores {
+		if remove != nil {
+			_ = remove()
+		}
+	}
 }
 
 func normalizedOrigin(raw string) (string, error) {

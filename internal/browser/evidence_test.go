@@ -716,3 +716,173 @@ func TestTier2ButtonDoneAndCTAAntiFalsePositives(t *testing.T) {
 		}
 	})
 }
+
+func TestEvaluateDOMTransitionApikeyCasaRedeemAlreadyCheckedIn(t *testing.T) {
+	origins := []string{"https://apikey.casa"}
+	now := time.Date(2026, 12, 26, 5, 10, 0, 0, time.UTC)
+
+	dom := &DOMSnapshot{
+		URL: "https://apikey.casa/redeem",
+		Refs: []Ref{
+			{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true},
+			{ID: "e2", Role: "button", Name: "立即兑换", Disabled: false},
+		},
+		BodyText: strings.Join([]string{
+			"每日签到",
+			"按北京时间每天可签到一次，奖励计入余额。今日奖励：$20",
+			"今日已签到",
+			"兑换码充值",
+			"请先输入有效兑换码，如果兑换码无效或已过期请联系管理员。",
+		}, "\n"),
+		Timezone:   "Asia/Shanghai",
+		CapturedAt: now,
+	}
+	outcome, summary, ok := EvaluateDOMTransition(nil, dom, false, origins)
+	if !ok || outcome != provider.CheckInOutcomeAlreadyCheckedIn {
+		t.Fatalf("expected apikey.casa /redeem disabled 今日已签到 to resolve already_checked_in despite redeem helper text, got outcome=%q summary=%q ok=%v", outcome, summary, ok)
+	}
+}
+
+func TestEvaluateDOMPausedOmniaiAndAntiFalsePositives(t *testing.T) {
+	origins := []string{"https://sub.omniai.cc"}
+	now := time.Date(2026, 12, 26, 5, 30, 0, 0, time.UTC)
+
+	t.Run("omniai calendar card Check-in is paused", func(t *testing.T) {
+		dom := &DOMSnapshot{
+			URL: "https://sub.omniai.cc/custom/daily-checkin",
+			BodyText: strings.Join([]string{
+				"Daily Check-in",
+				"December 2026",
+				"26 Today",
+				"Check-in is paused",
+				"Claimed",
+			}, "\n"),
+			Timezone:   "Asia/Shanghai",
+			CapturedAt: now,
+		}
+		if outcome, summary, ok := EvaluateDOMTransition(nil, dom, false, origins); ok {
+			t.Fatalf("paused omniai calendar with Claimed legend must not match EvaluateDOMTransition: %q (%s)", outcome, summary)
+		}
+		summary, paused := EvaluateDOMPaused(dom, origins)
+		if !paused || summary == "" {
+			t.Fatalf("expected EvaluateDOMPaused=true for omniai Check-in is paused, got paused=%v summary=%q", paused, summary)
+		}
+	})
+
+	t.Run("Chinese paused text and disabled paused button", func(t *testing.T) {
+		for _, dom := range []*DOMSnapshot{
+			{
+				URL:        "https://sub.omniai.cc/checkin",
+				BodyText:   "每日签到\n今日签到已暂停，恢复时间另行通知",
+				Timezone:   "Asia/Shanghai",
+				CapturedAt: now,
+			},
+			{
+				URL:        "https://sub.omniai.cc/checkin",
+				Refs:       []Ref{{Role: "button", Name: "暂停签到", Disabled: true}},
+				BodyText:   "每日签到",
+				Timezone:   "Asia/Shanghai",
+				CapturedAt: now,
+			},
+		} {
+			if _, paused := EvaluateDOMPaused(dom, origins); !paused {
+				t.Fatalf("expected EvaluateDOMPaused=true for %+v", dom)
+			}
+		}
+	})
+
+	t.Run("anti-false-positives for conditional, actionable, and already states", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			dom  *DOMSnapshot
+		}{
+			{
+				name: "conditional rule mentioning paused",
+				dom: &DOMSnapshot{
+					URL:        "https://sub.omniai.cc/checkin",
+					BodyText:   "活动规则：如果签到已暂停请联系管理员",
+					CapturedAt: now,
+				},
+			},
+			{
+				name: "active checkin CTA present",
+				dom: &DOMSnapshot{
+					URL:        "https://sub.omniai.cc/checkin",
+					Refs:       []Ref{{ID: "e1", Role: "button", Name: "立即签到", Disabled: false}},
+					BodyText:   "Check-in is paused",
+					CapturedAt: now,
+				},
+			},
+			{
+				name: "already checked in present",
+				dom: &DOMSnapshot{
+					URL:        "https://sub.omniai.cc/checkin",
+					Refs:       []Ref{{ID: "e1", Role: "button", Name: "今日已签到", Disabled: true}},
+					BodyText:   "今日已签到\nCheck-in is paused",
+					CapturedAt: now,
+				},
+			},
+		} {
+			if summary, paused := EvaluateDOMPaused(tc.dom, origins); paused {
+				t.Fatalf("%s falsely matched EvaluateDOMPaused (%s)", tc.name, summary)
+			}
+		}
+	})
+}
+
+func TestEvaluateDOMAntiFalsePositivesHistoricalStatsAndCalendarLegend(t *testing.T) {
+	origins := []string{"https://site.test"}
+	now := time.Date(2026, 12, 26, 5, 30, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name string
+		dom  *DOMSnapshot
+	}{
+		{
+			name: "Chinese historical check-in count",
+			dom: &DOMSnapshot{
+				URL:        "https://site.test/checkin",
+				BodyText:   "签到统计\n已签到 10 天\n累计签到 15 天\n连续签到 3 天",
+				CapturedAt: now,
+			},
+		},
+		{
+			name: "English historical check-in count",
+			dom: &DOMSnapshot{
+				URL:        "https://site.test/checkin",
+				BodyText:   "Check-in Stats\nChecked in 10 days\nTotal check-ins: 12",
+				CapturedAt: now,
+			},
+		},
+		{
+			name: "calendar legend Claimed alone",
+			dom: &DOMSnapshot{
+				URL:        "https://site.test/checkin",
+				BodyText:   "Calendar\nClaimed\nMissed\nToday",
+				CapturedAt: now,
+			},
+		},
+		{
+			name: "enabled bare 已签到 tab button",
+			dom: &DOMSnapshot{
+				URL:        "https://site.test/checkin",
+				Refs:       []Ref{{ID: "e1", Role: "button", Name: "已签到", Disabled: false}},
+				BodyText:   "签到记录筛选",
+				CapturedAt: now,
+			},
+		},
+		{
+			name: "enabled bare Checked in tab button",
+			dom: &DOMSnapshot{
+				URL:        "https://site.test/checkin",
+				Refs:       []Ref{{ID: "e1", Role: "button", Name: "Checked in", Disabled: false}},
+				BodyText:   "Check-in history filter",
+				CapturedAt: now,
+			},
+		},
+	} {
+		if outcome, summary, ok := EvaluateDOMTransition(nil, tc.dom, false, origins); ok {
+			t.Fatalf("%s falsely triggered EvaluateDOMTransition outcome=%q summary=%q", tc.name, outcome, summary)
+		}
+	}
+}

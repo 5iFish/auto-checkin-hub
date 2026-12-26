@@ -261,6 +261,46 @@ func (f *roundFSM) runPassivePhase(ctx context.Context) (bool, Result, error) {
 	if isSecurityChallengeGoal(f.access.Goal.Kind) && !f.autoVerify && lastPassiveState.DocumentStatus < 500 && isManualVerificationState(lastPassiveState) {
 		return true, Result{}, f.manualVerification(ctx, 0, "page_observation")
 	}
+	if f.access.Goal.Kind == "browser_action" &&
+		lastPassiveState.DocumentStatus < 500 &&
+		!lastPassiveState.Challenge &&
+		!lastPassiveState.LoginRequired &&
+		!lastPassiveState.TOTPRequired &&
+		browser.AllowedURL(lastPassiveState.URL, f.access.AllowedOrigins) {
+		if capturer, ok := f.session.(browser.DOMStateCapturer); ok {
+			if dom, domErr := capturer.CaptureDOMState(ctx, f.access.Goal); domErr == nil && dom != nil {
+				if outcome, summary, matched := browser.EvaluateDOMTransition(nil, dom, false, f.access.AllowedOrigins); matched {
+					verified := lastPassiveState
+					verified.URL = dom.URL
+					verified.Completed = true
+					verified.Outcome = outcome
+					verified.EvidenceLevel = provider.EvidenceDOMState
+					verified.EvidenceSummary = summary
+					extra := evidenceTraceExtra(verified, browser.EngineName)
+					log.Printf("solver passive_verified account=%d round=%d step=0 outcome=%s evidence=%s", f.access.AccountID, f.round, outcome, provider.EvidenceDOMState)
+					if err := f.solver.trace(ctx, f.request, f.access, f.round, 0, "passive", string(outcome), "", f.stepStart, nil, nil, extra); err != nil {
+						return true, Result{}, err
+					}
+					res, err := f.solver.collect(ctx, f.session, f.request, f.access, verified, false)
+					return true, res, err
+				}
+				if summary, paused := browser.EvaluateDOMPaused(dom, f.access.AllowedOrigins); paused {
+					failure := pausedCheckInError()
+					extra := map[string]any{
+						"engine":           browser.EngineName,
+						"error_category":   failure.Category,
+						"evidence_level":   string(provider.EvidenceDOMState),
+						"evidence_summary": summary,
+					}
+					log.Printf("solver passive_paused account=%d round=%d step=0 category=%s", f.access.AccountID, f.round, failure.Category)
+					if err := f.solver.trace(ctx, f.request, f.access, f.round, 0, "passive", "paused", "", f.stepStart, nil, nil, extra); err != nil {
+						return true, Result{}, errors.Join(failure, err)
+					}
+					return true, Result{}, failure
+				}
+			}
+		}
+	}
 	passiveStatus := "pending_interaction"
 	passiveExtra := map[string]any{
 		"phase":                 "page_observation",
@@ -424,6 +464,7 @@ func (f *roundFSM) handleServerError(ctx context.Context, state browser.State) (
 	f.beforeDOM = nil
 	f.domAction = false
 	f.guard.resetUnverifiedDone()
+	f.guard.resetScrollStall()
 	f.advanceStep()
 	return false, Result{}, nil
 }
@@ -470,20 +511,49 @@ func (f *roundFSM) handleVLMPlanning(ctx context.Context) (bool, Result, error) 
 			res, err := f.solver.collect(ctx, f.session, f.request, f.access, verified, f.actionExecuted)
 			return true, res, err
 		}
+		if summary, paused := browser.EvaluateDOMPaused(f.beforeDOM, f.access.AllowedOrigins); paused {
+			failure := pausedCheckInError()
+			extra := map[string]any{
+				"engine":           engineName,
+				"error_category":   failure.Category,
+				"evidence_level":   string(provider.EvidenceDOMState),
+				"evidence_summary": summary,
+			}
+			log.Printf("solver paused_pre_action account=%d round=%d step=%d category=%s snap_ms=%d", f.access.AccountID, f.round, f.step, failure.Category, snapDuration.Milliseconds())
+			if err := f.solver.trace(ctx, f.request, f.access, f.round, f.step, "verify", "paused", "", f.stepStart, nil, snapshot.Image, extra); err != nil {
+				return true, Result{}, errors.Join(failure, err)
+			}
+			return true, Result{}, failure
+		}
+	}
+	if scrollLoop, stalledDir, scrollCount := f.guard.evaluateScrollProgress(state, snapshot, f.actionExecuted); scrollLoop {
+		failure := noProgressScrollError()
+		extra := map[string]any{
+			"engine":            engineName,
+			"error_category":    failure.Category,
+			"scroll_direction":  stalledDir,
+			"no_progress_count": scrollCount,
+		}
+		log.Printf("solver scroll_loop_stopped account=%d round=%d step=%d dir=%s count=%d", f.access.AccountID, f.round, f.step, stalledDir, scrollCount)
+		if e := f.solver.trace(ctx, f.request, f.access, f.round, f.step, "scroll", "failed", "", f.solver.options.Now(), nil, snapshot.Image, extra); e != nil {
+			return true, Result{}, errors.Join(failure, e)
+		}
+		return true, Result{}, failure
 	}
 	// 不使用 request.PageText、Metadata、Image 或任意提示词作为模型上下文；
 	// 仅传递经本地严格脱敏并包裹不可信数据边界的快照与遮罩截图。
 	visual := llm.DecisionRequest{
-		Image:            snapshot.Image,
-		MIMEType:         snapshot.MIMEType,
-		Challenge:        visualCategory(f.access.Goal.Kind),
-		SnapshotText:     snapshot.UntrustedBlock,
-		Refs:             snapshot.Refs,
-		Marks:            snapshot.Marks,
-		Width:            snapshot.Width,
-		Height:           snapshot.Height,
-		Attempt:          f.step,
-		ChallengePending: f.challengeAware && (state.Challenge || state.SubmitLocked),
+		Image:                  snapshot.Image,
+		MIMEType:               snapshot.MIMEType,
+		Challenge:              visualCategory(f.access.Goal.Kind),
+		SnapshotText:           snapshot.UntrustedBlock,
+		Refs:                   snapshot.Refs,
+		Marks:                  snapshot.Marks,
+		Width:                  snapshot.Width,
+		Height:                 snapshot.Height,
+		Attempt:                f.step,
+		ChallengePending:       f.challengeAware && (state.Challenge || state.SubmitLocked),
+		ScrollStalledDirection: f.guard.stalledDirection(),
 	}
 	vlmStart := time.Now()
 	decision, model, err := f.solver.options.Vision.Decide(ctx, visual)
@@ -608,6 +678,29 @@ func (f *roundFSM) handleActionExecuting(ctx context.Context) (bool, Result, err
 	if decision.Action == llm.ActionFailed {
 		return true, Result{}, errors.New("视觉模型未找到可执行动作")
 	}
+	if decision.Action == llm.ActionScroll && err == nil {
+		var outcome *browser.ScrollOutcome
+		if reporter, ok := f.session.(browser.ScrollStateReporter); ok {
+			o := reporter.LastScrollOutcome()
+			outcome = &o
+		}
+		if scrollLoop, scrollCount := f.guard.recordScrollExecuted(decision.Direction, state, snapshot, outcome, f.actionExecuted); scrollLoop {
+			failure := noProgressScrollError()
+			extra := map[string]any{
+				"engine":            engineName,
+				"error_category":    failure.Category,
+				"scroll_direction":  decision.Direction,
+				"no_progress_count": scrollCount,
+			}
+			log.Printf("solver scroll_loop_stopped account=%d round=%d step=%d dir=%s count=%d", f.access.AccountID, f.round, f.step, decision.Direction, scrollCount)
+			if e := f.solver.trace(ctx, f.request, f.access, f.round, f.step, "scroll", "failed", model, f.solver.options.Now(), nil, nil, extra); e != nil {
+				return true, Result{}, errors.Join(failure, e)
+			}
+			return true, Result{}, failure
+		}
+	} else {
+		f.guard.resetScrollStall()
+	}
 	if staticLoop, retryCount := f.guard.recordActionOutcome(f.step, state, snapshot, decision.Action, f.actionExecuted); staticLoop {
 		failure := &ClassifiedError{
 			Category:  "static_retry_loop",
@@ -703,6 +796,22 @@ func (f *roundFSM) handlePostActionVerifying(ctx context.Context) (bool, Result,
 	}
 	f.advanceStep()
 	return false, Result{}, nil
+}
+
+func pausedCheckInError() *ClassifiedError {
+	return &ClassifiedError{
+		Category:  "checkin_paused",
+		Message:   "目标站点当前已暂停签到",
+		permanent: true,
+	}
+}
+
+func noProgressScrollError() *ClassifiedError {
+	return &ClassifiedError{
+		Category:  "no_progress_scroll_loop",
+		Message:   "页面或内层容器已无法继续滚动，已提前终止无进展滚动循环",
+		permanent: true,
+	}
 }
 
 func (f *roundFSM) finalizeBudgetExhausted(ctx context.Context) (Result, error) {

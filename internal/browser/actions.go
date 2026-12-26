@@ -269,9 +269,65 @@ func (s *rodSession) executeNativeActionLocked(ctx context.Context, d llm.Decisi
 			dx = float64(px)
 		}
 		return s.execMutatingActionLocked(ctx, func() error {
+			outcome := ScrollOutcome{Direction: dir}
+			defer func() {
+				s.mu.Lock()
+				s.lastScroll = outcome
+				s.mu.Unlock()
+			}()
+
+			targetX := float64(s.viewportWidth) / 2
+			targetY := float64(s.viewportHeight) / 2
+			if targetX <= 0 {
+				targetX = 640
+			}
+			if targetY <= 0 {
+				targetY = 450
+			}
+
+			if evalRes, evalErr := p.Eval(scrollContainerScript, dir, px, s.options.AllowedOrigins); evalErr == nil && evalRes != nil {
+				var sr struct {
+					Moved   bool `json:"moved"`
+					DeltaX  int  `json:"deltaX"`
+					DeltaY  int  `json:"deltaY"`
+					TargetX int  `json:"targetX"`
+					TargetY int  `json:"targetY"`
+				}
+				if json.Unmarshal([]byte(evalRes.Value.JSON("", "")), &sr) == nil {
+					if sr.TargetX > 0 && (s.viewportWidth <= 0 || sr.TargetX < s.viewportWidth) {
+						targetX = float64(sr.TargetX)
+					}
+					if sr.TargetY > 0 && (s.viewportHeight <= 0 || sr.TargetY < s.viewportHeight) {
+						targetY = float64(sr.TargetY)
+					}
+					if sr.Moved {
+						outcome.Moved = true
+						outcome.DeltaX = sr.DeltaX
+						outcome.DeltaY = sr.DeltaY
+						return nil
+					}
+				}
+			}
+
+			// Fallback: move cursor over the detected scrollable container / viewport center
+			// and send a wheel scroll, measuring window scroll displacement as well.
+			beforePos := s.windowScrollPosLocked(ctx)
+			_ = p.Mouse.MoveTo(proto.Point{X: targetX, Y: targetY})
 			if err := p.Mouse.Scroll(dx, dy, 4); err != nil {
 				return wrapEngineError(CategoryCommandFailed, "页面滚动失败", err)
 			}
+			afterPos := s.windowScrollPosLocked(ctx)
+			actualDX := afterPos.X - beforePos.X
+			actualDY := afterPos.Y - beforePos.Y
+			if actualDX == 0 && actualDY == 0 {
+				_, _ = p.Eval(`(dx, dy) => { try { window.scrollBy(dx, dy); } catch (_) {} }`, dx, dy)
+				afterPos = s.windowScrollPosLocked(ctx)
+				actualDX = afterPos.X - beforePos.X
+				actualDY = afterPos.Y - beforePos.Y
+			}
+			outcome.DeltaX = actualDX
+			outcome.DeltaY = actualDY
+			outcome.Moved = actualDX != 0 || actualDY != 0
 			return nil
 		})
 

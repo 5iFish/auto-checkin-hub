@@ -291,6 +291,7 @@ func (m *Manager) openFresh(launchCtx context.Context, options OpenOptions) (Ses
 			return
 		}
 		s.finishStorageInjectionForURL(e.Frame.URL)
+		s.finishResidentStorageRestoreForURL(e.Frame.URL)
 	})()
 	wait := page.EachEvent(func(e *proto.NetworkRequestWillBeSent) {
 		if e.Type != proto.NetworkResourceTypeFetch && e.Type != proto.NetworkResourceTypeXHR {
@@ -432,12 +433,37 @@ type rodSession struct {
 	networkEvidence  *NetworkEvidence
 	documentStatus   int
 	actionArmed      bool
+	lastScroll       ScrollOutcome
 	storageMu        sync.Mutex
 	storageInjection *storageInjectionState
 	injectionPlan    storageInjectionPlan
+	residentRestores map[string]func() error
 }
 
 var _ DOMStateCapturer = (*rodSession)(nil)
+var _ ScrollStateReporter = (*rodSession)(nil)
+
+func (s *rodSession) LastScrollOutcome() ScrollOutcome {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastScroll
+}
+
+func (s *rodSession) windowScrollPosLocked(ctx context.Context) struct{ X, Y int } {
+	if s.page == nil {
+		return struct{ X, Y int }{}
+	}
+	evalCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	res, err := s.page.Context(evalCtx).Eval(`() => ({x: Math.round(window.scrollX || document.documentElement.scrollLeft || 0), y: Math.round(window.scrollY || document.documentElement.scrollTop || 0)})`)
+	if err != nil || res == nil {
+		return struct{ X, Y int }{}
+	}
+	return struct{ X, Y int }{
+		X: res.Value.Get("x").Int(),
+		Y: res.Value.Get("y").Int(),
+	}
+}
 
 func (s *rodSession) startRequestGuard(ctx context.Context, proxy *Proxy) error {
 	p := s.page.Context(ctx)
@@ -545,6 +571,7 @@ func (s *rodSession) Navigate(ctx context.Context, raw string) error {
 		return err
 	}
 	s.finishStorageInjectionForURL(raw)
+	s.finishResidentStorageRestoreForURL(raw)
 	return nil
 }
 
@@ -862,6 +889,7 @@ func (s *rodSession) Snapshot(ctx context.Context) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, ErrOriginViolation
 	}
+	s.waitSameOriginIframesReadyLocked(ctx)
 
 	snap, err := s.captureAXSnapshotLocked(ctx, verifiedURL)
 	if err != nil {
@@ -931,11 +959,91 @@ func (s *rodSession) CaptureDOMState(ctx context.Context, goal Goal) (*DOMSnapsh
 	if err != nil {
 		return nil, ErrOriginViolation
 	}
+	s.waitSameOriginIframesReadyLocked(ctx)
 	snap, err := s.captureAXSnapshotLocked(ctx, verifiedURL)
 	if err != nil {
 		return nil, err
 	}
 	return s.buildDOMSnapshotLocked(ctx, snap, goal), nil
+}
+
+func (s *rodSession) waitSameOriginIframesReadyLocked(ctx context.Context) {
+	if s.page == nil {
+		return
+	}
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for {
+		evalCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		res, err := s.page.Context(evalCtx).Eval(sameOriginIframesLoadingScript, s.options.AllowedOrigins)
+		cancel()
+		if err != nil || res == nil || !res.Value.Bool() {
+			return
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		if err := Sleep(ctx, 100*time.Millisecond); err != nil {
+			return
+		}
+	}
+}
+
+func (s *rodSession) collectSameOriginFrameButtonsLocked(ctx context.Context) []Ref {
+	if s.page == nil {
+		return nil
+	}
+	evalCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	res, err := s.page.Context(evalCtx).Eval(sameOriginFrameButtonsScript, s.options.AllowedOrigins)
+	if err != nil || res == nil {
+		return nil
+	}
+	var raw []struct {
+		Role     string `json:"role"`
+		Name     string `json:"name"`
+		Disabled bool   `json:"disabled"`
+	}
+	if err := json.Unmarshal([]byte(res.Value.JSON("", "")), &raw); err != nil || len(raw) == 0 {
+		return nil
+	}
+	out := make([]Ref, 0, len(raw))
+	for _, b := range raw {
+		name := strings.TrimSpace(b.Name)
+		if name == "" {
+			continue
+		}
+		role := strings.TrimSpace(b.Role)
+		if role == "" {
+			role = "button"
+		}
+		out = append(out, Ref{
+			Role:     role,
+			Name:     name,
+			Disabled: b.Disabled,
+		})
+	}
+	return out
+}
+
+func mergeDOMRefs(primary, extra []Ref) []Ref {
+	refs := CloneRefs(primary)
+	if len(extra) == 0 {
+		return refs
+	}
+	seen := make(map[string]bool, len(refs))
+	for _, r := range refs {
+		key := strings.ToLower(strings.TrimSpace(r.Role)) + "|" + normalizeMatchText(r.Name) + "|" + fmt.Sprintf("%t", r.Disabled)
+		seen[key] = true
+	}
+	for _, r := range extra {
+		key := strings.ToLower(strings.TrimSpace(r.Role)) + "|" + normalizeMatchText(r.Name) + "|" + fmt.Sprintf("%t", r.Disabled)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		refs = append(refs, r)
+	}
+	return refs
 }
 
 func (s *rodSession) buildDOMSnapshotLocked(ctx context.Context, snap AXSnapshotResult, goal Goal) *DOMSnapshot {
@@ -978,9 +1086,10 @@ func (s *rodSession) buildDOMSnapshotLocked(ctx context.Context, snap AXSnapshot
 			alreadyMatched = s.sameOriginFrameSelectorVisibleLocked(ctx, goal.AlreadySelector)
 		}
 	}
+	refs := mergeDOMRefs(snap.OrderedRefs, s.collectSameOriginFrameButtonsLocked(ctx))
 	return &DOMSnapshot{
 		URL:                    snap.URL,
-		Refs:                   CloneRefs(snap.OrderedRefs),
+		Refs:                   refs,
 		BodyText:               bodyText,
 		Timezone:               goal.Timezone,
 		CapturedAt:             time.Now().UTC(),
@@ -1104,6 +1213,7 @@ func (s *rodSession) Close() error {
 	s.opMu.Lock()
 	s.invalidateAXRefsLocked()
 	s.discardStorageInjection()
+	s.discardResidentStorageRestore()
 	s.opMu.Unlock()
 
 	if !s.gracefulClosed {
