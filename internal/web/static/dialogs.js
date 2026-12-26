@@ -100,28 +100,48 @@ const consoleDialogs = (() => {
     return false;
   }
 
-  function busy(form, pending) {
-    const submit = form.querySelector('button[type=submit]');
+  function busy(form, pending, activeButton = null) {
+    const submitButtons = Array.from(form.querySelectorAll('button[type=submit], button[data-submit-mode]'));
+    const primarySubmit = activeButton || form.querySelector('button[type=submit]');
     const ticket = {};
     if (pending) {
-      submit.dataset.label = submit.textContent;
+      for (const btn of submitButtons) {
+        if (!btn.dataset.label) btn.dataset.label = btn.textContent;
+      }
       submissions.set(form, ticket);
       form.querySelector('.error-message').textContent = '';
     } else submissions.delete(form);
-    submit.disabled = pending;
-    submit.textContent = pending ? (form.id === 'login-form' ? '登录中…' : '保存中…') : submit.dataset.label;
+    for (const btn of submitButtons) {
+      btn.disabled = pending;
+      if (!pending && btn.dataset.label) {
+        btn.textContent = btn.dataset.label;
+      }
+    }
+    if (pending && primarySubmit) {
+      const mode = primarySubmit.dataset?.submitMode;
+      primarySubmit.textContent = form.id === 'login-form'
+        ? '登录中…'
+        : mode === 'save_and_test'
+          ? '保存并测试中…'
+          : '保存中…';
+    }
     form.setAttribute('aria-busy', String(pending));
     return () => submissions.get(form) === ticket;
   }
 
   function saveError(form, message) {
+    const spaHint = '此处填写 localStorage/sessionStorage 键名，请勿粘贴明文令牌或 JSON';
     const fieldRules = [
       { match: 'timezone', name: 'timezone', hint: '请输入有效的 IANA 时区，例如 Asia/Shanghai' },
       { match: 'config.user_id', name: 'user_id', hint: '请填写有效的站点用户 ID（NewAPI 需为正整数）' },
-      { match: 'config.checkin.page_path', name: 'checkin_page_path', hint: '请填写以 / 开头的站内路径' },
-      { match: 'config.checkin.api_path', name: 'checkin_api_path', hint: '请填写有效的站内 API 路径' },
+      { match: 'config.checkin.page_path', name: 'checkin_page_path', hint: '请填写以 / 开头的站内路径或合法 SPA hash 路由（如 /#/dashboard）' },
+      { match: 'config.checkin.api_path', name: 'checkin_api_path', hint: '请填写有效的站内 API 路径（不支持 # 片段）' },
       { match: 'config.verification.response_url', name: 'verification_response_url', hint: '请使用与站点同源的地址或站内路径' },
       { match: 'config.verification.response_success_key', name: 'verification_response_success_key', hint: '字段名不能包含空格，请检查长度' },
+      { match: 'config.browser_spa.local_token_key', name: 'spa_local_token_key', hint: spaHint },
+      { match: 'config.browser_spa.session_token_key', name: 'spa_session_token_key', hint: spaHint },
+      { match: 'config.browser_spa.user_id_key', name: 'spa_user_id_key', hint: spaHint },
+      { match: 'config.browser_spa.user_json_key', name: 'spa_user_json_key', hint: spaHint },
       { match: 'proxy_id', name: 'proxy_id', hint: '请选择有效的代理' },
     ];
     const rule = fieldRules.find(item => message.includes(item.match));
@@ -149,5 +169,5 @@ const consoleDialogs = (() => {
       }
     });
   }
-  return { open, confirmDelete, saveError, clearError, reveal, validate, busy, rememberListFocus };
+  return { open, confirmDelete, saveError, fieldError, clearError, reveal, validate, busy, rememberListFocus };
 })();

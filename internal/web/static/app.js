@@ -1751,6 +1751,290 @@
     }
   }
 
+  let lastProbeResult = null;
+  let userModifiedFields = new Set();
+  const SPA_KEY_FIELDS = [
+    "spa_local_token_key",
+    "spa_session_token_key",
+    "spa_user_id_key",
+    "spa_user_json_key",
+  ];
+
+  function updateScheduleSummary() {
+    const summaryEl = document.querySelector("#account-schedule-summary");
+    if (!summaryEl) return;
+    const f = accountForm.elements;
+    summaryEl.textContent = AccountEditor.formatScheduleSummary({
+      checkin_at: f.checkin_at?.value,
+      jitter_minutes: f.jitter_minutes?.value,
+      timezone: f.timezone?.value,
+    }, schedule);
+  }
+
+  function maybeSuggestAccountName() {
+    const f = accountForm.elements;
+    if (!f.name || !f.base_url) return;
+    const current = String(f.name.value || "").trim();
+    if (current && f.name.dataset.autoSuggested !== "true") return;
+    const suggested = AccountEditor.suggestAccountName(f.base_url.value);
+    if (!suggested) return;
+    f.name.value = suggested;
+    f.name.dataset.autoSuggested = "true";
+    consoleDialogs.clearError(f.name);
+  }
+
+  function clearFieldWarning(input) {
+    const field = input?.closest?.(".field");
+    if (!field) return;
+    field.querySelectorAll?.(".field-warning")?.forEach((el) => el.remove?.());
+  }
+
+  function setFieldWarning(input, message) {
+    clearFieldWarning(input);
+    const field = input?.closest?.(".field");
+    if (!field || !message) return;
+    const warn = document.createElement("small");
+    warn.className = "field-warning";
+    warn.textContent = message;
+    field.append(warn);
+  }
+
+  function renderAuthModeGuidance() {
+    const hint = document.querySelector("#auth-mode-hint");
+    if (!hint) return;
+    const f = accountForm.elements;
+    hint.textContent = AccountEditor.authModeGuidance(f.site_type.value, f.auth_mode.value, lastProbeResult);
+  }
+
+  function renderPagePathPresets() {
+    const container = document.querySelector("#page-path-presets");
+    if (!container) return;
+    const f = accountForm.elements;
+    const siteType = f.site_type.value;
+    const currentValue = String(f.checkin_page_path?.value || "").trim();
+    const presets = AccountEditor.pagePathPresets(accountCapabilities, siteType, lastProbeResult);
+    container.replaceChildren();
+    for (const preset of presets) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "path-preset-chip";
+      chip.dataset.path = preset;
+      chip.textContent = preset;
+      const active = currentValue === preset;
+      chip.classList.toggle("is-active", active);
+      chip.setAttribute("aria-pressed", String(active));
+      chip.addEventListener("click", () => {
+        if (!f.checkin_page_path) return;
+        f.checkin_page_path.value = preset;
+        f.checkin_page_path.dataset.autoDefault = "false";
+        clearFieldWarning(f.checkin_page_path);
+        consoleDialogs.clearError(f.checkin_page_path);
+        renderPagePathPresets();
+      });
+      container.append(chip);
+    }
+  }
+
+  function renderBuiltinAPIPaths() {
+    const box = document.querySelector("#builtin-api-paths-hint");
+    if (!box) return;
+    const f = accountForm.elements;
+    const siteType = f.site_type.value;
+    const checkInMode = f.checkin_mode.value;
+    const show = siteType === "sub2api" && checkInMode === "api";
+    box.hidden = !show;
+    if (!show) return;
+    const paths = AccountEditor.builtinAPIPaths(accountCapabilities, siteType, lastProbeResult);
+    const list = document.createElement("div");
+    list.className = "builtin-paths-list";
+    for (const p of paths) {
+      const tag = document.createElement("code");
+      tag.className = "builtin-path-tag";
+      tag.textContent = p;
+      list.append(tag);
+    }
+    const note = document.createElement("span");
+    note.textContent = "留空即自动依次尝试以上内置路径，仅定制接口才需填写。";
+    box.replaceChildren(list, note);
+  }
+
+  function renderProbeRecommendations() {
+    const badge = document.querySelector("#site-type-badge");
+    const reprobeAutoBtn = document.querySelector("#probe-site-auto");
+    const card = document.querySelector("#probe-recommendations");
+    const tagsEl = document.querySelector("#probe-rec-summary");
+    const notesEl = document.querySelector("#probe-rec-notes");
+    const f = accountForm.elements;
+
+    if (reprobeAutoBtn) {
+      reprobeAutoBtn.hidden = !(editingAccount || userModifiedFields.has("site_type"));
+    }
+    if (!lastProbeResult) {
+      if (badge) { badge.hidden = true; badge.textContent = ""; }
+      if (card) card.hidden = true;
+      return;
+    }
+    const siteLabel = lastProbeResult.site_type === "sub2api" ? "Sub2API" : "NewAPI";
+    const caps = lastProbeResult.capabilities || {};
+    const rec = lastProbeResult.recommendations || {};
+    if (badge) {
+      if (lastProbeResult.detected_auto && f.site_type.value === lastProbeResult.site_type) {
+        badge.textContent = caps.legacy ? `已自动识别为 ${siteLabel} (legacy)` : `已自动识别为 ${siteLabel}`;
+        badge.hidden = false;
+      } else {
+        badge.hidden = true;
+        badge.textContent = "";
+      }
+    }
+    if (!card || !tagsEl || !notesEl) return;
+    const tags = [];
+    tags.push({ text: caps.version ? `${siteLabel} · ${caps.version}` : siteLabel, tone: "is-good" });
+    tags.push({ text: caps.check_in ? "签到接口：支持" : "签到接口：未开启（建议页面签到）", tone: caps.check_in ? "is-good" : "is-warn" });
+    const oauthList = Array.isArray(caps.oauth_providers) && caps.oauth_providers.length
+      ? caps.oauth_providers.join(" / ")
+      : (caps.oauth ? "支持" : "未启用");
+    tags.push({ text: `OAuth：${oauthList}`, tone: "" });
+    tags.push({ text: caps.turnstile ? "Turnstile：检测到" : "Turnstile：未检测到", tone: caps.turnstile ? "is-warn" : "" });
+    tagsEl.replaceChildren();
+    for (const item of tags) {
+      const span = document.createElement("span");
+      span.className = item.tone ? `probe-tag ${item.tone}` : "probe-tag";
+      span.textContent = item.text;
+      tagsEl.append(span);
+    }
+    notesEl.replaceChildren();
+    for (const note of Array.isArray(rec.notes) ? rec.notes : []) {
+      const li = document.createElement("li");
+      li.textContent = note;
+      notesEl.append(li);
+    }
+    card.hidden = false;
+  }
+
+  function applyProbeRecommendations({ forceApply = false } = {}) {
+    if (!lastProbeResult) return [];
+    const f = accountForm.elements;
+    const plan = AccountEditor.planProbeRecommendations(
+      lastProbeResult,
+      {
+        name: f.name?.value,
+        base_url: f.base_url?.value,
+        checkin_page_path: f.checkin_page_path?.value,
+        page_path_auto_default: f.checkin_page_path?.dataset?.autoDefault === "true",
+      },
+      {
+        isEditing: Boolean(editingAccount),
+        modifiedFields: userModifiedFields,
+        forceApply,
+      }
+    );
+    const { patch, appliedLabels } = plan;
+    if (patch.site_type) {
+      f.site_type.value = patch.site_type;
+      if (forceApply) userModifiedFields.delete("site_type");
+    }
+    if (patch.oauth_provider && f.oauth_provider) {
+      f.oauth_provider.value = patch.oauth_provider;
+    }
+    if (patch.verification_auto_verify !== undefined && f.verification_auto_verify) {
+      f.verification_auto_verify.checked = Boolean(patch.verification_auto_verify);
+    }
+    if (patch.name && f.name && (!f.name.value.trim() || f.name.dataset.autoSuggested === "true")) {
+      f.name.value = patch.name;
+      f.name.dataset.autoSuggested = "true";
+    }
+    if (patch.checkin_mode && f.checkin_mode) {
+      f.checkin_mode.value = patch.checkin_mode;
+    }
+    if (patch.checkin_page_path && f.checkin_page_path) {
+      f.checkin_page_path.value = patch.checkin_page_path;
+      f.checkin_page_path.dataset.autoDefault = "true";
+    }
+    updateSiteFields();
+    renderProbeRecommendations();
+    return appliedLabels;
+  }
+
+  function validateSPAKeyInput(input) {
+    if (!input) return true;
+    const res = AccountEditor.validateBrowserSPAKey(input.value);
+    if (!res.valid) {
+      consoleDialogs.fieldError(input, res.message);
+      return false;
+    }
+    consoleDialogs.clearError(input);
+    return true;
+  }
+
+  function handlePathInputExtraction(input, { allowHash = false } = {}) {
+    if (!input) return true;
+    const f = accountForm.elements;
+    clearFieldWarning(input);
+    const result = AccountEditor.extractRelativePathFromInput(input.value, f.base_url?.value, { allowHash });
+    if (result.suggestedBaseURL && f.base_url && !String(f.base_url.value || "").trim()) {
+      f.base_url.value = result.suggestedBaseURL;
+      maybeSuggestAccountName();
+    }
+    if (result.changed) {
+      input.value = result.value;
+      if (input.name === "checkin_page_path") {
+        input.dataset.autoDefault = "false";
+        renderPagePathPresets();
+      }
+      consoleDialogs.clearError(input);
+      return true;
+    }
+    if (result.error) {
+      consoleDialogs.fieldError(input, result.error);
+      return false;
+    }
+    if (result.warning) {
+      setFieldWarning(input, result.warning);
+      return false;
+    }
+    return true;
+  }
+
+  function validateAccountEditorCustomRules() {
+    const f = accountForm.elements;
+    if (f.checkin_page_path && !f.checkin_page_path.closest?.("[hidden]")) {
+      if (/^https?:\/\//i.test(String(f.checkin_page_path.value || "").trim())) {
+        if (!handlePathInputExtraction(f.checkin_page_path, { allowHash: true })) {
+          consoleDialogs.reveal(f.checkin_page_path);
+          return false;
+        }
+      }
+      const pageVal = String(f.checkin_page_path.value || "").trim();
+      if (pageVal && !AccountEditor.validatePagePath(pageVal)) {
+        consoleDialogs.fieldError(f.checkin_page_path, "请填写以 / 开头的站内路径或合法 SPA hash 路由（如 /#/dashboard）");
+        consoleDialogs.reveal(f.checkin_page_path);
+        return false;
+      }
+    }
+    if (f.checkin_api_path && !f.checkin_api_path.closest?.("[hidden]")) {
+      if (/^https?:\/\//i.test(String(f.checkin_api_path.value || "").trim())) {
+        if (!handlePathInputExtraction(f.checkin_api_path, { allowHash: false })) {
+          consoleDialogs.reveal(f.checkin_api_path);
+          return false;
+        }
+      }
+      const apiVal = String(f.checkin_api_path.value || "").trim();
+      if (apiVal && !AccountEditor.validateRelativePath(apiVal)) {
+        consoleDialogs.fieldError(f.checkin_api_path, "请填写有效的站内 API 路径（以 / 开头，不支持 # 片段）");
+        consoleDialogs.reveal(f.checkin_api_path);
+        return false;
+      }
+    }
+    for (const key of SPA_KEY_FIELDS) {
+      const input = f[key];
+      if (input && !validateSPAKeyInput(input)) {
+        consoleDialogs.reveal(input);
+        return false;
+      }
+    }
+    return true;
+  }
+
   function updateCheckInModeFields() {
     syncCheckInModeOptions();
     const f = accountForm.elements;
@@ -1772,6 +2056,8 @@
         pathInput.dataset.autoDefault = "true";
       }
     }
+    renderPagePathPresets();
+    renderBuiltinAPIPaths();
   }
 
   function updateAuthFields() {
@@ -1819,6 +2105,7 @@
     for (const input of accountForm.querySelectorAll(".secret-field [aria-invalid], .user-id-field [aria-invalid]")) {
       if (input.closest("[hidden]") || (!input.required && !input.value)) consoleDialogs.clearError(input);
     }
+    renderAuthModeGuidance();
     updateCheckInModeFields();
   }
 
@@ -1847,11 +2134,14 @@
 
   function showAccountEditor(account = null) {
     editingAccount = account;
+    lastProbeResult = null;
+    userModifiedFields = new Set();
     accountForm.reset();
     const f = accountForm.elements;
     const cfg = AccountEditor.normalizeAccountConfig(account?.config);
     f.id.value = account?.id || "";
     f.name.value = account?.name || "";
+    if (f.name) f.name.dataset.autoSuggested = "false";
     f.site_type.value = account?.site_type || "newapi";
     f.base_url.value = account?.base_url || "";
     f.auth_mode.value = account?.auth_mode || "token";
@@ -1864,9 +2154,11 @@
     f.user_id.value = cfg.user_id;
     f.oauth_provider.value = cfg.oauth_provider || "github";
     f.checkin_api_path.value = cfg.checkin.api_path;
+    clearFieldWarning(f.checkin_api_path);
     if (f.checkin_page_path) {
       f.checkin_page_path.value = cfg.checkin.page_path;
       f.checkin_page_path.dataset.autoDefault = cfg.checkin.page_path ? "false" : "true";
+      clearFieldWarning(f.checkin_page_path);
     }
     f.verification_auto_verify.checked = cfg.verification.auto_verify;
     f.verification_response_url.value = cfg.verification.response_url;
@@ -1887,12 +2179,21 @@
 
     const advDetails = document.querySelector("#account-advanced-config");
     if (advDetails) advDetails.open = AccountEditor.hasAdvancedAccountConfig(cfg);
+    const scheduleDetails = document.querySelector("#account-schedule-config");
+    if (scheduleDetails) {
+      scheduleDetails.open = Boolean(account && AccountEditor.isCustomSchedule(account, schedule));
+    }
     document.querySelector("#account-editor-title").textContent = account ? "编辑签到账号" : "添加签到账号";
     document.querySelector("#account-form-message").textContent = "";
-    document.querySelector("#probe-message").textContent = "";
+    const probeMsg = document.querySelector("#probe-message");
+    if (probeMsg) {
+      probeMsg.classList.remove("error-message");
+      probeMsg.textContent = "";
+    }
     populateProxyOptions(account?.proxy_id || 0);
+    updateScheduleSummary();
     updateSiteFields();
-    accountForm.querySelector('#site-options').open = Boolean(account?.proxy_id);
+    renderProbeRecommendations();
     consoleDialogs.open(accountDialog);
   }
 
@@ -2052,57 +2353,197 @@
     }
   });
 
-  accountForm.elements.site_type.addEventListener("change", updateSiteFields);
+  accountForm.elements.site_type.addEventListener("change", () => {
+    userModifiedFields.add("site_type");
+    updateSiteFields();
+    renderProbeRecommendations();
+  });
   accountForm.elements.checkin_mode.addEventListener("change", () => {
+    userModifiedFields.add("checkin_mode");
     updateAuthFields();
   });
+  accountForm.elements.verification_auto_verify?.addEventListener("change", () => {
+    userModifiedFields.add("verification_auto_verify");
+  });
+  accountForm.elements.oauth_provider?.addEventListener("change", () => {
+    userModifiedFields.add("oauth_provider");
+  });
+  accountForm.elements.name?.addEventListener("input", (event) => {
+    event.target.dataset.autoSuggested = "false";
+  });
+  accountForm.elements.base_url?.addEventListener("blur", maybeSuggestAccountName);
+  for (const schedKey of ["checkin_at", "jitter_minutes", "timezone"]) {
+    accountForm.elements[schedKey]?.addEventListener("input", updateScheduleSummary);
+    accountForm.elements[schedKey]?.addEventListener("change", updateScheduleSummary);
+  }
   accountForm.elements.checkin_page_path?.addEventListener("input", (event) => {
     event.target.dataset.autoDefault = "false";
+    clearFieldWarning(event.target);
+    renderPagePathPresets();
+  });
+  accountForm.elements.checkin_page_path?.addEventListener("blur", (event) => {
+    handlePathInputExtraction(event.target, { allowHash: true });
+  });
+  accountForm.elements.checkin_page_path?.addEventListener("paste", (event) => {
+    setTimeout(() => handlePathInputExtraction(event.target, { allowHash: true }), 0);
+  });
+  accountForm.elements.checkin_api_path?.addEventListener("input", (event) => {
+    clearFieldWarning(event.target);
+  });
+  accountForm.elements.checkin_api_path?.addEventListener("blur", (event) => {
+    handlePathInputExtraction(event.target, { allowHash: false });
+  });
+  accountForm.elements.checkin_api_path?.addEventListener("paste", (event) => {
+    setTimeout(() => handlePathInputExtraction(event.target, { allowHash: false }), 0);
   });
   accountForm.elements.auth_mode.addEventListener("change", updateAuthFields);
   for (const key of ["refresh_token", "refresh_cookie", "oauth_cookie", "spa_user_id_key", "spa_user_json_key"]) {
     accountForm.elements[key]?.addEventListener("input", updateAuthFields);
   }
-  accountForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
+  for (const key of SPA_KEY_FIELDS) {
+    accountForm.elements[key]?.addEventListener("input", (event) => validateSPAKeyInput(event.target));
+    accountForm.elements[key]?.addEventListener("blur", (event) => validateSPAKeyInput(event.target));
+  }
+
+  function upsertLatestAccount(saved) {
+    if (!saved || !saved.id) return;
+    const idx = latestAccounts.findIndex((item) => Number(item.id) === Number(saved.id));
+    if (idx >= 0) {
+      latestAccounts = latestAccounts.map((item, i) => (i === idx ? saved : item));
+    } else {
+      latestAccounts = [...latestAccounts, saved];
+    }
+  }
+
+  async function submitAccountForm(mode = "save", triggerButton = null) {
+    if (accountForm.getAttribute("aria-busy") === "true") return;
+    const nativeErrors = Array.from(accountForm.elements || []).filter((input) => !consoleDialogs.validate(input));
+    if (nativeErrors.length) {
+      consoleDialogs.reveal(nativeErrors[0]);
+      return;
+    }
+    if (!validateAccountEditorCustomRules()) return;
     const id = accountForm.elements.id.value;
     const payload = AccountEditor.buildAccountPayload(collectAccountFormFields(), accountCapabilities);
     const epoch = authEpoch;
     const token = sessionToken();
-    const current = consoleDialogs.busy(accountForm, true);
+    const current = consoleDialogs.busy(accountForm, true, triggerButton);
+    let saved = null;
     try {
-      await api(id ? `/api/v1/accounts/${id}` : "/api/v1/accounts", { method: id ? "PUT" : "POST", body: JSON.stringify(payload) });
-      if (epoch !== authEpoch || token !== sessionToken()) return;
-      if (current()) accountDialog.close();
-      accountsMessage.textContent = "账号已保存。";
-      await loadAccounts();
+      saved = await api(id ? `/api/v1/accounts/${id}` : "/api/v1/accounts", {
+        method: id ? "PUT" : "POST",
+        body: JSON.stringify(payload),
+      });
     } catch (error) {
       if (setAuthError(error, epoch, token)) return;
       if (epoch !== authEpoch || token !== sessionToken()) return;
       if (current()) consoleDialogs.saveError(accountForm, error.message);
-    } finally {
       if (current()) consoleDialogs.busy(accountForm, false);
+      return;
     }
+    if (epoch !== authEpoch || token !== sessionToken()) return;
+    // Immediately bind the persisted account ID so subsequent retries can never duplicate it.
+    if (saved && saved.id) {
+      editingAccount = saved;
+      accountForm.elements.id.value = String(saved.id);
+    }
+    if (current()) {
+      consoleDialogs.busy(accountForm, false);
+      accountDialog.close();
+    }
+    if (mode !== "save_and_test" || !saved?.id) {
+      accountsMessage.textContent = "账号已保存。";
+      await loadAccounts();
+      return;
+    }
+    upsertLatestAccount(saved);
+    accountsMessage.textContent = `账号「${saved.name || payload.name}」已保存，正在触发立即签到测试…`;
+    try {
+      const job = await api(`/api/v1/accounts/${saved.id}/checkin`, { method: "POST" });
+      if (epoch !== authEpoch || token !== sessionToken()) return;
+      if (TERMINAL_JOB_STATUSES.has(job.status)) {
+        const ev = job.evidence_level && job.evidence_level !== "none" ? `（证据：${job.evidence_level}）` : "";
+        const reward = job.reward ? `，奖励：${job.reward}` : "";
+        if (job.status === "succeeded") {
+          accountsMessage.textContent = `账号已保存并签到完成：${job.message || "成功"}${reward}${ev}`;
+        } else if (job.status === "already_checked_in") {
+          accountsMessage.textContent = `账号已保存，今日已签：${job.message || "今天已签到"}${reward}${ev}`;
+        } else {
+          accountsMessage.textContent = `账号已保存，签到测试状态：${accountStatusMeta(job.status).label}。${job.error || job.message || ""}`;
+        }
+        await loadAccounts();
+        return;
+      }
+      markAccountsRunningOptimistically([saved.id], [job]);
+    } catch (error) {
+      if (setAuthError(error, epoch, token)) return;
+      if (epoch !== authEpoch || token !== sessionToken()) return;
+      accountsMessage.textContent = `账号「${saved.name || payload.name}」已保存，但立即签到测试触发失败：${error.message}`;
+      await loadAccounts();
+    }
+  }
+
+  accountForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const submitter = event.submitter || accountForm.querySelector('button[type="submit"]');
+    const mode = submitter?.dataset?.submitMode || "save";
+    await submitAccountForm(mode, submitter);
   });
 
-  document.querySelector("#probe-site").addEventListener("click", async () => {
+  document.querySelector("#save-and-test-account")?.addEventListener("click", async (event) => {
+    await submitAccountForm("save_and_test", event.currentTarget);
+  });
+
+  async function runSiteProbe({ forceAuto = false } = {}) {
     const epoch = authEpoch;
     const token = sessionToken();
     const message = document.querySelector("#probe-message");
     const address = accountForm.elements.base_url;
     if (!consoleDialogs.validate(address)) return consoleDialogs.reveal(address);
+    const useAuto = forceAuto || (!editingAccount && !userModifiedFields.has("site_type"));
+    const requestSiteType = useAuto ? "auto" : accountForm.elements.site_type.value;
     message.classList.remove("error-message");
-    message.textContent = "正在探测…";
+    message.textContent = useAuto ? "正在自动识别并探测站点…" : "正在探测站点能力…";
     try {
-      const result = await api("/api/v1/providers/probe", { method: "POST", body: JSON.stringify({ site_type: accountForm.elements.site_type.value, base_url: accountForm.elements.base_url.value, proxy_id: Number(accountForm.elements.proxy_id.value || 0) }) });
+      const result = await api("/api/v1/providers/probe", {
+        method: "POST",
+        body: JSON.stringify({
+          site_type: requestSiteType,
+          base_url: accountForm.elements.base_url.value,
+          proxy_id: Number(accountForm.elements.proxy_id.value || 0),
+        }),
+      });
       if (epoch !== authEpoch || token !== sessionToken()) return;
+      lastProbeResult = result;
+      if (forceAuto) userModifiedFields.delete("site_type");
+      const applied = applyProbeRecommendations({ forceApply: false });
+      maybeSuggestAccountName();
       const capabilities = result.capabilities || {};
-      message.textContent = `探测成功${capabilities.legacy ? "（legacy 兼容模式）" : capabilities.version ? `（${capabilities.version}）` : ""}：签到 ${capabilities.check_in ? "可尝试" : "关闭"} · OAuth ${capabilities.oauth_providers?.join(" / ") || (capabilities.oauth ? "支持" : "未启用")} · Turnstile ${capabilities.turnstile ? "检测到" : "未检测到"}`;
+      const siteLabel = result.site_type === "sub2api" ? "Sub2API" : "NewAPI";
+      const prefix = result.detected_auto ? `已自动识别为 ${siteLabel}` : `探测成功（${siteLabel}）`;
+      const ver = capabilities.legacy ? " · legacy 兼容模式" : capabilities.version ? ` · ${capabilities.version}` : "";
+      const appliedHint = applied.length ? `；已自动应用：${applied.join("、")}` : "";
+      message.textContent = `${prefix}${ver}${appliedHint}`;
     } catch (error) {
       if (setAuthError(error, epoch, token)) return;
       if (epoch !== authEpoch || token !== sessionToken()) return;
       message.classList.add("error-message");
       message.textContent = error.message;
+    }
+  }
+
+  document.querySelector("#probe-site")?.addEventListener("click", () => {
+    void runSiteProbe({ forceAuto: false });
+  });
+  document.querySelector("#probe-site-auto")?.addEventListener("click", () => {
+    void runSiteProbe({ forceAuto: true });
+  });
+  document.querySelector("#apply-probe-recommendations")?.addEventListener("click", () => {
+    const applied = applyProbeRecommendations({ forceApply: true });
+    const message = document.querySelector("#probe-message");
+    if (message) {
+      message.classList.remove("error-message");
+      message.textContent = applied.length ? `已应用推荐配置：${applied.join("、")}` : "当前配置已与推荐一致。";
     }
   });
 

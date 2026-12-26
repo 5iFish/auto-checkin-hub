@@ -20,6 +20,8 @@ const AccountEditor = (() => {
       newapi: {
         site_type: "newapi",
         default_page_path: "/console",
+        page_path_presets: ["/console", "/console/topup"],
+        builtin_api_paths: ["/api/user/checkin"],
         default_auth_mode: "token",
         default_checkin_mode: "api",
         default_jitter_minutes: 10,
@@ -39,6 +41,8 @@ const AccountEditor = (() => {
       sub2api: {
         site_type: "sub2api",
         default_page_path: "/dashboard",
+        page_path_presets: ["/dashboard", "/redeem", "/custom/claim", "/custom/daily-checkin"],
+        builtin_api_paths: ["/api/v1/user/checkin", "/api/v1/checkin", "/api/v1/users/checkin", "/api/user/checkin"],
         default_auth_mode: "token",
         default_checkin_mode: "api",
         default_jitter_minutes: 10,
@@ -81,6 +85,315 @@ const AccountEditor = (() => {
 
   function defaultPagePath(capabilities, siteType) {
     return getSiteCapabilities(capabilities, siteType).default_page_path || (siteType === "sub2api" ? "/dashboard" : "/console");
+  }
+
+  function pagePathPresets(capabilities, siteType, probeResult = null) {
+    if (probeResult && probeResult.site_type === siteType && Array.isArray(probeResult.recommendations?.page_path_presets) && probeResult.recommendations.page_path_presets.length) {
+      return [...probeResult.recommendations.page_path_presets];
+    }
+    const site = getSiteCapabilities(capabilities, siteType);
+    if (Array.isArray(site.page_path_presets) && site.page_path_presets.length) {
+      return [...site.page_path_presets];
+    }
+    return siteType === "sub2api"
+      ? ["/dashboard", "/redeem", "/custom/claim", "/custom/daily-checkin"]
+      : ["/console", "/console/topup"];
+  }
+
+  function builtinAPIPaths(capabilities, siteType, probeResult = null) {
+    if (probeResult && probeResult.site_type === siteType && Array.isArray(probeResult.recommendations?.builtin_api_paths) && probeResult.recommendations.builtin_api_paths.length) {
+      return [...probeResult.recommendations.builtin_api_paths];
+    }
+    const site = getSiteCapabilities(capabilities, siteType);
+    if (Array.isArray(site.builtin_api_paths) && site.builtin_api_paths.length) {
+      return [...site.builtin_api_paths];
+    }
+    return siteType === "sub2api"
+      ? ["/api/v1/user/checkin", "/api/v1/checkin", "/api/v1/users/checkin", "/api/user/checkin"]
+      : ["/api/user/checkin"];
+  }
+
+  function suggestAccountName(baseURL) {
+    const raw = String(baseURL || "").trim();
+    if (!raw) return "";
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+      const host = String(parsed.hostname || "").trim().replace(/^www\./i, "");
+      return host.slice(0, 100);
+    } catch {
+      return "";
+    }
+  }
+
+  function authModeGuidance(siteType, authMode, probeResult = null) {
+    const matchedProbe = probeResult && (!probeResult.site_type || probeResult.site_type === siteType) ? probeResult : null;
+    const oauthProviders = Array.isArray(matchedProbe?.capabilities?.oauth_providers)
+      ? matchedProbe.capabilities.oauth_providers
+      : [];
+    const formatOAuth = (list) => list.map((p) => (p === "github" ? "GitHub" : p === "linuxdo" ? "LinuxDO" : p)).join(" / ");
+    switch (authMode) {
+      case "token":
+        return siteType === "sub2api"
+          ? "推荐使用访问令牌或 Refresh Token，稳定免登录并支持自动续期。"
+          : "推荐使用 PAT / 访问令牌，免登录且最稳定；用户 ID 可留空由接口自动识别。";
+      case "password":
+        return siteType === "sub2api"
+          ? "使用站点邮箱与密码登录（支持可选 2FA TOTP 密钥），遇到人机验证建议开启自动过检。"
+          : "使用站点账号与密码登录，适合未提供 PAT 的站点；遇到人机验证建议开启自动过检。";
+      case "cookie":
+        return siteType === "sub2api"
+          ? "适合直接复用已登录的浏览器会话 Cookie，搭配页面签到更稳妥。"
+          : "适合复用浏览器会话 Cookie；若使用「登录即签到」则需提供 new_api_refresh。";
+      case "oauth":
+        if (oauthProviders.length > 0) {
+          return `已探测到当前站点支持 OAuth：${formatOAuth(oauthProviders)}，可填第三方 Cookie 或账号密码。`;
+        }
+        if (matchedProbe?.capabilities && matchedProbe.capabilities.oauth === false) {
+          return "当前探测未发现站点开启 OAuth，请确认站点支持或改用 Token / 账号密码。";
+        }
+        return "适合通过 GitHub / LinuxDO 第三方会话登录，可填 OAuth Cookie 或第三方账号密码。";
+      default:
+        return "";
+    }
+  }
+
+  const SPA_KEY_ERROR_MESSAGE = "此处填写 localStorage/sessionStorage 键名，请勿粘贴明文令牌或 JSON";
+
+  function hasControlChar(value) {
+    for (let i = 0; i < value.length; i += 1) {
+      const code = value.charCodeAt(i);
+      if (code < 0x20 || code === 0x7f) return true;
+    }
+    return false;
+  }
+
+  function looksLikeJWT(value) {
+    if (!value.startsWith("eyJ")) return false;
+    const parts = value.split(".");
+    return parts.length === 3 && parts.every((part) => part.length > 0);
+  }
+
+  function validateBrowserSPAKey(raw) {
+    const value = String(raw || "").trim();
+    if (!value) return { valid: true, message: "" };
+    const lower = value.toLowerCase();
+    if (
+      hasControlChar(value) ||
+      /\s/.test(value) ||
+      lower.startsWith("bearer ") ||
+      lower.startsWith("bearer:") ||
+      lower.startsWith("sk-") ||
+      value.startsWith("{") ||
+      value.startsWith("[") ||
+      value.endsWith("}") ||
+      looksLikeJWT(value)
+    ) {
+      return { valid: false, message: SPA_KEY_ERROR_MESSAGE };
+    }
+    if (value.length > 128) {
+      return { valid: false, message: "存储键名长度不能超过 128 字符" };
+    }
+    return { valid: true, message: "" };
+  }
+
+  function validateRelativePath(raw) {
+    const path = String(raw || "").trim();
+    if (!path) return true;
+    if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\") || path.includes("#") || hasControlChar(path)) {
+      return false;
+    }
+    try {
+      const parsed = new URL(path, "https://relative.invalid");
+      if (parsed.origin !== "https://relative.invalid") return false;
+      const decodedPath = decodeURIComponent(parsed.pathname);
+      if (!decodedPath.startsWith("/") || decodedPath.startsWith("//") || decodedPath.includes("..") || decodedPath.includes("//") || decodedPath.includes("\\")) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function validatePagePath(raw) {
+    const path = String(raw || "").trim();
+    if (!path) return true;
+    if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\") || hasControlChar(path)) {
+      return false;
+    }
+    const hashIdx = path.indexOf("#");
+    const beforeHash = hashIdx >= 0 ? path.slice(0, hashIdx) : path;
+    if (!validateRelativePath(beforeHash)) return false;
+    if (hashIdx >= 0) {
+      const rawFrag = path.slice(hashIdx + 1);
+      if (!rawFrag || !rawFrag.startsWith("/") || rawFrag.startsWith("//") || rawFrag.includes("\\") || hasControlChar(rawFrag)) {
+        return false;
+      }
+      let decodedFrag = rawFrag;
+      try {
+        decodedFrag = decodeURIComponent(rawFrag);
+      } catch {
+        return false;
+      }
+      if (!decodedFrag.startsWith("/") || decodedFrag.startsWith("//") || decodedFrag.includes("..") || decodedFrag.includes("\\") || hasControlChar(decodedFrag)) {
+        return false;
+      }
+      const fragPath = decodedFrag.split("?")[0];
+      if (fragPath.includes("//")) return false;
+    }
+    return true;
+  }
+
+  function extractRelativePathFromInput(rawInput, baseURL, { allowHash = false } = {}) {
+    const trimmed = String(rawInput || "").trim();
+    if (!trimmed || !/^https?:\/\//i.test(trimmed)) {
+      return { changed: false, value: trimmed, error: "", warning: "", crossOrigin: false, suggestedBaseURL: "" };
+    }
+    let target;
+    try {
+      target = new URL(trimmed);
+    } catch {
+      return {
+        changed: false,
+        value: trimmed,
+        error: "粘贴的链接格式无效，请填写以 / 开头的站内路径",
+        warning: "",
+        crossOrigin: false,
+        suggestedBaseURL: "",
+      };
+    }
+    const baseTrimmed = String(baseURL || "").trim();
+    let suggestedBaseURL = "";
+    if (baseTrimmed) {
+      try {
+        const base = new URL(baseTrimmed);
+        if (base.origin.toLowerCase() !== target.origin.toLowerCase()) {
+          return {
+            changed: false,
+            value: trimmed,
+            error: "",
+            warning: `粘贴的链接域名（${target.host}）与站点地址不同源，未自动替换，请确认站点地址或手动输入站内路径`,
+            crossOrigin: true,
+            suggestedBaseURL: "",
+          };
+        }
+      } catch {
+        suggestedBaseURL = target.origin;
+      }
+    } else {
+      suggestedBaseURL = target.origin;
+    }
+
+    const baseRel = (target.pathname || "/") + (target.search || "");
+    const hashIndex = trimmed.indexOf("#");
+    if (hashIndex >= 0) {
+      if (!allowHash) {
+        return {
+          changed: false,
+          value: trimmed,
+          error: "API 路径不支持 # 片段，请填写纯接口路径（如 /api/v1/user/checkin）",
+          warning: "",
+          crossOrigin: false,
+          suggestedBaseURL,
+        };
+      }
+      const rawHash = trimmed.slice(hashIndex);
+      const candidate = baseRel + rawHash;
+      if (!validatePagePath(candidate)) {
+        return {
+          changed: false,
+          value: trimmed,
+          error: "页面路径中的 # 片段仅支持以 #/ 开头的合法 SPA hash 路由（如 /#/dashboard）",
+          warning: "",
+          crossOrigin: false,
+          suggestedBaseURL,
+        };
+      }
+      return { changed: true, value: candidate, error: "", warning: "", crossOrigin: false, suggestedBaseURL };
+    }
+
+    const valid = allowHash ? validatePagePath(baseRel) : validateRelativePath(baseRel);
+    if (!valid) {
+      return {
+        changed: false,
+        value: trimmed,
+        error: allowHash ? "提取的页面路径不合法，请手动填写以 / 开头的站内路径" : "提取的 API 路径不合法，请手动填写以 / 开头的接口路径",
+        warning: "",
+        crossOrigin: false,
+        suggestedBaseURL,
+      };
+    }
+    return { changed: true, value: baseRel, error: "", warning: "", crossOrigin: false, suggestedBaseURL };
+  }
+
+  function planProbeRecommendations(probeResult, currentFields = {}, options = {}) {
+    const isEditing = Boolean(options.isEditing);
+    const forceApply = Boolean(options.forceApply);
+    const modified = options.modifiedFields instanceof Set ? options.modifiedFields : new Set(options.modifiedFields || []);
+    const patch = {};
+    const appliedLabels = [];
+    if (!probeResult || typeof probeResult !== "object") {
+      return { patch, appliedLabels };
+    }
+    const rec = probeResult.recommendations || {};
+    if (isEditing && !forceApply) {
+      return { patch, appliedLabels };
+    }
+    if (probeResult.site_type && (forceApply || !modified.has("site_type"))) {
+      patch.site_type = probeResult.site_type;
+      appliedLabels.push(`站点类型：${probeResult.site_type === "sub2api" ? "Sub2API" : "NewAPI"}`);
+    }
+    if (rec.checkin_mode && (forceApply || !modified.has("checkin_mode"))) {
+      patch.checkin_mode = rec.checkin_mode;
+      appliedLabels.push(`签到模式：${rec.checkin_mode === "api" ? "标准接口签到" : "页面签到"}`);
+    }
+    if (rec.auto_verify === true && (forceApply || !modified.has("verification_auto_verify"))) {
+      patch.verification_auto_verify = true;
+      appliedLabels.push("已开启自动过检");
+    }
+    if (rec.oauth_provider && (forceApply || !modified.has("oauth_provider"))) {
+      patch.oauth_provider = rec.oauth_provider;
+      appliedLabels.push(`OAuth：${rec.oauth_provider}`);
+    }
+    if (rec.checkin_mode === "browser_action" && rec.default_page_path) {
+      const curPath = String(currentFields.checkin_page_path || "").trim();
+      if (!curPath || currentFields.page_path_auto_default || forceApply) {
+        patch.checkin_page_path = rec.default_page_path;
+      }
+    }
+    if (!String(currentFields.name || "").trim() && currentFields.base_url) {
+      const suggested = suggestAccountName(currentFields.base_url);
+      if (suggested) patch.name = suggested;
+    }
+    return { patch, appliedLabels };
+  }
+
+  function isCustomSchedule(currentSchedule, globalSchedule) {
+    const def = globalSchedule || DEFAULT_ACCOUNT_CAPABILITIES.default_schedule;
+    const curAt = String(currentSchedule?.checkin_at || "").trim();
+    const curJitter = Number(currentSchedule?.jitter_minutes);
+    const curTz = String(currentSchedule?.timezone || "").trim();
+    const defAt = String(def.checkin_at || "").trim();
+    const defJitter = Number(def.jitter_minutes);
+    const defTz = String(def.timezone || "").trim();
+    if (curAt && curAt !== defAt) return true;
+    if (!Number.isNaN(curJitter) && !Number.isNaN(defJitter) && curJitter !== defJitter) return true;
+    if (curTz && curTz !== defTz) return true;
+    return false;
+  }
+
+  function formatScheduleSummary(currentSchedule, globalSchedule) {
+    const def = globalSchedule || DEFAULT_ACCOUNT_CAPABILITIES.default_schedule;
+    const at = String(currentSchedule?.checkin_at || def.checkin_at || "09:00").trim();
+    const rawJitter = currentSchedule?.jitter_minutes;
+    const jitter = rawJitter === "" || rawJitter === undefined || rawJitter === null || Number.isNaN(Number(rawJitter))
+      ? Number(def.jitter_minutes ?? 10)
+      : Number(rawJitter);
+    const tz = String(currentSchedule?.timezone || def.timezone || "Asia/Shanghai").trim();
+    const custom = isCustomSchedule({ checkin_at: at, jitter_minutes: jitter, timezone: tz }, def);
+    const prefix = custom ? "已自定义" : "默认跟随全局";
+    return `自定义排程（${prefix}：${at} · 随机 0-${jitter} 分钟 · ${tz}）`;
   }
 
   function shouldShowUserID(capabilities, siteType, browserSPA) {
@@ -221,11 +534,23 @@ const AccountEditor = (() => {
 
   return {
     DEFAULT_ACCOUNT_CAPABILITIES,
+    SPA_KEY_ERROR_MESSAGE,
     getSiteCapabilities,
     getAuthModeCapabilities,
     allowedCheckInModes,
     resolveCheckInMode,
     defaultPagePath,
+    pagePathPresets,
+    builtinAPIPaths,
+    suggestAccountName,
+    authModeGuidance,
+    validateBrowserSPAKey,
+    validateRelativePath,
+    validatePagePath,
+    extractRelativePathFromInput,
+    planProbeRecommendations,
+    isCustomSchedule,
+    formatScheduleSummary,
     shouldShowUserID,
     normalizeAccountConfig,
     hasAdvancedAccountConfig,

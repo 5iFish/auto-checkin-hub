@@ -150,34 +150,49 @@
       <div class="dialog-body" id="account-dialog-body">
         <section class="editor-section" aria-labelledby="account-basic-heading">
           <div class="dialog-section-heading">
-            <h3 id="account-basic-heading">基本信息与排程</h3>
+            <h3 id="account-basic-heading">步骤 1｜站点识别与代理</h3>
             <label class="checkbox-field"><input name="enabled" type="checkbox" checked><span>启用自动签到</span></label>
           </div>
           <div class="editor-grid">
-            <label class="field"><span>账号名称</span><input name="name" autofocus placeholder="用于区分不同账号" maxlength="100" required></label>
-            <label class="field"><span>站点类型</span><select name="site_type"><option value="newapi">NewAPI</option><option value="sub2api">Sub2API（新 / 老版）</option></select></label>
             <div class="site-address field-wide">
-              <label class="field"><span>站点地址</span><input name="base_url" type="url" placeholder="https://example.com" required></label>
-              <button class="button button-secondary" id="probe-site" type="button">探测站点能力</button>
+              <label class="field"><span>站点地址</span><input name="base_url" type="url" autofocus placeholder="https://example.com" required></label>
+              <button class="button button-secondary" id="probe-site" type="button">自动探测站点</button>
             </div>
-            <p id="probe-message" class="form-message field-wide" role="status"></p>
-            <label class="field"><span>每日签到时间</span><input name="checkin_at" type="time" required></label>
-            <label class="field"><span>随机延迟上限（分钟）</span><input name="jitter_minutes" type="number" min="0" max="1440" required></label>
-            <label class="field"><span>IANA 时区</span><input name="timezone" type="text" placeholder="Asia/Shanghai" required></label>
-            <details class="advanced-panel field-wide" id="site-options">
-              <summary>专属代理</summary>
+            <label class="field"><span>专属代理（留空直连，不会全局生效）</span><select name="proxy_id"><option value="">直连（不使用代理）</option></select></label>
+            <label class="field">
+              <span class="field-label-row">
+                <span>站点类型</span>
+                <em id="site-type-badge" class="detect-badge" hidden></em>
+                <button type="button" id="probe-site-auto" class="link-button" hidden>重新自动识别</button>
+              </span>
+              <select name="site_type"><option value="newapi">NewAPI</option><option value="sub2api">Sub2API（新 / 老版）</option></select>
+            </label>
+            <label class="field field-wide"><span>账号名称</span><input name="name" placeholder="留空将根据站点域名自动建议" maxlength="100" required></label>
+            <p id="probe-message" class="form-message field-wide" role="status" aria-live="polite"></p>
+            <div id="probe-recommendations" class="probe-card field-wide" hidden>
+              <div class="probe-card-head">
+                <div id="probe-rec-summary" class="probe-rec-tags"></div>
+                <button type="button" id="apply-probe-recommendations" class="button button-secondary button-sm">应用推荐配置</button>
+              </div>
+              <ul id="probe-rec-notes" class="probe-rec-notes"></ul>
+            </div>
+            <details class="advanced-panel field-wide" id="account-schedule-config">
+              <summary id="account-schedule-summary">自定义排程（默认跟随全局）</summary>
               <div class="editor-grid">
-                <label class="field field-wide"><span>专属代理（留空直连，不会全局生效）</span><select name="proxy_id"><option value="">直连（不使用代理）</option></select></label>
+                <label class="field"><span>每日签到时间</span><input name="checkin_at" type="time" required></label>
+                <label class="field"><span>随机延迟上限（分钟）</span><input name="jitter_minutes" type="number" min="0" max="1440" required></label>
+                <label class="field field-wide"><span>IANA 时区</span><input name="timezone" type="text" placeholder="Asia/Shanghai" required></label>
               </div>
             </details>
           </div>
         </section>
 
         <section class="editor-section" aria-labelledby="account-auth-heading">
-          <h3 id="account-auth-heading">认证方式与密钥</h3>
+          <h3 id="account-auth-heading">步骤 2｜认证方式与凭据</h3>
           <div class="editor-grid">
             <label class="field"><span>认证方式</span><select name="auth_mode"><option value="token">PAT / 访问令牌</option><option value="password">站点账号密码</option><option value="cookie">站点 Cookie</option><option value="oauth">第三方 OAuth 会话</option></select></label>
             <label class="field user-id-field"><span>站点用户 ID（New-Api-User / SPA 注入，可选）</span><input name="user_id" inputmode="numeric" placeholder="可选，留空由站点接口自动识别"></label>
+            <p id="auth-mode-hint" class="field-hint field-wide auth-mode-hint"></p>
 
             <label class="field secret-field" data-secret="access_token"><span>访问令牌 / PAT</span><input name="access_token" type="password" autocomplete="new-password"></label>
             <label class="field secret-field" data-secret="refresh_token" hidden><span>Refresh Token（可替代访问令牌）</span><input name="refresh_token" type="password" autocomplete="new-password"></label>
@@ -199,14 +214,19 @@
         </section>
 
         <section class="editor-section" aria-labelledby="account-checkin-heading">
-          <h3 id="account-checkin-heading">签到与过检配置</h3>
+          <h3 id="account-checkin-heading">步骤 3｜签到模式与路径配置</h3>
           <div class="editor-grid">
             <label class="field"><span>签到模式</span><select name="checkin_mode"><option value="api">标准接口签到</option><option value="login">登录即签到</option><option value="browser_action">页面签到（AI 自动识别）</option></select></label>
-            <label class="field custom-api-path-field" hidden><span>自定义签到 API 路径（可选）</span><input name="checkin_api_path" placeholder="/api/v1/user/checkin"></label>
+            <label class="field field-wide custom-api-path-field" hidden>
+              <span>自定义签到 API 路径（可选）</span>
+              <input name="checkin_api_path" placeholder="/api/v1/user/checkin">
+              <div id="builtin-api-paths-hint" class="builtin-paths-box" hidden></div>
+            </label>
             <label class="field field-wide page-checkin-field" hidden>
               <span>签到页面路径</span>
               <input name="checkin_page_path" placeholder="/console">
-              <small class="field-hint">填写站内路径（NewAPI 默认 /console，Sub2API 默认 /dashboard）。大模型将识别并点击签到，结合网络响应、DOM 状态与额度增量判定结果。</small>
+              <div id="page-path-presets" class="path-presets" role="group" aria-label="常用签到页面路径"></div>
+              <small id="checkin-page-path-hint" class="field-hint">支持任意站内相对路径、查询参数与 SPA hash 路由（如 /#/dashboard），也可直接粘贴同源完整链接自动提取。</small>
             </label>
             <label class="checkbox-field field-wide"><input name="verification_auto_verify" type="checkbox"><span>允许自动过检（遇到 WAF / Turnstile 挑战时启用视觉模型自动交互，关闭则转人工验证）</span></label>
           </div>
@@ -248,7 +268,8 @@
         <p id="account-form-message" class="form-message error-message" role="alert"></p>
         <div class="dialog-actions">
           <button type="button" class="button button-secondary" data-close>取消</button>
-          <button type="submit" class="button button-primary">保存账号</button>
+          <button type="submit" class="button button-secondary" data-submit-mode="save">保存账号</button>
+          <button type="button" class="button button-primary" id="save-and-test-account" data-submit-mode="save_and_test">保存并立即签到测试</button>
         </div>
       </div>
     </form>
