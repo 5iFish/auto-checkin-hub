@@ -1045,21 +1045,7 @@
   }
 
   function formatCompletionSummary(completedJobs) {
-    if (!completedJobs.length) return "";
-    if (completedJobs.length === 1) {
-      const { acc, job } = completedJobs[0];
-      const name = acc?.name ? `「${acc.name}」` : "";
-      const status = job?.status || acc?.status || "unknown";
-      const ev = job?.evidence_level && job.evidence_level !== "none" ? `（证据：${job.evidence_level}）` : "";
-      const reward = job?.reward ? `，奖励：${job.reward}` : "";
-      if (status === "succeeded") return `${name}签到完成：${job?.message || "成功"}${reward}${ev}`;
-      if (status === "already_checked_in") return `${name}今日已签：${job?.message || "今天已签到"}${reward}${ev}`;
-      return `${name}签到状态：${accountStatusMeta(status).label}。${job?.error || job?.message || acc?.last_error || ""}`;
-    }
-    const statuses = completedJobs.map(({ job, acc }) => job?.status || acc?.status);
-    const ok = statuses.filter((status) => status === "succeeded").length;
-    const already = statuses.filter((status) => status === "already_checked_in").length;
-    return `签到完成：成功 ${ok} 个，今日已签 ${already} 个，异常 ${statuses.length - ok - already} 个。`;
+    return formatBatchCompletionSummary(completedJobs, (status) => accountStatusMeta(status).label);
   }
 
   function scheduleRunningPoll(delayMs = POLL_BASE_INTERVAL_MS) {
@@ -1256,9 +1242,11 @@
       if (state.socket && state.socket.readyState !== WebSocket.CLOSED) return;
       state.connecting = true;
       const sequence = ++state.connectionSequence;
-      status.textContent = "正在申请一次性接管票据…";
+      const sessionBeforeConnect = typeof persistentBrowserSessions !== "undefined" ? persistentBrowserSessions.get(Number(account.id)) : null;
+      const isDormantLaunch = Boolean(sessionBeforeConnect && !(sessionBeforeConnect.resident && sessionBeforeConnect.alive));
+      status.textContent = isDormantLaunch ? "正在按需启动账号浏览器并申请接管票据…" : "正在申请一次性接管票据…";
       try {
-        const response = await api(`/api/v1/browser/sessions/${account.id}/ticket`, { method: "POST" });
+        const response = await api(`/api/v1/browser/sessions/${account.id}/ticket`, { method: "POST", timeoutMs: 65000 });
         if (activeBrowserTakeover !== state || state.abort.signal.aborted || sequence !== state.connectionSequence) return;
         if (!response?.ticket) throw new Error("未收到接管票据");
         const streamURL = new URL(`/api/v1/browser/sessions/${account.id}/stream`, window.location.href);
@@ -1512,8 +1500,16 @@
     const checkinBtn = button(isRunning ? "签到中…" : "立即签到", "button button-primary account-action-primary", () => runCheckin(account.id));
     if (isRunning) checkinBtn.disabled = true;
     const persistentSession = persistentBrowserSessions.get(Number(account.id));
-    if (persistentSession?.resident && persistentSession.alive && !persistentSession.active && (persistentSession.login_required || persistentSession.challenge)) {
-      actions.append(button("人工登录接管", "button button-quiet button-soft", () => openBrowserTakeover(account)));
+    const takeoverAction = typeof describeTakeoverAction === "function"
+      ? describeTakeoverAction(account, persistentSession, isRunning)
+      : (persistentSession?.resident && persistentSession.alive && !persistentSession.active && (persistentSession.login_required || persistentSession.challenge)
+        ? { mode: "live", label: "人工登录接管", title: "当前常驻浏览器等待人工登录或验证" }
+        : null);
+    if (takeoverAction) {
+      const takeoverBtn = button(takeoverAction.label, "button button-quiet button-soft", () => openBrowserTakeover(account));
+      takeoverBtn.title = takeoverAction.title;
+      takeoverBtn.dataset.takeoverMode = takeoverAction.mode;
+      actions.append(takeoverBtn);
     }
     actions.append(
       checkinBtn,

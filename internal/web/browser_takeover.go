@@ -21,6 +21,10 @@ const browserTakeoverTicketTTL = 30 * time.Second
 
 const browserTakeoverFrameInterval = 750 * time.Millisecond
 
+const browserTakeoverSlotWaitTimeout = 10 * time.Second
+
+const browserTakeoverPrepareTimeout = 60 * time.Second
+
 type browserTakeoverInbound struct {
 	messageType int
 	payload     []byte
@@ -37,20 +41,82 @@ func (s *Server) createBrowserTakeoverTicket(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	id, err := account.ParseID(r.PathValue("id"))
-	if err != nil || !s.browserSessions.PersistentConfigured(id) {
+	if err != nil {
 		writeError(w, http.StatusNotFound, "persistent browser account not found")
 		return
 	}
-	blocked := false
+	liveBlocked := false
+	liveBusy := false
+	liveFound := false
 	for _, status := range s.browserSessions.PersistentStatuses() {
-		if status.AccountID == id && status.Resident && status.Alive && !status.Active && (status.LoginRequired || status.Challenge) {
-			blocked = true
+		if status.AccountID != id {
+			continue
+		}
+		liveFound = true
+		if status.Active {
+			liveBusy = true
+		}
+		if status.Resident && status.Alive && !status.Active && (status.LoginRequired || status.Challenge) {
+			liveBlocked = true
 			break
 		}
 	}
-	if !blocked {
-		writeError(w, http.StatusConflict, "no resident login or verification challenge is available")
-		return
+	if !liveBlocked {
+		var resumable *browser.PersistentStatus
+		for _, status := range s.mergedBrowserSessions(r.Context()) {
+			if status.AccountID == id && status.Resumable && !status.Active && (status.LoginRequired || status.Challenge) {
+				copyStatus := status
+				resumable = &copyStatus
+				break
+			}
+		}
+		if resumable == nil {
+			if !liveFound && !s.browserSessions.PersistentConfigured(id) {
+				writeError(w, http.StatusNotFound, "persistent browser account not found")
+				return
+			}
+			if liveBusy {
+				writeError(w, http.StatusConflict, "browser session is currently busy")
+				return
+			}
+			writeError(w, http.StatusConflict, "no resident login or verification challenge is available")
+			return
+		}
+		if s.prepareTakeover == nil {
+			writeError(w, http.StatusConflict, "on-demand browser takeover launch is unavailable")
+			return
+		}
+		var releaseSlot func()
+		if s.acquireBrowserSlot != nil {
+			slotCtx, slotCancel := context.WithTimeout(r.Context(), browserTakeoverSlotWaitTimeout)
+			rel, slotErr := s.acquireBrowserSlot(slotCtx)
+			slotCancel()
+			if slotErr != nil {
+				writeError(w, http.StatusConflict, "当前有其他账号正在运行浏览器，请稍后再试")
+				return
+			}
+			releaseSlot = rel
+		}
+		prepareCtx, prepareCancel := context.WithTimeout(r.Context(), browserTakeoverPrepareTimeout)
+		prepareErr := s.prepareTakeover(prepareCtx, id, resumable.TargetURL)
+		prepareCancel()
+		if releaseSlot != nil {
+			releaseSlot()
+		}
+		if prepareErr != nil {
+			writeError(w, http.StatusConflict, "按需启动人工接管浏览器失败："+prepareErr.Error())
+			return
+		}
+		for _, status := range s.browserSessions.PersistentStatuses() {
+			if status.AccountID == id && status.Resident && status.Alive && !status.Active && (status.LoginRequired || status.Challenge) {
+				liveBlocked = true
+				break
+			}
+		}
+		if !liveBlocked {
+			writeError(w, http.StatusConflict, "no resident login or verification challenge is available")
+			return
+		}
 	}
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -106,7 +172,35 @@ func (s *Server) browserTakeoverStream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid or expired takeover ticket")
 		return
 	}
+	var releaseSlotOnce func()
+	if s.acquireBrowserSlot != nil {
+		slotCtx, slotCancel := context.WithTimeout(r.Context(), browserTakeoverSlotWaitTimeout)
+		rel, slotErr := s.acquireBrowserSlot(slotCtx)
+		slotCancel()
+		if slotErr != nil {
+			writeError(w, http.StatusConflict, "browser slot is currently occupied by another task")
+			return
+		}
+		released := false
+		releaseSlotOnce = func() {
+			if !released {
+				released = true
+				rel()
+			}
+		}
+		defer releaseSlotOnce()
+	}
 	takeover, err := s.browserSessions.AcquirePersistentTakeover(id)
+	if err != nil && s.prepareTakeover != nil {
+		// If another job evicted the resident in the brief window between /ticket
+		// and /stream, re-launch it on demand while we hold the global browser slot.
+		prepareCtx, prepareCancel := context.WithTimeout(r.Context(), browserTakeoverPrepareTimeout)
+		prepareErr := s.prepareTakeover(prepareCtx, id, "")
+		prepareCancel()
+		if prepareErr == nil {
+			takeover, err = s.browserSessions.AcquirePersistentTakeover(id)
+		}
+	}
 	if err != nil {
 		writeError(w, http.StatusConflict, "persistent browser session is not available for takeover")
 		return
@@ -157,6 +251,9 @@ func (s *Server) browserTakeoverStream(w http.ResponseWriter, r *http.Request) {
 		cleared, stateErr := takeover.LoginCleared(ctx)
 		if stateErr == nil && cleared {
 			takeover.Close()
+			if releaseSlotOnce != nil {
+				releaseSlotOnce()
+			}
 			return true, writeJSON(map[string]string{"type": "authenticated"})
 		}
 		image, imageErr := takeover.Screenshot(ctx)

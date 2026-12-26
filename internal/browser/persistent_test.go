@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1272,5 +1273,153 @@ func TestOpenLaunchTimeoutAndCancelAbortsCleanlyAndReleasesSlot(t *testing.T) {
 	reqCancel()
 	if err := session.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type trackingResumeSession struct {
+	retainedTestSession
+	navigatedURL string
+	onClose      func()
+}
+
+func (s *trackingResumeSession) Navigate(_ context.Context, rawURL string) error {
+	s.navigatedURL = rawURL
+	return nil
+}
+
+func (s *trackingResumeSession) Observe(_ context.Context, _ Goal) (State, error) {
+	return State{URL: s.navigatedURL, Challenge: true, PageObserved: true, Ready: true}, nil
+}
+
+func (s *trackingResumeSession) Close() error {
+	if !s.closed {
+		s.closed = true
+		if s.onClose != nil {
+			s.onClose()
+		}
+	}
+	return nil
+}
+
+func TestDormantTakeoverSurvivesEvictionAndIdleTTLAndResumesOnDemand(t *testing.T) {
+	var nowMu sync.Mutex
+	currentNow := time.Date(2026, 4, 26, 5, 25, 0, 0, time.UTC)
+	manager := NewManager(Config{
+		DataDir:         t.TempDir(),
+		ResidentIdleTTL: 15 * time.Minute,
+	})
+	defer manager.Close()
+	manager.now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return currentNow
+	}
+
+	var liveCount atomic.Int32
+	var maxLive atomic.Int32
+	var lastSession *trackingResumeSession
+	manager.openSession = func(_ context.Context, _ OpenOptions) (Session, error) {
+		n := liveCount.Add(1)
+		for {
+			prev := maxLive.Load()
+			if n <= prev || maxLive.CompareAndSwap(prev, n) {
+				break
+			}
+		}
+		sess := &trackingResumeSession{
+			retainedTestSession: retainedTestSession{alive: true},
+			onClose:             func() { liveCount.Add(-1) },
+		}
+		lastSession = sess
+		return sess, nil
+	}
+
+	opts8 := OpenOptions{
+		AccountID:      8,
+		ProfileKey:     "account:8",
+		AllowedOrigins: []string{"https://openminds.test"},
+	}
+	opts9 := OpenOptions{
+		AccountID:      9,
+		ProfileKey:     "account:9",
+		AllowedOrigins: []string{"https://omniai.test"},
+	}
+
+	// 1) Account 8 hits Turnstile challenge and promotes as resident.
+	s8, err := manager.Open(context.Background(), opts8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s8.(interface{ PromoteResident(State) error }).PromoteResident(State{
+		URL:       "https://openminds.test/login",
+		Challenge: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s8.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(manager.PersistentStatuses()) != 1 || len(manager.DormantTakeovers()) != 0 {
+		t.Fatalf("expected 1 live and 0 dormant after promote, got live=%+v dormant=%+v", manager.PersistentStatuses(), manager.DormantTakeovers())
+	}
+
+	// 2) Account 9 runs 3s later and evicts account 8 under maxResidentBrowsers=1.
+	s9, err := manager.Open(context.Background(), opts9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s9.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(manager.PersistentStatuses()) != 0 {
+		t.Fatalf("expected 0 live sessions after account 9 finished, got %+v", manager.PersistentStatuses())
+	}
+	dormant := manager.DormantTakeovers()
+	if len(dormant) != 1 || dormant[0].AccountID != 8 || !dormant[0].Resumable || dormant[0].State != "dormant" || dormant[0].Reason != "evicted" || !dormant[0].Challenge || dormant[0].TargetURL != "https://openminds.test/login" {
+		t.Fatalf("expected account 8 dormant evicted takeover, got %+v", dormant)
+	}
+
+	// 3) User initiates takeover: ResumeTakeover launches account 8 on demand,
+	//    navigates to its remembered TargetURL, and promotes as idle live resident.
+	if err := manager.ResumeTakeover(context.Background(), opts8, nil, "", false, false); err != nil {
+		t.Fatalf("ResumeTakeover failed: %v", err)
+	}
+	if lastSession == nil || lastSession.navigatedURL != "https://openminds.test/login" {
+		t.Fatalf("expected ResumeTakeover to navigate to saved TargetURL, got %+v", lastSession)
+	}
+	live := manager.PersistentStatuses()
+	if len(live) != 1 || live[0].AccountID != 8 || !live[0].Resident || !live[0].Alive || live[0].Active || !live[0].Challenge {
+		t.Fatalf("expected resumed idle live resident for account 8, got %+v", live)
+	}
+	if len(manager.DormantTakeovers()) != 0 {
+		t.Fatalf("resumed account should no longer be dormant, got %+v", manager.DormantTakeovers())
+	}
+
+	// 4) Idle TTL reclaims account 8 -> remains visible as dormant (idle_reclaimed).
+	nowMu.Lock()
+	currentNow = currentNow.Add(16 * time.Minute)
+	nowMu.Unlock()
+	manager.reapIdleResidents()
+	if len(manager.PersistentStatuses()) != 0 {
+		t.Fatalf("expected 0 live sessions after idle TTL reclaim, got %+v", manager.PersistentStatuses())
+	}
+	dormant = manager.DormantTakeovers()
+	if len(dormant) != 1 || dormant[0].AccountID != 8 || dormant[0].Reason != "idle_reclaimed" || !dormant[0].Resumable {
+		t.Fatalf("expected idle_reclaimed dormant takeover for account 8, got %+v", dormant)
+	}
+
+	// 5) Unblocked check-in completion clears dormant entry.
+	s8Done, err := manager.Open(context.Background(), opts8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s8Done.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(manager.DormantTakeovers()) != 0 {
+		t.Fatalf("expected dormant takeover cleared after unblocked completion, got %+v", manager.DormantTakeovers())
+	}
+	if maxLive.Load() > 1 {
+		t.Fatalf("strict single-Chromium cap violated: maxLive=%d", maxLive.Load())
 	}
 }

@@ -159,11 +159,15 @@ func run(configPath string) error {
 		ChallengeSolver: challengeSolver,
 		OnBatchComplete: func(ctx context.Context, summary engine.BatchSummary) {
 			header := fmt.Sprintf("每日签到汇总：成功 %d，已签到 %d，失败 %d", summary.Succeeded, summary.Already, summary.Failed)
-			if summary.Unknown > 0 {
-				header = fmt.Sprintf("每日签到汇总：成功 %d，已签到 %d，未确认 %d，失败 %d", summary.Succeeded, summary.Already, summary.Unknown, summary.Failed)
+			if summary.Unknown > 0 || summary.ChallengeRequired > 0 {
+				header = fmt.Sprintf("每日签到汇总：成功 %d，已签到 %d，待人工验证 %d，未确认 %d，失败 %d", summary.Succeeded, summary.Already, summary.ChallengeRequired, summary.Unknown, summary.Failed)
 			}
 			lines := []string{header}
 			for _, job := range summary.Jobs {
+				if job.Status == engine.JobNeedsChallenge {
+					lines = append(lines, fmt.Sprintf("账号 #%d 待人工验证：请打开控制台点击「启动人工接管」完成验证", job.AccountID))
+					continue
+				}
 				if job.Reward == "" {
 					continue
 				}
@@ -192,9 +196,21 @@ func run(configPath string) error {
 	scheduler := engine.NewScheduler(store, runner, effectiveSchedule, engine.SchedulerOptions{})
 	accounts := account.NewService(store, registry, runner, scheduler, effectiveSchedule)
 	accounts.SetChallengeSolver(challengeSolver)
+	prepareTakeover := func(ctx context.Context, accountID int64, preferredURL string) error {
+		opts, cookies, targetURL, err := solver.BuildTakeoverSpec(ctx, store, accountID, preferredURL)
+		if err != nil {
+			return err
+		}
+		return browserManager.ResumeTakeover(ctx, opts, cookies, targetURL, false, true)
+	}
 	server := &http.Server{
-		Addr:              cfg.Server.Addr,
-		Handler:           web.NewWithOptions(cfg, store, authenticator, registry.All(), accounts, browserManager, notifications, web.WithEvidencePreferencesCallback(challengeSolver.SetSaveScreenshots)),
+		Addr: cfg.Server.Addr,
+		Handler: web.NewWithOptions(
+			cfg, store, authenticator, registry.All(), accounts, browserManager, notifications,
+			web.WithEvidencePreferencesCallback(challengeSolver.SetSaveScreenshots),
+			web.WithTakeoverPreparer(prepareTakeover),
+			web.WithBrowserSlotAcquirer(engine.AcquireBrowserSlot),
+		),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,

@@ -265,6 +265,7 @@ func (t *persistentTakeover) LoginCleared(ctx context.Context) (bool, error) {
 		t.entry.challenge = false
 		t.entry.lastActiveAt = t.manager.currentTime()
 	}
+	delete(t.manager.dormant, t.entry.accountID)
 	t.manager.mu.Unlock()
 	return true, nil
 }

@@ -59,6 +59,7 @@ type Manager struct {
 	unclosed        map[string]io.Closer
 	resetting       map[string]bool
 	persistent      map[string]*persistentSession
+	dormant         map[int64]*dormantTakeover
 	openSession     func(context.Context, OpenOptions) (Session, error)
 	maxResidents    int
 	residentPending int
@@ -66,6 +67,16 @@ type Manager struct {
 	stopOnce        sync.Once
 	stopReaper      chan struct{}
 	reaperDone      chan struct{}
+}
+
+type dormantTakeover struct {
+	accountID     int64
+	profile       string
+	loginRequired bool
+	challenge     bool
+	targetURL     string
+	reason        string
+	evictedAt     time.Time
 }
 
 type persistentSession struct {
@@ -77,6 +88,7 @@ type persistentSession struct {
 	loginRequired    bool
 	challenge        bool
 	observed         bool
+	targetURL        string
 	lastActiveAt     time.Time
 	profilePath      string
 }
@@ -90,6 +102,7 @@ func NewManager(config Config) *Manager {
 		unclosed:     map[string]io.Closer{},
 		resetting:    map[string]bool{},
 		persistent:   map[string]*persistentSession{},
+		dormant:      map[int64]*dormantTakeover{},
 		maxResidents: maxResidentBrowsers,
 		now:          time.Now,
 	}
@@ -148,6 +161,7 @@ func (m *Manager) reapIdleResidents() {
 			if entry.profilePath == "" {
 				entry.profilePath = path
 			}
+			m.recordDormantLocked(entry, "idle_reclaimed")
 			delete(m.persistent, path)
 			m.closing[path] = entry.session
 			expired = append(expired, entry)
@@ -459,12 +473,32 @@ func (m *Manager) reserveBrowserSlotLocked() ([]*persistentSession, error) {
 		if candidates[i].entry.profilePath == "" {
 			candidates[i].entry.profilePath = candidates[i].path
 		}
+		m.recordDormantLocked(candidates[i].entry, "evicted")
 		delete(m.persistent, candidates[i].path)
 		m.closing[candidates[i].path] = candidates[i].entry.session
 		evicted = append(evicted, candidates[i].entry)
 	}
 	m.residentPending++
 	return evicted, nil
+}
+
+func (m *Manager) recordDormantLocked(entry *persistentSession, reason string) {
+	if entry == nil || entry.accountID <= 0 || (!entry.loginRequired && !entry.challenge) {
+		return
+	}
+	if m.dormant == nil {
+		m.dormant = map[int64]*dormantTakeover{}
+	}
+	profile := filepath.Base(entry.profilePath)
+	m.dormant[entry.accountID] = &dormantTakeover{
+		accountID:     entry.accountID,
+		profile:       profile,
+		loginRequired: entry.loginRequired,
+		challenge:     entry.challenge,
+		targetURL:     entry.targetURL,
+		reason:        reason,
+		evictedAt:     m.currentTime(),
+	}
 }
 
 func (m *Manager) releaseReservedBrowserSlot() {
@@ -555,6 +589,9 @@ func (s *managedSession) ReportState(state State) {
 			entry.observed = true
 			entry.loginRequired = state.LoginRequired || state.TOTPRequired
 			entry.challenge = state.Challenge
+			if strings.TrimSpace(state.URL) != "" {
+				entry.targetURL = strings.TrimSpace(state.URL)
+			}
 			entry.lastActiveAt = s.manager.currentTime()
 		}
 		s.manager.mu.Unlock()
@@ -636,6 +673,7 @@ func (s *managedSession) PromoteResident(state State) error {
 	}
 	delete(s.manager.activeNormal, path)
 	delete(s.manager.active, path)
+	delete(s.manager.dormant, s.options.AccountID)
 	s.manager.persistent[path] = &persistentSession{
 		session:          s.Session,
 		options:          s.options,
@@ -646,6 +684,7 @@ func (s *managedSession) PromoteResident(state State) error {
 		observed:         true,
 		loginRequired:    state.LoginRequired || state.TOTPRequired,
 		challenge:        state.Challenge,
+		targetURL:        strings.TrimSpace(state.URL),
 		lastActiveAt:     s.manager.currentTime(),
 	}
 	if !ownedNormalSlot {
@@ -692,6 +731,9 @@ func (s *managedSession) Close() error {
 	// closing Chromium, and release the global active slot only AFTER exit.
 	if !blocked && s.manager != nil {
 		s.manager.saveSessionRuntimeState(s.options.AccountID, s.Session)
+		s.manager.mu.Lock()
+		delete(s.manager.dormant, s.options.AccountID)
+		s.manager.mu.Unlock()
 	}
 	closeErr := s.Session.Close()
 	if s.manager != nil && path != "" {
@@ -751,6 +793,9 @@ func (l *persistentLease) ReportState(state State) {
 			current.observed = true
 			current.loginRequired = state.LoginRequired || state.TOTPRequired
 			current.challenge = state.Challenge
+			if strings.TrimSpace(state.URL) != "" {
+				current.targetURL = strings.TrimSpace(state.URL)
+			}
 			current.lastActiveAt = l.manager.currentTime()
 		}
 		l.manager.mu.Unlock()
@@ -768,8 +813,12 @@ func (l *persistentLease) PromoteResident(state State) error {
 			current.observed = true
 			current.loginRequired = state.LoginRequired || state.TOTPRequired
 			current.challenge = state.Challenge
+			if strings.TrimSpace(state.URL) != "" {
+				current.targetURL = strings.TrimSpace(state.URL)
+			}
 			current.lastActiveAt = l.manager.currentTime()
 		}
+		delete(l.manager.dormant, l.options.AccountID)
 		l.manager.mu.Unlock()
 		if !state.LoginRequired && !state.TOTPRequired {
 			l.manager.saveSessionRuntimeState(l.options.AccountID, l.Session)
@@ -809,6 +858,7 @@ func (l *persistentLease) Close() error {
 			return
 		}
 		delete(l.manager.persistent, l.path)
+		delete(l.manager.dormant, current.accountID)
 		l.manager.closing[l.path] = current.session
 		l.manager.mu.Unlock()
 
@@ -863,9 +913,132 @@ func (m *Manager) PersistentStatuses() []PersistentStatus {
 			Observed:      entry.observed,
 			LoginRequired: entry.loginRequired,
 			Challenge:     entry.challenge,
+			State:         "live",
+			TargetURL:     entry.targetURL,
 		})
 	}
 	return statuses
+}
+
+// DormantTakeovers returns accounts whose blocked resident browser was evicted
+// by another job or reclaimed by idle TTL and can be re-launched on demand into
+// manual takeover while preserving the global single-Chromium cap.
+func (m *Manager) DormantTakeovers() []PersistentStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	liveIDs := make(map[int64]bool, len(m.persistent))
+	for _, entry := range m.persistent {
+		liveIDs[entry.accountID] = true
+	}
+	statuses := make([]PersistentStatus, 0, len(m.dormant))
+	for accountID, item := range m.dormant {
+		if item == nil || liveIDs[accountID] {
+			continue
+		}
+		statuses = append(statuses, PersistentStatus{
+			AccountID:     item.accountID,
+			Profile:       item.profile,
+			Configured:    true,
+			Resident:      false,
+			Active:        false,
+			Alive:         false,
+			Observed:      true,
+			LoginRequired: item.loginRequired,
+			Challenge:     item.challenge,
+			Resumable:     true,
+			State:         "dormant",
+			Reason:        item.reason,
+			TargetURL:     item.targetURL,
+		})
+	}
+	sort.Slice(statuses, func(i, j int) bool { return statuses[i].AccountID < statuses[j].AccountID })
+	return statuses
+}
+
+// ResumeTakeover launches (or reuses) an account's canonical Profile browser on
+// demand, navigates to targetURL, promotes it as an idle blocked resident under
+// the global single-Chromium limit and ResidentIdleTTL, and leaves it ready for
+// AcquirePersistentTakeover.
+func (m *Manager) ResumeTakeover(ctx context.Context, options OpenOptions, cookies []Cookie, targetURL string, loginRequired, challenge bool) error {
+	if options.AccountID <= 0 {
+		return errors.New("invalid account id for takeover resume")
+	}
+	if strings.TrimSpace(options.ProfileKey) == "" {
+		options.ProfileKey = fmt.Sprintf("account:%d", options.AccountID)
+	}
+	fingerprint := proxyFingerprint(options.Proxy)
+	m.mu.Lock()
+	for _, entry := range m.persistent {
+		if entry.accountID != options.AccountID {
+			continue
+		}
+		if entry.leased {
+			m.mu.Unlock()
+			return errors.New("账号浏览器正在执行签到")
+		}
+		if isSessionAlive(entry.session) && (entry.loginRequired || entry.challenge) && entry.proxyFingerprint == fingerprint && sameOrigins(entry.options.AllowedOrigins, options.AllowedOrigins) {
+			entry.lastActiveAt = m.currentTime()
+			m.mu.Unlock()
+			return nil
+		}
+	}
+	var savedDormant *dormantTakeover
+	if d := m.dormant[options.AccountID]; d != nil {
+		copyDormant := *d
+		savedDormant = &copyDormant
+	}
+	m.mu.Unlock()
+
+	if targetURL == "" && savedDormant != nil {
+		targetURL = savedDormant.targetURL
+	}
+	if !loginRequired && !challenge {
+		if savedDormant != nil {
+			loginRequired = savedDormant.loginRequired
+			challenge = savedDormant.challenge
+		}
+		if !loginRequired && !challenge {
+			challenge = true
+		}
+	}
+
+	session, err := m.Open(ctx, options)
+	if err != nil {
+		return err
+	}
+	if len(cookies) > 0 {
+		if err := session.SetCookies(ctx, cookies); err != nil {
+			_ = session.Close()
+			return err
+		}
+	}
+	if strings.TrimSpace(targetURL) != "" && AllowedURL(targetURL, options.AllowedOrigins) {
+		if err := session.Navigate(ctx, targetURL); err != nil {
+			_ = session.Close()
+			return err
+		}
+	}
+	observed, _ := session.Observe(ctx, options.Goal)
+	if observed.URL == "" {
+		observed.URL = strings.TrimSpace(targetURL)
+	}
+	if !observed.LoginRequired && !observed.TOTPRequired && !observed.Challenge {
+		observed.LoginRequired = loginRequired
+		observed.Challenge = challenge
+		if !observed.LoginRequired && !observed.Challenge {
+			observed.Challenge = true
+		}
+	}
+	promoter, ok := session.(interface{ PromoteResident(State) error })
+	if !ok {
+		_ = session.Close()
+		return errors.New("browser session does not support resident promotion")
+	}
+	if err := promoter.PromoteResident(observed); err != nil {
+		_ = session.Close()
+		return err
+	}
+	return session.Close()
 }
 
 type PersistentStatus struct {
@@ -878,6 +1051,10 @@ type PersistentStatus struct {
 	Observed      bool   `json:"observed"`
 	LoginRequired bool   `json:"login_required"`
 	Challenge     bool   `json:"challenge"`
+	Resumable     bool   `json:"resumable,omitempty"`
+	State         string `json:"state,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	TargetURL     string `json:"target_url,omitempty"`
 }
 
 func isSessionAlive(session Session) bool {
@@ -933,6 +1110,7 @@ func (m *Manager) ResetPersistent(accountID int64) error {
 
 	m.mu.Lock()
 	delete(m.resetting, path)
+	delete(m.dormant, accountID)
 	if entry != nil && m.persistent[path] == entry {
 		delete(m.persistent, path)
 		m.closing[path] = entry.session
@@ -964,6 +1142,7 @@ func (m *Manager) Close() error {
 		entries = append(entries, entry)
 	}
 	m.persistent = map[string]*persistentSession{}
+	m.dormant = map[int64]*dormantTakeover{}
 	normals := make([]Session, 0, len(m.activeNormal))
 	for _, sess := range m.activeNormal {
 		normals = append(normals, sess)

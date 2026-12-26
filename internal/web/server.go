@@ -53,6 +53,8 @@ type Server struct {
 	accounts                    *account.Service
 	notifications               *notify.Engine
 	browserSessions             browserSessionManager
+	prepareTakeover             func(context.Context, int64, string) error
+	acquireBrowserSlot          func(context.Context) (func(), error)
 	onEvidencePreferencesChange func(bool)
 	takeoverMu                  sync.Mutex
 	takeoverTickets             map[string]takeoverTicket
@@ -72,6 +74,22 @@ func WithEvidencePreferencesCallback(fn func(bool)) ServerOption {
 	return func(s *Server) {
 		s.onEvidencePreferencesChange = fn
 	}
+}
+
+func WithTakeoverPreparer(fn func(context.Context, int64, string) error) ServerOption {
+	return func(s *Server) {
+		s.prepareTakeover = fn
+	}
+}
+
+func WithBrowserSlotAcquirer(fn func(context.Context) (func(), error)) ServerOption {
+	return func(s *Server) {
+		s.acquireBrowserSlot = fn
+	}
+}
+
+type dormantTakeoverLister interface {
+	DormantTakeovers() []browser.PersistentStatus
 }
 
 type browserSessionManager interface {
@@ -337,7 +355,53 @@ func (s *Server) browserSessionStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, []browser.PersistentStatus{})
 		return
 	}
-	writeJSON(w, http.StatusOK, s.browserSessions.PersistentStatuses())
+	writeJSON(w, http.StatusOK, s.mergedBrowserSessions(r.Context()))
+}
+
+func (s *Server) mergedBrowserSessions(ctx context.Context) []browser.PersistentStatus {
+	live := s.browserSessions.PersistentStatuses()
+	out := make([]browser.PersistentStatus, 0, len(live))
+	seen := make(map[int64]bool, len(live))
+	for _, st := range live {
+		if st.State == "" && st.Resident && st.Alive {
+			st.State = "live"
+		}
+		seen[st.AccountID] = true
+		out = append(out, st)
+	}
+	if lister, ok := s.browserSessions.(dormantTakeoverLister); ok {
+		for _, st := range lister.DormantTakeovers() {
+			if seen[st.AccountID] {
+				continue
+			}
+			seen[st.AccountID] = true
+			out = append(out, st)
+		}
+	}
+	if s.store != nil {
+		if accounts, err := s.store.ListAccounts(ctx); err == nil {
+			for _, acc := range accounts {
+				if acc.Status != "challenge_required" || seen[acc.ID] {
+					continue
+				}
+				seen[acc.ID] = true
+				out = append(out, browser.PersistentStatus{
+					AccountID:  acc.ID,
+					Configured: true,
+					Resident:   false,
+					Active:     false,
+					Alive:      false,
+					Observed:   true,
+					Challenge:  true,
+					Resumable:  true,
+					State:      "dormant",
+					Reason:     "challenge_required",
+				})
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].AccountID < out[j].AccountID })
+	return out
 }
 
 func (s *Server) resetBrowserSession(w http.ResponseWriter, r *http.Request) {

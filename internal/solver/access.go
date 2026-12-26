@@ -195,6 +195,69 @@ func StoreResolver(store *storage.Store) func(context.Context, provider.Challeng
 	}
 }
 
+// BuildTakeoverSpec constructs browser OpenOptions, initial cookies, and target
+// URL for launching an account's canonical Profile browser on demand into manual
+// takeover (for example after its blocked resident browser was evicted by a
+// subsequent batch job or reclaimed by idle TTL).
+func BuildTakeoverSpec(ctx context.Context, store *storage.Store, accountID int64, preferredURL string) (browser.OpenOptions, []browser.Cookie, string, error) {
+	if store == nil || accountID <= 0 {
+		return browser.OpenOptions{}, nil, "", errors.New("takeover account is unavailable")
+	}
+	account, err := store.GetAccount(ctx, accountID)
+	if err != nil {
+		return browser.OpenOptions{}, nil, "", err
+	}
+	cfg := account.Config.Normalize()
+	targetURL := strings.TrimSpace(preferredURL)
+	if targetURL == "" {
+		base := strings.TrimRight(strings.TrimSpace(account.BaseURL), "/")
+		if account.CheckInMode == "browser_action" && strings.TrimSpace(cfg.CheckIn.PagePath) != "" {
+			targetURL = base + strings.TrimSpace(cfg.CheckIn.PagePath)
+		} else {
+			targetURL = base
+		}
+	}
+	req := provider.ChallengeRequest{
+		AccountID: account.ID,
+		Site:      provider.SiteType(account.SiteType),
+		Type:      provider.ChallengeWAF,
+		URL:       targetURL,
+	}
+	resolver := StoreResolver(store)
+	access, err := resolver(ctx, req)
+	if err != nil && preferredURL != "" {
+		// Preferred URL may have drifted outside allowed origins (e.g. redirect);
+		// fall back safely to the stored account base URL.
+		targetURL = strings.TrimRight(strings.TrimSpace(account.BaseURL), "/")
+		req.URL = targetURL
+		access, err = resolver(ctx, req)
+	}
+	if err != nil {
+		return browser.OpenOptions{}, nil, "", err
+	}
+	opts := browser.OpenOptions{
+		AccountID:          access.AccountID,
+		ProfileKey:         access.ProfileKey,
+		AllowedOrigins:     access.AllowedOrigins,
+		Goal:               access.Goal,
+		LocalStorageOrigin: access.SiteOrigin,
+		LocalStorage:       access.LocalStorage,
+		SessionStorage:     access.SessionStorage,
+	}
+	if proxy, bound, err := store.AccountProxy(ctx, account.ID); err == nil && bound && proxy.ID != 0 {
+		opts.Proxy = &browser.Proxy{URL: proxy.URL, Username: proxy.Username, Password: proxy.Password}
+	}
+	for _, login := range access.Logins {
+		opts.SensitiveValues = append(opts.SensitiveValues, login.Input.Username, login.Input.Password, login.TOTPSecret)
+	}
+	for _, val := range access.CredentialValues {
+		if text := strings.TrimSpace(string(val)); text != "" {
+			opts.SensitiveValues = append(opts.SensitiveValues, text)
+		}
+	}
+	return opts, access.Cookies, targetURL, nil
+}
+
 func browserStorageInjection(rawToken string, cfg storage.AccountConfig, upstreamUserID string) ([]browser.StorageValue, []browser.StorageValue) {
 	local := make([]browser.StorageValue, 0, 3)
 	session := make([]browser.StorageValue, 0, 1)

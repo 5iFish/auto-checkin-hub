@@ -328,3 +328,178 @@ func TestTakeoverStreamClientDisconnectReleasesLease(t *testing.T) {
 		t.Fatal("server did not release the lease after client disconnect")
 	}
 }
+
+type dormantAwareTakeoverManagerStub struct {
+	mu       sync.Mutex
+	live     []browser.PersistentStatus
+	dormant  []browser.PersistentStatus
+	takeover browser.Takeover
+}
+
+func (m *dormantAwareTakeoverManagerStub) PersistentStatuses() []browser.PersistentStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]browser.PersistentStatus(nil), m.live...)
+}
+
+func (m *dormantAwareTakeoverManagerStub) DormantTakeovers() []browser.PersistentStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]browser.PersistentStatus(nil), m.dormant...)
+}
+
+func (m *dormantAwareTakeoverManagerStub) ResetPersistent(int64) error { return nil }
+
+func (m *dormantAwareTakeoverManagerStub) PersistentConfigured(id int64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, st := range m.live {
+		if st.AccountID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *dormantAwareTakeoverManagerStub) AcquirePersistentTakeover(id int64) (browser.Takeover, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, st := range m.live {
+		if st.AccountID == id && st.Resident && st.Alive && !st.Active {
+			if m.takeover != nil {
+				return m.takeover, nil
+			}
+		}
+	}
+	return nil, errors.New("not live")
+}
+
+func TestDormantTakeoverSessionListedAndResumedOnTicketAndSlotReleased(t *testing.T) {
+	authenticator, err := auth.New(auth.Config{AdminToken: "takeover-admin", SessionKey: bytes.Repeat([]byte{4}, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	takeover := &immediateTakeover{}
+	mgr := &dormantAwareTakeoverManagerStub{
+		dormant: []browser.PersistentStatus{{
+			AccountID:  8,
+			Profile:    "prof-8",
+			Configured: true,
+			Resident:   false,
+			Alive:      false,
+			Observed:   true,
+			Challenge:  true,
+			Resumable:  true,
+			State:      "dormant",
+			Reason:     "evicted",
+			TargetURL:  "https://openminds.test/login",
+		}},
+		takeover: takeover,
+	}
+
+	var prepareCalls atomic.Int32
+	var gotPreferredURL string
+	var slotHeld atomic.Bool
+	var slotAcquireCalls atomic.Int32
+	var slotReleaseCalls atomic.Int32
+
+	handler := NewWithOptions(
+		config.Default(), nil, authenticator, nil, nil, mgr, nil,
+		WithTakeoverPreparer(func(_ context.Context, accountID int64, preferredURL string) error {
+			if !slotHeld.Load() {
+				t.Error("prepareTakeover ran without holding browser slot")
+			}
+			prepareCalls.Add(1)
+			gotPreferredURL = preferredURL
+			mgr.mu.Lock()
+			mgr.dormant = nil
+			mgr.live = []browser.PersistentStatus{{
+				AccountID:  accountID,
+				Profile:    "prof-8",
+				Configured: true,
+				Resident:   true,
+				Alive:      true,
+				Observed:   true,
+				Challenge:  true,
+				State:      "live",
+			}}
+			mgr.mu.Unlock()
+			return nil
+		}),
+		WithBrowserSlotAcquirer(func(_ context.Context) (func(), error) {
+			if !slotHeld.CompareAndSwap(false, true) {
+				return nil, errors.New("slot busy")
+			}
+			slotAcquireCalls.Add(1)
+			return func() {
+				slotReleaseCalls.Add(1)
+				slotHeld.Store(false)
+			}, nil
+		}),
+	)
+	server := httptest.NewServer(handler)
+	defer server.Close()
+
+	// 1) GET /api/v1/browser/sessions exposes evicted dormant takeover instead of empty [].
+	listReq, err := http.NewRequest(http.MethodGet, server.URL+"/api/v1/browser/sessions", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listReq.Header.Set("Authorization", "Bearer takeover-admin")
+	listResp, err := http.DefaultClient.Do(listReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sessions []browser.PersistentStatus
+	if err := json.NewDecoder(listResp.Body).Decode(&sessions); err != nil {
+		t.Fatal(err)
+	}
+	listResp.Body.Close()
+	if len(sessions) != 1 || sessions[0].AccountID != 8 || !sessions[0].Resumable || sessions[0].State != "dormant" || sessions[0].Reason != "evicted" {
+		t.Fatalf("expected dormant takeover entry in /api/v1/browser/sessions, got %+v", sessions)
+	}
+
+	// 2) POST /ticket launches dormant session on demand (acquiring + releasing browser slot).
+	ticketReq, err := http.NewRequest(http.MethodPost, server.URL+"/api/v1/browser/sessions/8/ticket", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticketReq.Header.Set("Authorization", "Bearer takeover-admin")
+	ticketResp, err := http.DefaultClient.Do(ticketReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var issued browserTakeoverTicketResponse
+	if err := json.NewDecoder(ticketResp.Body).Decode(&issued); err != nil || ticketResp.StatusCode != http.StatusCreated {
+		t.Fatalf("dormant ticket creation failed: status=%d err=%v", ticketResp.StatusCode, err)
+	}
+	ticketResp.Body.Close()
+	if prepareCalls.Load() != 1 || gotPreferredURL != "https://openminds.test/login" {
+		t.Fatalf("unexpected prepareTakeover call: count=%d url=%q", prepareCalls.Load(), gotPreferredURL)
+	}
+	if slotHeld.Load() {
+		t.Fatal("browser slot was not released after POST /ticket on-demand prepare")
+	}
+
+	// 3) Connect WebSocket stream -> acquires slot and releases BOTH lease and slot before authenticated.
+	streamURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/v1/browser/sessions/8/stream?ticket=" + issued.Ticket
+	conn, _, err := websocket.DefaultDialer.Dial(streamURL, http.Header{"Origin": []string{server.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var msg map[string]string
+	if err := conn.ReadJSON(&msg); err != nil {
+		t.Fatal(err)
+	}
+	if msg["type"] != "authenticated" {
+		t.Fatalf("expected authenticated message, got %+v", msg)
+	}
+	if !takeover.closed.Load() || slotHeld.Load() {
+		t.Fatalf("expected takeover lease and browser slot released before authenticated (closed=%t slotHeld=%t)", takeover.closed.Load(), slotHeld.Load())
+	}
+	if slotAcquireCalls.Load() != 2 || slotReleaseCalls.Load() != 2 {
+		t.Fatalf("slot acquire/release mismatch: acquire=%d release=%d", slotAcquireCalls.Load(), slotReleaseCalls.Load())
+	}
+}
