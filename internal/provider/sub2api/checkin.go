@@ -341,7 +341,7 @@ func verifiedAllowance(before, after provider.AccountProfile, mode string) provi
 		result.Succeeded = true
 		result.Outcome = provider.CheckInOutcomeSucceeded
 		result.Message = mode + " check-in succeeded"
-		result.Reward = moneyString(delta)
+		result.Reward = moneyDisplayString(delta)
 	} else {
 		result.Outcome = provider.CheckInOutcomeUnknown
 		result.Message = mode + " completed but no daily allowance increase was observed"
@@ -465,7 +465,7 @@ func (p *Provider) ReconcileBrowserCheckIn(ctx context.Context, session provider
 		Delta:              delta,
 		DeltaKnown:         deltaKnown,
 		Now:                now,
-		FormatReward:       moneyString,
+		FormatReward:       moneyDisplayString,
 		QuotaDeltaSummary:  "allowance increased after browser check-in action",
 		NoEvidenceFallback: "no verified network, DOM state, or allowance increase evidence observed",
 	})

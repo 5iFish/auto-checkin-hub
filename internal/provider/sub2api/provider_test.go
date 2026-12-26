@@ -92,7 +92,7 @@ func TestNewProfileRefreshAndSubscriptions(t *testing.T) {
 	defer server.Close()
 	session := testSession(server.URL, provider.Credentials{"access_token": []byte("access-old"), "refresh_token": []byte("refresh-old")})
 	profile, err := New(server.Client()).GetProfile(context.Background(), session)
-	if err != nil || profile.Quota != 125000 || profile.Balance != "0.125" || profile.UserID != "7" {
+	if err != nil || profile.Quota != 125000 || profile.Balance != "0.13" || profile.UserID != "7" {
 		t.Fatalf("profile=%+v err=%v", profile, err)
 	}
 	if refreshes != 1 || profiles != 2 || string(session.Credentials["refresh_token"]) != "refresh-new" {
@@ -254,7 +254,7 @@ func TestAPIcheckinCustomPathAndDuplicate(t *testing.T) {
 	session := testSession(server.URL, provider.Credentials{"access_token": []byte("token")})
 	session.Account.Config.CheckIn.APIPath = "/custom/checkin"
 	result, err := p.CheckIn(context.Background(), session)
-	if err != nil || !result.Succeeded || result.Reward != "0.125" {
+	if err != nil || !result.Succeeded || result.Reward != "0.13" {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
 	session.Runtime.LastCheckInDate = ""

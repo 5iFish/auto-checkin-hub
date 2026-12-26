@@ -1207,7 +1207,7 @@
     if (perUnit > 0) {
       return `$${(num / perUnit).toFixed(2)}`;
     }
-    return `${num} quota`;
+    return `${num.toFixed(2)} quota`;
   }
 
   async function openBrowserTakeover(account) {
@@ -1471,7 +1471,9 @@
     const balance = formatAccountBalance(account.profile, account.site_type);
     const checkin = account.last_checkin_at ? fmtDateTime(account.last_checkin_at) : "尚无记录";
     const subscription = account.profile?.metadata || {};
-    const allowance = subscription.subscription_quota !== undefined ? `　·　订阅每日额度 ${subscription.subscription_quota} USD（已用 ${subscription.subscription_used_quota || "0"}）${subscription.subscription_expires_at ? `，到期 ${subscription.subscription_expires_at}` : ""}` : "";
+    const allowanceQuota = formatMoney(subscription.subscription_quota);
+    const allowanceUsed = formatMoney(subscription.subscription_used_quota ?? 0);
+    const allowance = allowanceQuota !== null ? `　·　订阅每日额度 ${allowanceQuota} USD（已用 ${allowanceUsed ?? "0.00"}）${subscription.subscription_expires_at ? `，到期 ${subscription.subscription_expires_at}` : ""}` : "";
     for (const [label, value] of [["余额", balance], ["最近签到", checkin], ["站点用户", user]]) {
       const fact = el("div");
       fact.append(el("dt", label), el("dd", value));

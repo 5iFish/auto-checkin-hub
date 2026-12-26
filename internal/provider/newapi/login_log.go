@@ -70,9 +70,5 @@ func formatCreditAmount(raw string) string {
 	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
 		return ""
 	}
-	rounded := math.Round(val*100) / 100
-	if math.Abs(val-rounded) < 1e-6 {
-		return fmt.Sprintf("$%.2f", rounded)
-	}
-	return "$" + strconv.FormatFloat(val, 'f', -1, 64)
+	return fmt.Sprintf("$%.2f", val)
 }

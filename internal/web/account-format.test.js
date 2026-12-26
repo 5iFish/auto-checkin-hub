@@ -1,7 +1,17 @@
 "use strict";
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { formatAccountBalance, describeTakeoverAction, formatBatchCompletionSummary } = require("./static/account-format.js");
+const { formatMoney, formatAccountBalance, describeTakeoverAction, formatBatchCompletionSummary } = require("./static/account-format.js");
+
+test("formatMoney always returns two decimals and safely rejects empty or invalid values", () => {
+  for (const [value, expected] of [[0, "0.00"], [2, "2.00"], [2.5, "2.50"], [1.236, "1.24"], [1.235, "1.24"]]) {
+    assert.equal(formatMoney(value), expected);
+  }
+  assert.equal(formatMoney(null), null);
+  assert.equal(formatMoney(""), null);
+  assert.equal(formatMoney("not-a-number"), null);
+  assert.equal(formatMoney(Infinity), null);
+});
 
 test("known quota rate includes zero and legacy omitted zero", () => {
   const metadata = { quota_per_unit: "1000000" };
@@ -21,7 +31,10 @@ test("preserve labeled, raw quota and Sub2API balances", () => {
     assert.equal(formatAccountBalance({ quota: 2500000, balance }, "newapi"), balance);
   }
   assert.equal(formatAccountBalance({ quota: 2500000 }, "newapi"), "2500000 配额");
-  assert.equal(formatAccountBalance({ balance: "2.50" }, "sub2api"), "$2.50 USD");
+  assert.equal(formatAccountBalance({ quota: 2500000, balance: "$2.5 USD" }, "newapi"), "$2.50 USD");
+  assert.equal(formatAccountBalance({ balance: "2.5" }, "sub2api"), "$2.50 USD");
+  assert.equal(formatAccountBalance({ balance: "1.236" }, "sub2api"), "$1.24 USD");
+  assert.equal(formatAccountBalance({ balance: "bad" }, "sub2api"), "—");
   assert.equal(formatAccountBalance(null, "newapi"), "—");
 });
 

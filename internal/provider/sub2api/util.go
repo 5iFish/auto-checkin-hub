@@ -94,10 +94,20 @@ func valueBool(value any) bool {
 	}
 	return false
 }
-func formatBalance(value any) string { return valueString(value) }
+func formatBalance(value any) string {
+	raw := valueString(value)
+	amount, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(amount) || math.IsInf(amount, 0) {
+		return ""
+	}
+	return strconv.FormatFloat(amount, 'f', 2, 64)
+}
 
-// 公共 Quota 使用百万分之一货币单位，保留公益站的小额奖励精度。
+// Public quota uses micro-dollar units; metadata retains full precision for calculations.
 func moneyUnits(value any) int64 { return int64(math.Round(valueFloat(value) * 1_000_000)) }
 func moneyString(units int64) string {
 	return strconv.FormatFloat(float64(units)/1_000_000, 'f', -1, 64)
+}
+func moneyDisplayString(units int64) string {
+	return strconv.FormatFloat(float64(units)/1_000_000, 'f', 2, 64)
 }

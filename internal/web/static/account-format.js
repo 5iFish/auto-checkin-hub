@@ -1,9 +1,18 @@
 "use strict";
 
+function formatMoney(value) {
+  if (value === null || value === undefined || (typeof value === "string" && value.trim() === "")) return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number.toFixed(2) : null;
+}
+
 function formatAccountBalance(profile, siteType) {
   if (!profile) return "—";
   const balance = String(profile.balance ?? "").trim();
-  if (siteType === "sub2api") return balance ? `$${balance} USD` : "—";
+  if (siteType === "sub2api") {
+    const formatted = formatMoney(balance.replace(/^\$/, "").replace(/\s*USD$/i, ""));
+    return formatted === null ? "—" : `$${formatted} USD`;
+  }
 
   const perUnit = Number(profile.metadata?.quota_per_unit);
   const quota = profile.quota;
@@ -13,8 +22,14 @@ function formatAccountBalance(profile, siteType) {
     if (/^0(?:\.0+)?$/.test(balance)) return "$0.00";
   }
   if (!balance) return Number.isFinite(quota) ? `${quota} 配额` : "—";
-  if (balance.startsWith("$") || /\bquota\b/i.test(balance) || balance.includes("配额")) return balance;
-  // A legacy decimal without its conversion rate has no reliable unit.
+  const labeledAmount = balance.startsWith("$") ? balance.slice(1).replace(/\s*USD$/i, "") : null;
+  if (labeledAmount !== null) {
+    const formatted = formatMoney(labeledAmount);
+    return formatted === null ? "—" : `$${formatted}${/\s*USD$/i.test(balance) ? " USD" : ""}`;
+  }
+  if (/\bquota\b/i.test(balance) || balance.includes("配额")) return balance;
+  const formatted = formatMoney(balance);
+  if (formatted !== null) return `${formatted}（单位未知）`;
   return `${balance}（单位未知）`;
 }
 
@@ -76,5 +91,5 @@ function formatBatchCompletionSummary(completedJobs, labelForStatus) {
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { formatAccountBalance, describeTakeoverAction, formatBatchCompletionSummary };
+  module.exports = { formatMoney, formatAccountBalance, describeTakeoverAction, formatBatchCompletionSummary };
 }
