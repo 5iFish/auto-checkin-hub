@@ -15,6 +15,7 @@ import (
 
 	"github.com/5iFish/auto-checkin-hub/internal/browser"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
+	"github.com/5iFish/auto-checkin-hub/internal/provider/common"
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
 )
 
@@ -566,11 +567,7 @@ func oauthOriginsFor(access Access) []string {
 }
 
 func safeRelativePath(path string) bool {
-	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.ContainsAny(path, "\\\r\n") {
-		return false
-	}
-	u, err := url.Parse(path)
-	return err == nil && u.Host == "" && u.Scheme == "" && u.Fragment == "" && !strings.Contains(u.Path, "..")
+	return common.ValidRelativePath(path)
 }
 
 func resolveOptionalResponseURL(baseURL, siteOrigin, responseURL string) (string, error) {

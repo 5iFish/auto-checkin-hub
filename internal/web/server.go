@@ -746,12 +746,12 @@ func (s *Server) probeProvider(w http.ResponseWriter, r *http.Request) {
 		defer transport.CloseIdleConnections()
 		ctx = provider.ContextWithProxyTransport(ctx, transport)
 	}
-	caps, err := s.accounts.Probe(ctx, in.SiteType, in.BaseURL)
+	res, err := s.accounts.ProbeSite(ctx, in.SiteType, in.BaseURL)
 	if err != nil {
 		writeAccountError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"site_type": in.SiteType, "capabilities": caps})
+	writeJSON(w, http.StatusOK, res)
 }
 func (s *Server) listJobs(w http.ResponseWriter, _ *http.Request) {
 	if s.accounts == nil {
@@ -810,8 +810,8 @@ func writeAccountError(w http.ResponseWriter, err error) {
 		status = http.StatusServiceUnavailable
 	}
 	message := err.Error()
-	if len(message) > 256 {
-		message = message[:256]
+	if runes := []rune(message); len(runes) > 256 {
+		message = string(runes[:256])
 	}
 	writeError(w, status, message)
 }

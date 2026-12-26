@@ -10,17 +10,72 @@ import (
 
 const DefaultBaselineMaxAge = 10 * time.Minute
 
+func containsControlChar(value string) bool {
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidRelativePath validates a site-relative path (no scheme, host, fragment,
 // path traversal, backslashes, or control characters).
 func ValidRelativePath(path string) bool {
-	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.ContainsAny(path, "\\\r\n") {
+	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.ContainsAny(path, "\\#") || containsControlChar(path) {
 		return false
 	}
 	parsed, err := url.Parse(path)
-	if err != nil || parsed.Host != "" || parsed.Scheme != "" || parsed.Fragment != "" {
+	if err != nil || parsed.Host != "" || parsed.Scheme != "" || parsed.User != nil || parsed.Fragment != "" {
 		return false
 	}
-	return !strings.Contains(parsed.Path, "..") && !strings.Contains(parsed.Path, "\\") && !strings.HasPrefix(parsed.Path, "//")
+	return strings.HasPrefix(parsed.Path, "/") &&
+		!strings.HasPrefix(parsed.Path, "//") &&
+		!strings.Contains(parsed.Path, "..") &&
+		!strings.Contains(parsed.Path, "//") &&
+		!strings.Contains(parsed.Path, "\\")
+}
+
+// ValidPagePath validates a browser check-in page path. In addition to standard
+// site-relative paths, it allows SPA hash routes whose fragment begins with a
+// single "/" (for example "/#/dashboard", "/#/custom/claim?tab=1", or
+// "/app/#/checkin"). API paths and response URLs must continue using
+// ValidRelativePath, which strictly rejects fragments.
+func ValidPagePath(path string) bool {
+	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.Contains(path, "\\") || containsControlChar(path) {
+		return false
+	}
+	parsed, err := url.Parse(path)
+	if err != nil || parsed.Host != "" || parsed.Scheme != "" || parsed.User != nil {
+		return false
+	}
+	if !strings.HasPrefix(parsed.Path, "/") ||
+		strings.HasPrefix(parsed.Path, "//") ||
+		strings.Contains(parsed.Path, "..") ||
+		strings.Contains(parsed.Path, "//") ||
+		strings.Contains(parsed.Path, "\\") {
+		return false
+	}
+	if idx := strings.IndexByte(path, '#'); idx >= 0 {
+		rawFrag := path[idx+1:]
+		if rawFrag == "" || !strings.HasPrefix(rawFrag, "/") || strings.HasPrefix(rawFrag, "//") {
+			return false
+		}
+		if parsed.Fragment == "" || !strings.HasPrefix(parsed.Fragment, "/") || strings.HasPrefix(parsed.Fragment, "//") {
+			return false
+		}
+		if strings.Contains(parsed.Fragment, "..") || strings.Contains(parsed.Fragment, "\\") || containsControlChar(parsed.Fragment) {
+			return false
+		}
+		fragPath := parsed.Fragment
+		if q := strings.IndexByte(fragPath, '?'); q >= 0 {
+			fragPath = fragPath[:q]
+		}
+		if strings.Contains(fragPath, "//") {
+			return false
+		}
+	}
+	return true
 }
 
 // CanReloginInBrowser reports whether the account has credentials that allow

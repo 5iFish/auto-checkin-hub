@@ -152,9 +152,59 @@ func TestWAFDetectionAndPaths(t *testing.T) {
 	if !ValidRelativePath("/console/checkin?tab=daily") {
 		t.Fatal("expected valid relative path")
 	}
-	for _, bad := range []string{"", "https://evil.test/x", "//evil.test/x", "/../etc/passwd", "/a#frag", "/a\\b"} {
+	for _, bad := range []string{"", "https://evil.test/x", "//evil.test/x", "/../etc/passwd", "/a//b", "/a#frag", "/#", "/#/dashboard", "/a\\b", "/a\x00b", "/a\nb"} {
 		if ValidRelativePath(bad) {
 			t.Errorf("ValidRelativePath(%q) = true, want false", bad)
+		}
+	}
+}
+
+func TestValidPagePath(t *testing.T) {
+	valid := []string{
+		"/",
+		"/console",
+		"/console/topup",
+		"/console/checkin?tab=daily",
+		"/#/dashboard",
+		"/#/custom/claim?tab=1",
+		"/app/#/checkin",
+		"/app/?from=home#/welfare?tab=daily",
+		"/custom/daily-checkin",
+	}
+	for _, p := range valid {
+		if !ValidPagePath(p) {
+			t.Errorf("ValidPagePath(%q) = false, want true", p)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"console",
+		"https://example.com/#/dashboard",
+		"//evil.com/dashboard",
+		"//evil.com/#/dashboard",
+		"/a//b",
+		"/../secret",
+		"/a/../b",
+		"/a\\b",
+		"/a\nb",
+		"/a\x00b",
+		"/a\x7fb",
+		"/#",
+		"/#section",
+		"/#javascript:alert(1)",
+		"/#//evil.com",
+		"/#//evil.com/path",
+		"/#/../secret",
+		"/#/a//b",
+		"/#/a\\b",
+		"/#/a\nb",
+		"/#/%2e%2e/secret",
+		"/#%2f/evil.com",
+	}
+	for _, p := range invalid {
+		if ValidPagePath(p) {
+			t.Errorf("ValidPagePath(%q) = true, want false", p)
 		}
 	}
 }

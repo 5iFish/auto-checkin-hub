@@ -25,6 +25,8 @@ type AuthModeCapability struct {
 type SiteCapabilitySpec struct {
 	SiteType              provider.SiteType             `json:"site_type"`
 	DefaultPagePath       string                        `json:"default_page_path"`
+	PagePathPresets       []string                      `json:"page_path_presets"`
+	BuiltinAPIPaths       []string                      `json:"builtin_api_paths"`
 	DefaultAuthMode       string                        `json:"default_auth_mode"`
 	DefaultCheckInMode    string                        `json:"default_checkin_mode"`
 	DefaultJitterMinutes  int                           `json:"default_jitter_minutes"`
@@ -55,6 +57,8 @@ func Capabilities() CapabilitiesMatrix {
 			provider.SiteNewAPI: {
 				SiteType:              provider.SiteNewAPI,
 				DefaultPagePath:       provider.DefaultCheckInPagePath(provider.SiteNewAPI),
+				PagePathPresets:       []string{"/console", "/console/topup"},
+				BuiltinAPIPaths:       []string{"/api/user/checkin"},
 				DefaultAuthMode:       "token",
 				DefaultCheckInMode:    "api",
 				DefaultJitterMinutes:  defSchedule.JitterMinutes,
@@ -95,6 +99,8 @@ func Capabilities() CapabilitiesMatrix {
 			provider.SiteSub2API: {
 				SiteType:              provider.SiteSub2API,
 				DefaultPagePath:       provider.DefaultCheckInPagePath(provider.SiteSub2API),
+				PagePathPresets:       []string{"/dashboard", "/redeem", "/custom/claim", "/custom/daily-checkin"},
+				BuiltinAPIPaths:       []string{"/api/v1/user/checkin", "/api/v1/checkin", "/api/v1/users/checkin", "/api/user/checkin"},
 				DefaultAuthMode:       "token",
 				DefaultCheckInMode:    "api",
 				DefaultJitterMinutes:  defSchedule.JitterMinutes,

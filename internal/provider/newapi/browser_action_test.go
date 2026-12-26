@@ -223,3 +223,28 @@ func TestNewAPICheckInRejectsBrowserActionDirectCall(t *testing.T) {
 		t.Fatalf("CheckIn must reject browser_action instead of returning ErrChallengeRequired, got %v", err)
 	}
 }
+
+func TestNewAPIBrowserActionPreservesSPAHashRoute(t *testing.T) {
+	p := New(nil)
+	for _, path := range []string{"/#/dashboard", "/#/custom/claim?tab=1", "/app/#/checkin"} {
+		session := testSession("https://example.com", provider.Credentials{"access_token": []byte("tok")})
+		session.Account.CheckInMode = "browser_action"
+		session.Account.Config.CheckIn.PagePath = path
+		req, err := p.BuildBrowserCheckInRequest(context.Background(), session, nil)
+		if err != nil {
+			t.Fatalf("BuildBrowserCheckInRequest(%q) failed: %v", path, err)
+		}
+		want := "https://example.com" + path
+		if req.URL != want {
+			t.Fatalf("BuildBrowserCheckInRequest(%q) URL = %q, want %q", path, req.URL, want)
+		}
+	}
+	for _, bad := range []string{"/#", "/#//evil.com", "/#javascript:alert(1)"} {
+		session := testSession("https://example.com", provider.Credentials{"access_token": []byte("tok")})
+		session.Account.CheckInMode = "browser_action"
+		session.Account.Config.CheckIn.PagePath = bad
+		if _, err := p.BuildBrowserCheckInRequest(context.Background(), session, nil); err == nil {
+			t.Fatalf("BuildBrowserCheckInRequest(%q) should fail", bad)
+		}
+	}
+}

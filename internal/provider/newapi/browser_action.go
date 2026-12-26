@@ -18,7 +18,7 @@ func resolveBrowserCheckInPagePath(session provider.Session) (string, error) {
 	if path == "" {
 		path = provider.DefaultCheckInPagePath(provider.SiteNewAPI)
 	}
-	if !common.ValidRelativePath(path) {
+	if !common.ValidPagePath(path) {
 		return "", errors.New("invalid browser check-in path")
 	}
 	return path, nil

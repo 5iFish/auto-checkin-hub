@@ -96,8 +96,12 @@ func TestAccountCRUDCheckinProbeAndRefreshAPI(t *testing.T) {
 		t.Fatalf("list should omit plaintext credentials: %d %s", listed.Code, listed.Body.String())
 	}
 	probe := doRequest(handler, http.MethodPost, "/api/v1/providers/probe", login.Token, []byte(fmt.Sprintf(`{"site_type":"newapi","base_url":%q}`, site.URL)))
-	if probe.Code != http.StatusOK || !strings.Contains(probe.Body.String(), `"check_in":true`) {
+	if probe.Code != http.StatusOK || !strings.Contains(probe.Body.String(), `"check_in":true`) || !strings.Contains(probe.Body.String(), `"detected_auto":false`) || !strings.Contains(probe.Body.String(), `"recommendations"`) {
 		t.Fatalf("probe failed: %d %s", probe.Code, probe.Body.String())
+	}
+	autoProbe := doRequest(handler, http.MethodPost, "/api/v1/providers/probe", login.Token, []byte(fmt.Sprintf(`{"site_type":"auto","base_url":%q}`, site.URL)))
+	if autoProbe.Code != http.StatusOK || !strings.Contains(autoProbe.Body.String(), `"site_type":"newapi"`) || !strings.Contains(autoProbe.Body.String(), `"detected_auto":true`) || !strings.Contains(autoProbe.Body.String(), `"/console/topup"`) {
+		t.Fatalf("auto probe failed: %d %s", autoProbe.Code, autoProbe.Body.String())
 	}
 	badProbe := doRequest(handler, http.MethodPost, "/api/v1/providers/probe", login.Token, []byte(fmt.Sprintf(`{"site_type":"newapi","base_url":%q,"proxy_id":-1}`, site.URL)))
 	if badProbe.Code != http.StatusBadRequest {
@@ -187,7 +191,11 @@ func TestPhase2CapabilitiesMatrixTripartiteDTOAndBrowserSessionReset(t *testing.
 
 	// 1. Capabilities endpoint returns authoritative matrix.
 	capsResp := doRequest(handler, http.MethodGet, "/api/v1/system/capabilities", "phase2-token", nil)
-	if capsResp.Code != http.StatusOK || !strings.Contains(capsResp.Body.String(), `"default_page_path":"/console"`) || !strings.Contains(capsResp.Body.String(), `"default_page_path":"/dashboard"`) {
+	if capsResp.Code != http.StatusOK ||
+		!strings.Contains(capsResp.Body.String(), `"default_page_path":"/console"`) ||
+		!strings.Contains(capsResp.Body.String(), `"default_page_path":"/dashboard"`) ||
+		!strings.Contains(capsResp.Body.String(), `"page_path_presets":["/console","/console/topup"]`) ||
+		!strings.Contains(capsResp.Body.String(), `"builtin_api_paths":["/api/v1/user/checkin","/api/v1/checkin","/api/v1/users/checkin","/api/user/checkin"]`) {
 		t.Fatalf("unexpected capabilities response: %d %s", capsResp.Code, capsResp.Body.String())
 	}
 

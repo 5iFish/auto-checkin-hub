@@ -94,11 +94,12 @@ func (p *Provider) Probe(ctx context.Context, base string) (provider.SiteCapabil
 		return provider.SiteCapabilities{}, err
 	}
 	var status struct {
-		CheckInEnabled *bool `json:"checkin_enabled"`
-		TurnstileCheck *bool `json:"turnstile_check"`
-		GithubOAuth    bool  `json:"github_oauth"`
-		LinuxDOOAuth   bool  `json:"linuxdo_oauth"`
-		QuotaPerUnit   int64 `json:"quota_per_unit"`
+		Version        string `json:"version"`
+		CheckInEnabled *bool  `json:"checkin_enabled"`
+		TurnstileCheck *bool  `json:"turnstile_check"`
+		GithubOAuth    bool   `json:"github_oauth"`
+		LinuxDOOAuth   bool   `json:"linuxdo_oauth"`
+		QuotaPerUnit   int64  `json:"quota_per_unit"`
 	}
 	if err := json.Unmarshal(data, &status); err != nil {
 		return provider.SiteCapabilities{}, errors.New("invalid NewAPI status response")
@@ -107,9 +108,18 @@ func (p *Provider) Probe(ctx context.Context, base string) (provider.SiteCapabil
 		p.rememberQuotaPerUnit(base, status.QuotaPerUnit)
 	}
 	caps := p.Capabilities()
+	caps.Version = strings.TrimSpace(status.Version)
 	caps.CheckIn = status.CheckInEnabled != nil && *status.CheckInEnabled
 	caps.Turnstile = status.TurnstileCheck != nil && *status.TurnstileCheck
-	caps.OAuth = status.GithubOAuth || status.LinuxDOOAuth
+	var oauthProviders []string
+	if status.GithubOAuth {
+		oauthProviders = append(oauthProviders, "github")
+	}
+	if status.LinuxDOOAuth {
+		oauthProviders = append(oauthProviders, "linuxdo")
+	}
+	caps.OAuthProviders = oauthProviders
+	caps.OAuth = len(oauthProviders) > 0
 	return caps, nil
 }
 

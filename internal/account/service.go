@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/url"
 	"slices"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/engine"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
+	"github.com/5iFish/auto-checkin-hub/internal/provider/common"
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
 )
 
@@ -302,6 +304,26 @@ func (s *Service) Delete(ctx context.Context, id int64) error {
 	return nil
 }
 
+// ProbeRecommendations provides actionable onboarding defaults derived from
+// probing a site and combining the result with the capability matrix.
+type ProbeRecommendations struct {
+	CheckInMode     string   `json:"checkin_mode"`
+	OAuthProvider   string   `json:"oauth_provider,omitempty"`
+	AutoVerify      bool     `json:"auto_verify"`
+	DefaultPagePath string   `json:"default_page_path"`
+	PagePathPresets []string `json:"page_path_presets"`
+	BuiltinAPIPaths []string `json:"builtin_api_paths"`
+	Notes           []string `json:"notes"`
+}
+
+// ProbeResult is the structured response for POST /api/v1/providers/probe.
+type ProbeResult struct {
+	SiteType        provider.SiteType         `json:"site_type"`
+	Capabilities    provider.SiteCapabilities `json:"capabilities"`
+	DetectedAuto    bool                      `json:"detected_auto"`
+	Recommendations ProbeRecommendations      `json:"recommendations"`
+}
+
 func (s *Service) Probe(ctx context.Context, site provider.SiteType, base string) (provider.SiteCapabilities, error) {
 	p, err := s.registry.Get(site)
 	if err != nil {
@@ -312,6 +334,189 @@ func (s *Service) Probe(ctx context.Context, site provider.SiteType, base string
 		return provider.SiteCapabilities{}, errors.New("provider does not support probing")
 	}
 	return prober.Probe(ctx, base)
+}
+
+// ProbeSite probes either an explicitly chosen provider or automatically
+// identifies whether base is a NewAPI or Sub2API site when site is empty or "auto".
+func (s *Service) ProbeSite(ctx context.Context, site provider.SiteType, base string) (ProbeResult, error) {
+	normalizedBase, err := validateProbeBaseURL(base)
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	rawSite := strings.ToLower(strings.TrimSpace(string(site)))
+	if rawSite != "" && rawSite != "auto" {
+		target := provider.SiteType(rawSite)
+		caps, probeErr := s.Probe(ctx, target, normalizedBase)
+		if probeErr != nil {
+			if isProbeBlockedError(probeErr) {
+				return ProbeResult{}, errors.New("站点探测被拦截或触发人机验证（可能存在 WAF/Cloudflare）：可尝试配置专属代理，或使用页面签到并开启允许自动过检")
+			}
+			return ProbeResult{}, probeErr
+		}
+		return ProbeResult{
+			SiteType:        target,
+			Capabilities:    caps,
+			DetectedAuto:    false,
+			Recommendations: buildProbeRecommendations(target, caps, false),
+		}, nil
+	}
+
+	candidates := []provider.SiteType{provider.SiteNewAPI, provider.SiteSub2API}
+	type probeOutcome struct {
+		site provider.SiteType
+		caps provider.SiteCapabilities
+		err  error
+		ok   bool
+	}
+	results := make([]probeOutcome, len(candidates))
+	var wg sync.WaitGroup
+	for i, candidate := range candidates {
+		p, regErr := s.registry.Get(candidate)
+		if regErr != nil {
+			results[i] = probeOutcome{site: candidate, err: regErr}
+			continue
+		}
+		prober, ok := p.(provider.Prober)
+		if !ok {
+			results[i] = probeOutcome{site: candidate, err: errors.New("provider does not support probing")}
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, st provider.SiteType, pr provider.Prober) {
+			defer wg.Done()
+			caps, err := pr.Probe(ctx, normalizedBase)
+			results[idx] = probeOutcome{site: st, caps: caps, err: err, ok: err == nil}
+		}(i, candidate, prober)
+	}
+	wg.Wait()
+
+	// Authoritative (non-legacy) hits always take precedence over legacy fallbacks
+	// such as a generic /health 200 response.
+	for _, r := range results {
+		if r.ok && !r.caps.Legacy {
+			return ProbeResult{
+				SiteType:        r.site,
+				Capabilities:    r.caps,
+				DetectedAuto:    true,
+				Recommendations: buildProbeRecommendations(r.site, r.caps, true),
+			}, nil
+		}
+	}
+	for _, r := range results {
+		if r.ok {
+			return ProbeResult{
+				SiteType:        r.site,
+				Capabilities:    r.caps,
+				DetectedAuto:    true,
+				Recommendations: buildProbeRecommendations(r.site, r.caps, true),
+			}, nil
+		}
+	}
+	for _, r := range results {
+		if isProbeBlockedError(r.err) {
+			return ProbeResult{}, errors.New("站点探测被拦截或触发人机验证（可能存在 WAF/Cloudflare）：可尝试配置专属代理，或使用页面签到并开启允许自动过检")
+		}
+	}
+	return ProbeResult{}, errors.New("未能自动识别站点类型，请检查站点地址、尝试配置专属代理，或手动选择站点类型")
+}
+
+func validateProbeBaseURL(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("invalid site URL")
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	ip := net.ParseIP(host)
+	if u.Scheme != "https" && !(u.Scheme == "http" && (host == "localhost" || (ip != nil && ip.IsLoopback()))) {
+		return "", errors.New("site URL must use HTTPS (HTTP is allowed only for loopback testing)")
+	}
+	if port := u.Port(); port != "" {
+		if n, e := strconv.Atoi(port); e != nil || n < 1 || n > 65535 {
+			return "", errors.New("invalid site port")
+		}
+	}
+	u.Host = strings.ToLower(u.Host)
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawPath = strings.TrimRight(u.RawPath, "/")
+	return u.String(), nil
+}
+
+func isProbeBlockedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, provider.ErrChallengeRequired) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"access forbidden",
+		"http 403",
+		"http 503",
+		"cloudflare",
+		"turnstile",
+		"waf",
+		"challenge",
+		"upstream service error",
+		"upstream error (http 503)",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildProbeRecommendations(site provider.SiteType, caps provider.SiteCapabilities, detectedAuto bool) ProbeRecommendations {
+	spec, _ := SiteCapability(site)
+	checkInMode := "browser_action"
+	if caps.CheckIn {
+		checkInMode = "api"
+	}
+	oauthProvider := ""
+	if len(caps.OAuthProviders) > 0 {
+		oauthProvider = caps.OAuthProviders[0]
+	}
+	defaultPage := spec.DefaultPagePath
+	if defaultPage == "" {
+		defaultPage = provider.DefaultCheckInPagePath(site)
+	}
+	siteLabel := "NewAPI"
+	if site == provider.SiteSub2API {
+		siteLabel = "Sub2API"
+	}
+	notes := make([]string, 0, 5)
+	if detectedAuto {
+		if caps.Legacy {
+			notes = append(notes, fmt.Sprintf("已自动识别为 %s（legacy 兼容模式）", siteLabel))
+		} else {
+			notes = append(notes, fmt.Sprintf("已自动识别为 %s 站点", siteLabel))
+		}
+	}
+	if caps.CheckIn {
+		notes = append(notes, "站点支持标准签到接口，推荐使用「标准接口签到」")
+	} else {
+		notes = append(notes, "站点未开启标准签到接口，推荐使用「页面签到（AI 自动识别）」")
+	}
+	if caps.Turnstile {
+		notes = append(notes, "检测到 Turnstile 人机验证，建议开启「允许自动过检」")
+	}
+	if len(caps.OAuthProviders) > 0 {
+		notes = append(notes, "支持第三方 OAuth 登录："+strings.Join(caps.OAuthProviders, " / "))
+	}
+	if caps.Legacy {
+		notes = append(notes, "如标准接口签到不可用，可改用页面签到或填写自定义 API 路径")
+	}
+	return ProbeRecommendations{
+		CheckInMode:     checkInMode,
+		OAuthProvider:   oauthProvider,
+		AutoVerify:      caps.Turnstile,
+		DefaultPagePath: defaultPage,
+		PagePathPresets: slices.Clone(spec.PagePathPresets),
+		BuiltinAPIPaths: slices.Clone(spec.BuiltinAPIPaths),
+		Notes:           notes,
+	}
 }
 
 func (s *Service) Logs(ctx context.Context, id int64) ([]storage.CheckInLog, error) {
@@ -607,16 +812,16 @@ func validateConfig(site provider.SiteType, baseURL string, cfg storage.AccountC
 		if !spec.SupportsCustomAPIPath {
 			return fmt.Errorf("config.checkin.api_path is not supported for %s", site)
 		}
-		if !validRelativePath(cfg.CheckIn.APIPath) {
+		if !common.ValidRelativePath(cfg.CheckIn.APIPath) {
 			return errors.New("invalid config.checkin.api_path")
 		}
 	}
-	if cfg.CheckIn.PagePath != "" && !validRelativePath(cfg.CheckIn.PagePath) {
+	if cfg.CheckIn.PagePath != "" && !common.ValidPagePath(cfg.CheckIn.PagePath) {
 		return errors.New("invalid config.checkin.page_path")
 	}
 	if respURL := cfg.Verification.ResponseURL; respURL != "" {
 		if strings.HasPrefix(respURL, "/") {
-			if !validRelativePath(respURL) {
+			if !common.ValidRelativePath(respURL) {
 				return errors.New("invalid config.verification.response_url path")
 			}
 		} else {
@@ -655,11 +860,50 @@ func validateConfig(site provider.SiteType, baseURL string, cfg storage.AccountC
 		"config.browser_spa.user_json_key":     cfg.BrowserSPA.UserJSONKey,
 	}
 	for field, key := range spaKeys {
-		if key != "" && (!utf8.ValidString(key) || len(key) > 128 || containsControl(key)) {
-			return fmt.Errorf("invalid %s", field)
+		if err := validateBrowserSPAKey(field, key); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func validateBrowserSPAKey(field, key string) error {
+	if key == "" {
+		return nil
+	}
+	if !utf8.ValidString(key) || containsControl(key) {
+		return fmt.Errorf("invalid %s: 存储键名格式无效", field)
+	}
+	lower := strings.ToLower(key)
+	if strings.HasPrefix(lower, "bearer ") || strings.HasPrefix(lower, "bearer:") ||
+		strings.HasPrefix(lower, "sk-") ||
+		strings.HasPrefix(key, "{") || strings.HasPrefix(key, "[") || strings.HasSuffix(key, "}") ||
+		looksLikeJWT(key) {
+		return fmt.Errorf("invalid %s: 此处填写存储键名，请勿粘贴明文令牌或 JSON", field)
+	}
+	if strings.ContainsAny(key, " \t\r\n") {
+		return fmt.Errorf("invalid %s: 此处填写存储键名，不能包含空白字符，请勿粘贴明文令牌或 JSON", field)
+	}
+	if len(key) > 128 {
+		return fmt.Errorf("invalid %s: 存储键名长度不能超过 128 字符", field)
+	}
+	return nil
+}
+
+func looksLikeJWT(value string) bool {
+	if !strings.HasPrefix(value, "eyJ") {
+		return false
+	}
+	parts := strings.Split(value, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, part := range parts {
+		if len(part) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func containsControl(value string) bool {
@@ -669,14 +913,6 @@ func containsControl(value string) bool {
 		}
 	}
 	return false
-}
-
-func validRelativePath(path string) bool {
-	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.ContainsAny(path, "\\\r\n") {
-		return false
-	}
-	u, err := url.Parse(path)
-	return err == nil && u.Host == "" && u.Scheme == "" && u.Fragment == "" && !strings.Contains(u.Path, "..") && !strings.Contains(u.Path, "\\") && !strings.HasPrefix(u.Path, "//")
 }
 
 func runWithChallenge[T any](ctx context.Context, session provider.Session, snapshot *storage.CredentialSnapshot, solver provider.ChallengeSolver, call func(context.Context) (T, error)) (T, error) {
