@@ -78,6 +78,9 @@ func TestAccountFormExposesBrowserStorageInjectionKeys(t *testing.T) {
 			t.Fatalf("expected one %s inside the advanced config panel", field)
 		}
 	}
+	if !strings.Contains(panel, `<input name="spa_user_id_key" placeholder="例如 id">`) {
+		t.Fatal(`expected spa_user_id_key input placeholder to be "例如 id"`)
+	}
 }
 
 func TestAppJSRunningPollingAndFetchTimeoutBehavior(t *testing.T) {
