@@ -44,6 +44,7 @@ type Manager struct {
 	mu              sync.Mutex
 	active          map[string]bool
 	activeNormal    map[string]Session
+	resetting       map[string]bool
 	persistent      map[string]*persistentSession
 	openSession     func(context.Context, OpenOptions) (Session, error)
 	autoResidents   map[int64]bool
@@ -69,6 +70,7 @@ func NewManager(config Config) *Manager {
 		config:        config,
 		active:        map[string]bool{},
 		activeNormal:  map[string]Session{},
+		resetting:     map[string]bool{},
 		persistent:    map[string]*persistentSession{},
 		autoResidents: map[int64]bool{},
 		maxResidents:  maxResidentBrowsers,
@@ -123,7 +125,7 @@ func (m *Manager) Open(ctx context.Context, options OpenOptions) (Session, error
 	var evicted []*persistentSession
 
 	m.mu.Lock()
-	if m.activeNormal[path] != nil {
+	if m.activeNormal[path] != nil || m.resetting[path] {
 		m.mu.Unlock()
 		return nil, errors.New("该 Profile 已有活动会话")
 	}
@@ -643,15 +645,16 @@ func isSessionAlive(session Session) bool {
 }
 
 func (m *Manager) ResetPersistent(accountID int64) error {
-	if !m.persistentEnabled(accountID) {
-		return errors.New("账号未启用持久化浏览器")
-	}
 	path, err := ProfilePath(m.config.DataDir, fmt.Sprintf("account:%d", accountID))
 	if err != nil {
 		return err
 	}
 	m.mu.Lock()
-	if m.activeNormal[path] != nil {
+	if !m.autoResidents[accountID] {
+		m.mu.Unlock()
+		return errors.New("账号未启用持久化浏览器")
+	}
+	if m.activeNormal[path] != nil || m.resetting[path] {
 		m.mu.Unlock()
 		return errors.New("账号浏览器会话正在使用")
 	}
@@ -660,28 +663,47 @@ func (m *Manager) ResetPersistent(accountID int64) error {
 		m.mu.Unlock()
 		return errors.New("持久化浏览器会话正在使用")
 	}
+	if m.resetting == nil {
+		m.resetting = map[string]bool{}
+	}
+	m.resetting[path] = true
+	if entry != nil {
+		entry.leased = true
+	}
+	m.mu.Unlock()
+
+	rollback := func() {
+		m.mu.Lock()
+		delete(m.resetting, path)
+		if entry != nil && m.persistent[path] == entry {
+			entry.leased = false
+		}
+		m.mu.Unlock()
+	}
 	if m.config.PersistResident != nil {
 		if err := m.config.PersistResident(accountID, false); err != nil {
-			m.mu.Unlock()
+			rollback()
 			return err
 		}
 	}
 	if m.config.ClearResidentState != nil {
 		if err := m.config.ClearResidentState(accountID); err != nil {
-			m.mu.Unlock()
+			rollback()
 			return err
 		}
 	}
+
+	m.mu.Lock()
+	delete(m.resetting, path)
 	delete(m.autoResidents, accountID)
-	if entry == nil {
-		m.mu.Unlock()
-		return os.RemoveAll(path)
+	if entry != nil && m.persistent[path] == entry {
+		delete(m.persistent, path)
 	}
-	delete(m.persistent, path)
 	m.mu.Unlock()
-	closeErr := entry.session.Close()
-	if closeErr != nil {
-		return closeErr
+	if entry != nil {
+		if closeErr := entry.session.Close(); closeErr != nil {
+			return closeErr
+		}
 	}
 	return os.RemoveAll(path)
 }

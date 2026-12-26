@@ -866,3 +866,50 @@ func TestTakeoverKeyEventsIncludeCDPKeyMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestResetPersistentReleasesLockDuringDBCallbacksAndRollsBackOnError(t *testing.T) {
+	dataDir := t.TempDir()
+	var manager *Manager
+	failClear := true
+	manager = NewManager(Config{
+		DataDir:                dataDir,
+		AutoResidentAccountIDs: []int64{88},
+		PersistResident: func(accountID int64, enabled bool) error {
+			// Must not deadlock when inspecting manager state while DB callback runs.
+			_ = manager.PersistentStatuses()
+			// Concurrent Open for the same account while resetting must be rejected.
+			if _, err := manager.Open(context.Background(), persistentTestOptions(accountID)); err == nil {
+				t.Errorf("concurrent Open succeeded while ResetPersistent was in progress")
+			}
+			return nil
+		},
+		ClearResidentState: func(accountID int64) error {
+			if failClear {
+				return errors.New("simulated db failure")
+			}
+			return nil
+		},
+	})
+	options := persistentTestOptions(88)
+	path, err := ProfilePath(dataDir, options.ProfileKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	underlying := &retainedTestSession{alive: true}
+	manager.persistent[path] = &persistentSession{session: underlying, options: options, accountID: 88}
+
+	if err := manager.ResetPersistent(88); err == nil {
+		t.Fatal("expected ResetPersistent to fail when ClearResidentState returns error")
+	}
+	if manager.persistent[path] == nil || manager.persistent[path].leased || underlying.closed {
+		t.Fatalf("failed ResetPersistent must roll back lease and keep session intact: entry=%+v closed=%t", manager.persistent[path], underlying.closed)
+	}
+
+	failClear = false
+	if err := manager.ResetPersistent(88); err != nil {
+		t.Fatalf("second ResetPersistent failed: %v", err)
+	}
+	if !underlying.closed || manager.persistent[path] != nil || manager.PersistentConfigured(88) {
+		t.Fatalf("successful ResetPersistent did not clear session/marker: closed=%t entry=%+v configured=%t", underlying.closed, manager.persistent[path], manager.PersistentConfigured(88))
+	}
+}

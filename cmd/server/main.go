@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -101,6 +102,7 @@ func run(configPath string) error {
 	newAPIProvider := newapi.New(nil)
 	registry := provider.NewRegistry(newAPIProvider, sub2api.New(nil))
 	vision := storeVision{store: store, options: llm.Options{Timeout: cfg.Solver.VLMTimeout, MaxTokens: cfg.Solver.VLMMaxTokens}}
+	var autoResidentMu sync.Mutex
 	var autoResidentIDs []int64
 	if _, err := store.GetSetting(context.Background(), "browser.auto_resident_account_ids", &autoResidentIDs); err != nil {
 		return fmt.Errorf("load resident browser markers: %w", err)
@@ -112,6 +114,8 @@ func run(configPath string) error {
 		Stealth:                cfg.Browser.Stealth,
 		AutoResidentAccountIDs: autoResidentIDs,
 		PersistResident: func(accountID int64, resident bool) error {
+			autoResidentMu.Lock()
+			defer autoResidentMu.Unlock()
 			ids := make([]int64, 0, len(autoResidentIDs)+1)
 			for _, id := range autoResidentIDs {
 				if id != accountID {

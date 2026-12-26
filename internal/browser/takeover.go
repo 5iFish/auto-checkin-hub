@@ -227,14 +227,15 @@ func allowedTakeoverKey(key string) bool {
 }
 
 func (t *persistentTakeover) LoginCleared(ctx context.Context) (bool, error) {
-	state, title, body, err := t.session.inspectTakeoverPage(ctx, t.session.goal)
+	goal := t.session.currentGoal()
+	state, title, body, err := t.session.inspectTakeoverPage(ctx, goal)
 	if err != nil {
 		t.loginCandidate = ""
 		t.loginSamples = 0
 		return false, err
 	}
 	var cleared bool
-	t.loginCandidate, t.loginSamples, cleared = nextTakeoverLoginCandidate(state, title, body, t.session.goal, t.loginCandidate, t.loginSamples)
+	t.loginCandidate, t.loginSamples, cleared = nextTakeoverLoginCandidate(state, title, body, goal, t.loginCandidate, t.loginSamples)
 	if !cleared {
 		return false, nil
 	}

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/5iFish/auto-checkin-hub/internal/llm"
 	"github.com/go-rod/rod/lib/proto"
 	"github.com/ysmood/gson"
 )
@@ -184,5 +185,30 @@ func TestProbeEngineReportsUnavailableBinaryCleanly(t *testing.T) {
 	}
 	if diag.Error == "" {
 		t.Fatalf("expected diagnostic error message, got %+v", diag)
+	}
+}
+
+func TestNativeActionAndSnapshotNilPageGuards(t *testing.T) {
+	sess := &rodSession{
+		options: OpenOptions{AllowedOrigins: []string{"https://site.example"}},
+	}
+	if _, err := sess.captureAXSnapshotLocked(context.Background(), "https://site.example/app"); err == nil {
+		t.Fatal("expected error from captureAXSnapshotLocked when page is nil")
+	}
+	if err := sess.executeNativeActionLocked(context.Background(), llm.Decision{Action: llm.ActionWait, WaitMS: 10}); err == nil {
+		t.Fatal("expected error from executeNativeActionLocked when page is nil")
+	}
+	pt, err := sess.resolveRefCenterLocked(context.Background(), Ref{
+		ID:  "e1",
+		Box: &ElementBox{X: 100, Y: 200, Width: 80, Height: 40},
+	})
+	if err != nil {
+		t.Fatalf("resolveRefCenterLocked box fallback failed: %v", err)
+	}
+	if pt.X != 140 || pt.Y != 220 {
+		t.Fatalf("unexpected box center: %+v", pt)
+	}
+	if _, err := sess.resolveRefCenterLocked(context.Background(), Ref{ID: "e2"}); !errors.Is(err, ErrStaleRef) {
+		t.Fatalf("expected ErrStaleRef for ref without node or box, got %v", err)
 	}
 }

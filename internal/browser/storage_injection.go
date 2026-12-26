@@ -164,9 +164,9 @@ func (s *rodSession) finishStorageInjectionForURL(raw string) {
 	if state == nil || !state.armed {
 		return
 	}
-	current, err := Origin(raw)
-	target, err := Origin(state.origin)
-	if err != nil || current != target {
+	current, curErr := Origin(raw)
+	target, targetErr := Origin(state.origin)
+	if curErr != nil || targetErr != nil || current != target {
 		return
 	}
 	s.removeStorageInjectionLocked()

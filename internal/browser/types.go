@@ -12,7 +12,7 @@ import (
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 )
 
-var ErrUnavailable = errors.New("未找到 Chrome/Chromium/Edge；请设置 ACH_BROWSER_BIN 或 ACH_BROWSER_CDP_URL")
+var ErrUnavailable = errors.New("未找到 Chrome/Chromium/Edge；请安装本地 Chromium 或设置 ACH_BROWSER_BIN")
 
 // Cookie 保留域和路径，防止 OAuth 身份站与目标站的同名 Cookie 混淆。
 type Cookie struct {

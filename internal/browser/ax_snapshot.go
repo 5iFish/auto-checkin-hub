@@ -704,7 +704,10 @@ const pageBodyTextScript = `() => {
 }`
 
 func (s *rodSession) captureAXSnapshotLocked(ctx context.Context, verifiedURL string) (AXSnapshotResult, error) {
-	if !AllowedURL(verifiedURL, s.options.AllowedOrigins) {
+	if s.page == nil {
+		return AXSnapshotResult{}, wrapEngineError(CategoryCommandFailed, "浏览器页面未就绪", nil)
+	}
+	if !AllowedURL(verifiedURL, s.currentAllowedOrigins()) {
 		return AXSnapshotResult{}, ErrOriginViolation
 	}
 	p := s.page.Context(ctx)

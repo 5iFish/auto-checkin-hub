@@ -3,6 +3,7 @@ package browser
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"net/url"
 	"strings"
 	"time"
@@ -33,20 +34,21 @@ func (s *rodSession) CaptureResidentState() ([]byte, error) {
 	if s.page == nil || s.browser == nil {
 		return nil, errors.New("persistent browser page is unavailable")
 	}
+	allowedOrigins := s.currentAllowedOrigins()
 	state := residentBrowserState{}
 	cookies, err := (proto.NetworkGetAllCookies{}).Call(s.page)
 	if err != nil {
 		return nil, err
 	}
 	for _, cookie := range cookies.Cookies {
-		if cookie != nil && cookieAllowed(cookie.Domain, s.options.AllowedOrigins) {
+		if cookie != nil && cookieAllowed(cookie.Domain, allowedOrigins) {
 			state.Cookies = append(state.Cookies, cookie)
 		}
 	}
 	if err := (proto.DOMStorageEnable{}).Call(s.page); err != nil {
 		return nil, err
 	}
-	for _, rawOrigin := range s.options.AllowedOrigins {
+	for _, rawOrigin := range allowedOrigins {
 		origin, err := normalizedOrigin(rawOrigin)
 		if err != nil {
 			continue
@@ -85,9 +87,10 @@ func (s *rodSession) RestoreResidentState(encoded []byte) error {
 	if s.page == nil {
 		return errors.New("persistent browser page is unavailable")
 	}
+	allowedOrigins := s.currentAllowedOrigins()
 	params := make([]*proto.NetworkCookieParam, 0, len(state.Cookies))
 	for _, cookie := range state.Cookies {
-		if cookie == nil || !cookieAllowed(cookie.Domain, s.options.AllowedOrigins) {
+		if cookie == nil || !cookieAllowed(cookie.Domain, allowedOrigins) {
 			continue
 		}
 		params = append(params, &proto.NetworkCookieParam{Name: cookie.Name, Value: cookie.Value, Domain: cookie.Domain, Path: cookie.Path, Secure: cookie.Secure, HTTPOnly: cookie.HTTPOnly, SameSite: cookie.SameSite, Expires: cookie.Expires})
@@ -97,25 +100,36 @@ func (s *rodSession) RestoreResidentState(encoded []byte) error {
 			return err
 		}
 	}
+	if len(state.Storages) == 0 {
+		return nil
+	}
 	if err := (proto.DOMStorageEnable{}).Call(s.page); err != nil {
-		return err
+		log.Printf("browser restore_dom_storage_enable_skipped reason=%v", err)
+		return nil
 	}
 	for _, storage := range state.Storages {
 		origin, err := normalizedOrigin(storage.Origin)
-		if err != nil || !AllowedURL(origin, s.options.AllowedOrigins) {
+		if err != nil || !AllowedURL(origin, allowedOrigins) {
 			continue
 		}
 		for _, pair := range []struct {
 			local bool
 			items []residentStorageItem
 		}{{true, storage.LocalStorage}, {false, storage.SessionStorage}} {
+			if len(pair.items) == 0 {
+				continue
+			}
 			id := &proto.DOMStorageStorageID{SecurityOrigin: origin, IsLocalStorage: pair.local}
 			for _, item := range pair.items {
 				if sensitiveStorageKey(item.Key) {
 					continue
 				}
 				if err := (proto.DOMStorageSetDOMStorageItem{StorageID: id, Key: item.Key, Value: item.Value}).Call(s.page); err != nil {
-					return err
+					// On freshly opened about:blank pages, Chromium rejects DOMStorage
+					// writes for origins without an active frame; cookies + persistent
+					// profile LevelDB already carry session continuity.
+					log.Printf("browser restore_dom_storage_skipped origin=%s local=%t reason=%v", origin, pair.local, err)
+					break
 				}
 			}
 		}

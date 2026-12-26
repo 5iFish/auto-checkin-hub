@@ -82,9 +82,16 @@ func (s *rodSession) invalidateAXRefsLocked() {
 }
 
 func (s *rodSession) resolveRefCenterLocked(ctx context.Context, ref Ref) (proto.Point, error) {
-	p := s.page.Context(ctx)
-	if ref.BackendDOMNodeID != 0 {
+	if ref.BackendDOMNodeID != 0 && s.page != nil {
+		p := s.page.Context(ctx)
 		_ = (proto.DOMScrollIntoViewIfNeeded{BackendNodeID: ref.BackendDOMNodeID}).Call(p)
+		if quadsRes, err := (proto.DOMGetContentQuads{BackendNodeID: ref.BackendDOMNodeID}).Call(p); err == nil && quadsRes != nil {
+			for _, quad := range quadsRes.Quads {
+				if len(quad) >= 8 && quad.Area() > 0 {
+					return quad.Center(), nil
+				}
+			}
+		}
 		if boxRes, err := (proto.DOMGetBoxModel{BackendNodeID: ref.BackendDOMNodeID}).Call(p); err == nil && boxRes != nil && boxRes.Model != nil {
 			if len(boxRes.Model.Content) >= 8 && boxRes.Model.Content.Area() > 0 {
 				return boxRes.Model.Content.Center(), nil
@@ -94,8 +101,12 @@ func (s *rodSession) resolveRefCenterLocked(ctx context.Context, ref Ref) (proto
 			}
 		}
 		if resolved, err := (proto.DOMResolveNode{BackendNodeID: ref.BackendDOMNodeID}).Call(p); err == nil && resolved != nil && resolved.Object != nil && resolved.Object.ObjectID != "" {
+			objectID := resolved.Object.ObjectID
+			defer func() {
+				_ = (proto.RuntimeReleaseObject{ObjectID: objectID}).Call(p)
+			}()
 			callRes, callErr := (proto.RuntimeCallFunctionOn{
-				ObjectID: resolved.Object.ObjectID,
+				ObjectID: objectID,
 				FunctionDeclaration: `function() {
   if (typeof this.scrollIntoView === 'function') {
     this.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
@@ -143,6 +154,9 @@ func (s *rodSession) execMutatingActionLocked(ctx context.Context, fn func() err
 // executeNativeActionLocked validates and executes a single allowlisted VLM
 // action directly over go-rod CDP without spawning any external CLI process.
 func (s *rodSession) executeNativeActionLocked(ctx context.Context, d llm.Decision) error {
+	if s.page == nil {
+		return wrapEngineError(CategoryCommandFailed, "浏览器页面未就绪", nil)
+	}
 	if err := s.authorized(ctx); err != nil {
 		return ErrOriginViolation
 	}
@@ -206,7 +220,11 @@ func (s *rodSession) executeNativeActionLocked(ctx context.Context, d llm.Decisi
 			if err := p.Mouse.Down(proto.InputMouseButtonLeft, 1); err != nil {
 				return wrapEngineError(CategoryCommandFailed, "拖拽按下失败", err)
 			}
+			released := false
 			defer func() {
+				if released {
+					return
+				}
 				cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
 				_ = s.page.Context(cleanupCtx).Mouse.Up(proto.InputMouseButtonLeft, 1)
@@ -219,6 +237,10 @@ func (s *rodSession) executeNativeActionLocked(ctx context.Context, d llm.Decisi
 				if err := Sleep(ctx, 20*time.Millisecond); err != nil {
 					return err
 				}
+			}
+			released = true
+			if err := p.Mouse.Up(proto.InputMouseButtonLeft, 1); err != nil {
+				return wrapEngineError(CategoryCommandFailed, "拖拽松开失败", err)
 			}
 			return nil
 		})
@@ -316,13 +338,15 @@ func (s *rodSession) fillRefLocked(ctx context.Context, ref Ref, text string) er
 			}
 		}
 		if resolved, err := (proto.DOMResolveNode{BackendNodeID: ref.BackendDOMNodeID}).Call(p); err == nil && resolved != nil && resolved.Object != nil && resolved.Object.ObjectID != "" {
+			objectID := resolved.Object.ObjectID
 			_, _ = (proto.RuntimeCallFunctionOn{
-				ObjectID: resolved.Object.ObjectID,
+				ObjectID: objectID,
 				FunctionDeclaration: `function() {
   if (typeof this.select === 'function') { this.select(); }
   if ('value' in this) { this.value = ''; }
 }`,
 			}).Call(p)
+			_ = (proto.RuntimeReleaseObject{ObjectID: objectID}).Call(p)
 		}
 		if err := (proto.InputInsertText{Text: text}).Call(p); err != nil {
 			return wrapEngineError(CategoryCommandFailed, "输入文本失败", err)
@@ -339,6 +363,12 @@ func (s *rodSession) fillRefLocked(ctx context.Context, ref Ref, text string) er
 	if err := p.Mouse.Click(proto.InputMouseButtonLeft, 1); err != nil {
 		return wrapEngineError(CategoryCommandFailed, "聚焦输入框失败", err)
 	}
+	_, _ = p.Eval(`() => {
+  const el = document.activeElement;
+  if (!el) return;
+  if (typeof el.select === 'function') { el.select(); }
+  if ('value' in el) { el.value = ''; }
+}`)
 	if err := (proto.InputInsertText{Text: text}).Call(p); err != nil {
 		return wrapEngineError(CategoryCommandFailed, "输入文本失败", err)
 	}
