@@ -210,7 +210,9 @@ func (p *Provider) CheckIn(ctx context.Context, session provider.Session) (provi
 		return provider.CheckInResult{}, err
 	}
 	var quotaBefore *int64
-	if beforeUser, selfErr := p.readSelf(ctx, session); selfErr == nil && beforeUser.Quota != nil {
+	if beforeUser, selfErr := p.readSelf(ctx, session); errors.Is(selfErr, provider.ErrChallengeRequired) {
+		return provider.CheckInResult{}, selfErr
+	} else if selfErr == nil && beforeUser.Quota != nil {
 		quotaBefore = ptrInt64(*beforeUser.Quota)
 	}
 	enabled, checkedToday, err := p.checkInStatus(ctx, session, userID)
@@ -816,10 +818,13 @@ func (p *Provider) authorizedRequest(ctx context.Context, session provider.Sessi
 		return p.client.request(ctx, session.Account.BaseURL, method, path, bearerToken(session), userID, body, credential(session, "cookie"), nil)
 	}
 	data, res, err := request()
-	if err == nil || res == nil || res.StatusCode != http.StatusUnauthorized || credential(session, "refresh_cookie") == "" {
+	if err == nil || errors.Is(err, provider.ErrChallengeRequired) || res == nil || res.StatusCode != http.StatusUnauthorized || credential(session, "refresh_cookie") == "" {
 		return data, res, err
 	}
 	updated, discoveredUserID, refreshErr := p.refreshWithIdentity(ctx, session)
+	if errors.Is(refreshErr, provider.ErrChallengeRequired) {
+		return nil, res, refreshErr
+	}
 	if refreshErr != nil {
 		return nil, res, err
 	}

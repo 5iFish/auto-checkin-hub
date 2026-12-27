@@ -77,16 +77,36 @@ const (
 )
 
 func NormalizeSchedule(value ScheduleConfig) ScheduleConfig {
+	return value.WithLimitsFrom(ScheduleConfig{MinSpacingMinutes: DefaultScheduleMinSpacingMinutes, WAFMaxDailyRetries: DefaultWAFMaxDailyRetries, WAFRetryDelaysMinutes: [3]int{15, 30, 60}})
+}
+
+// WithLimitsFrom preserves limits omitted by older saved settings and clients.
+func (value ScheduleConfig) WithLimitsFrom(base ScheduleConfig) ScheduleConfig {
 	if value.MinSpacingMinutes == 0 {
-		value.MinSpacingMinutes = DefaultScheduleMinSpacingMinutes
+		value.MinSpacingMinutes = base.MinSpacingMinutes
 	}
 	if value.WAFMaxDailyRetries == 0 {
-		value.WAFMaxDailyRetries = DefaultWAFMaxDailyRetries
+		value.WAFMaxDailyRetries = base.WAFMaxDailyRetries
 	}
-	if value.WAFRetryDelaysMinutes[0] == 0 {
-		value.WAFRetryDelaysMinutes = [3]int{15, 30, 60}
+	if value.WAFRetryDelaysMinutes == [3]int{} {
+		value.WAFRetryDelaysMinutes = base.WAFRetryDelaysMinutes
 	}
 	return value
+}
+
+func (value ScheduleConfig) ValidateLimits() error {
+	if value.MinSpacingMinutes < 0 || value.MinSpacingMinutes > 1440 {
+		return errors.New("schedule.min_spacing_minutes must be between 0 and 1440")
+	}
+	if value.WAFMaxDailyRetries < 0 {
+		return errors.New("schedule.waf_max_daily_retries must be non-negative")
+	}
+	for _, minutes := range value.WAFRetryDelaysMinutes {
+		if minutes <= 0 || minutes > 1440 {
+			return errors.New("schedule.waf_retry_delays_minutes must contain three values between 1 and 1440")
+		}
+	}
+	return nil
 }
 
 type SolverConfig struct {
@@ -105,7 +125,7 @@ func Default() Config {
 	return Config{
 		Server:   ServerConfig{Addr: "127.0.0.1:8080"},
 		DataDir:  "./data",
-		Schedule: ScheduleConfig{CheckInAt: "09:00", JitterMinutes: 10, Timezone: "Asia/Shanghai", MinSpacingMinutes: 15, WAFRetryDelaysMinutes: [3]int{15, 30, 60}, WAFMaxDailyRetries: 3},
+		Schedule: NormalizeSchedule(ScheduleConfig{CheckInAt: "09:00", JitterMinutes: 10, Timezone: "Asia/Shanghai"}),
 		Browser:  BrowserConfig{Stealth: true, ResidentIdleTTL: DefaultResidentIdleTTL},
 		Solver:   SolverConfig{Timeout: 5 * time.Minute, VLMTimeout: 90 * time.Second, VLMMaxTokens: DefaultVLMMaxTokens},
 		Evidence: EvidenceConfig{ChallengeTraceRetentionDays: 7, ChallengeTraceMaxRows: 300},
@@ -352,16 +372,8 @@ func (c Config) Validate() error {
 	if _, err := time.Parse("15:04", c.Schedule.CheckInAt); err != nil {
 		return fmt.Errorf("schedule.checkin_at must use HH:MM: %w", err)
 	}
-	if c.Schedule.MinSpacingMinutes < 0 {
-		return errors.New("schedule.min_spacing_minutes must be non-negative")
-	}
-	if c.Schedule.WAFMaxDailyRetries < 0 {
-		return errors.New("schedule.waf_max_daily_retries must be non-negative")
-	}
-	for _, minutes := range c.Schedule.WAFRetryDelaysMinutes {
-		if minutes <= 0 {
-			return errors.New("schedule.waf_retry_delays_minutes must be positive")
-		}
+	if err := c.Schedule.ValidateLimits(); err != nil {
+		return err
 	}
 	if c.Schedule.JitterMinutes < 0 || c.Schedule.JitterMinutes > 1440 {
 		return errors.New("schedule.jitter_minutes must be between 0 and 1440")

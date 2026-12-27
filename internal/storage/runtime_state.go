@@ -91,7 +91,16 @@ func (s *Store) UpdateAccountRuntimeState(ctx context.Context, accountID int64, 
 		return fmt.Errorf("begin runtime state update: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := s.updateRuntimeTx(ctx, tx, accountID, func(state *AccountRuntimeState) error {
+		mutate(state)
+		return nil
+	}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func (s *Store) updateRuntimeTx(ctx context.Context, tx *sql.Tx, accountID int64, mutate func(*AccountRuntimeState) error) error {
 	var exists bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM accounts WHERE id = ?)`, accountID).Scan(&exists); err != nil {
 		return fmt.Errorf("check runtime state account: %w", err)
@@ -103,7 +112,7 @@ func (s *Store) UpdateAccountRuntimeState(ctx context.Context, accountID int64, 
 	var ciphertext []byte
 	var version uint64
 	var state AccountRuntimeState
-	err = tx.QueryRowContext(ctx, `SELECT ciphertext, version FROM account_runtime_states WHERE account_id = ?`, accountID).
+	err := tx.QueryRowContext(ctx, `SELECT ciphertext, version FROM account_runtime_states WHERE account_id = ?`, accountID).
 		Scan(&ciphertext, &version)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("read account runtime state: %w", err)
@@ -120,7 +129,9 @@ func (s *Store) UpdateAccountRuntimeState(ctx context.Context, accountID int64, 
 		}
 	}
 
-	mutate(&state)
+	if err := mutate(&state); err != nil {
+		return err
+	}
 	encoded, err := json.Marshal(state)
 	if err != nil {
 		return fmt.Errorf("encode account runtime state: %w", err)
@@ -138,7 +149,7 @@ func (s *Store) UpdateAccountRuntimeState(ctx context.Context, accountID int64, 
 			return fmt.Errorf("update account runtime state: %w", err)
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // ClearAccountBrowserRuntimeState clears the browser resident snapshot and saved

@@ -176,10 +176,7 @@ func (c *Client) request(ctx context.Context, base, method, path, token string, 
 				kind = "turnstile"
 			}
 			log.Printf("newapi challenge_detected method=%s path=%s status=%d content_type=%s kind=%s envelope=true", method, path, res.StatusCode, res.Header.Get("Content-Type"), kind)
-			if strings.Contains(text, "aliyun_waf") || strings.Contains(text, "aliyuncaptcha") || strings.Contains(text, "acw_sc__v2") {
-				return nil, res, challengeErrorWithMarker(base, kind, res, path, "aliyun_waf")
-			}
-			return nil, res, challengeError(base, kind, res, path)
+			return nil, res, challengeErrorWithMarker(base, kind, res, path, common.FirstWAFMarker([]byte(text)))
 		}
 		return nil, res, apiError(res, &env)
 	}

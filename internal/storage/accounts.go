@@ -294,7 +294,16 @@ func (s *Store) SetAccountPlannedAt(ctx context.Context, id int64, planned time.
 	return nil
 }
 
+// WAFRetry records the next slot and the daily retry it reserves. The slot,
+// budget and check-in result must commit together, including after a restart.
+type WAFRetry struct {
+	Date      string
+	Number    int
+	PlannedAt time.Time
+}
+
 type CheckInRecord struct {
+	WAFRetry        *WAFRetry
 	StartedAt       *time.Time
 	AttemptedPlanAt *time.Time
 	Status          string
@@ -336,6 +345,27 @@ func (s *Store) SaveCheckInRecord(ctx context.Context, id int64, record CheckInR
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if retry := record.WAFRetry; retry != nil {
+		result, err := tx.ExecContext(ctx, `UPDATE accounts SET planned_at=? WHERE id=? AND enabled=1 AND planned_at=?`, nullableTime(&retry.PlannedAt), id, nullableTime(record.AttemptedPlanAt))
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return errors.New("WAF retry plan changed")
+		}
+		if err := s.updateRuntimeTx(ctx, tx, id, func(state *AccountRuntimeState) error {
+			if state.WAFRetryDate != retry.Date {
+				state.WAFRetryDate, state.WAFRetryCount = retry.Date, 0
+			}
+			if retry.Number != state.WAFRetryCount+1 {
+				return errors.New("WAF retry budget changed")
+			}
+			state.WAFRetryCount = retry.Number
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
 	outcome := record.Outcome
 	if outcome == "" {
 		outcome = record.Status

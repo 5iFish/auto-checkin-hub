@@ -176,10 +176,25 @@ func TestScheduleSettingsDefaultPreservesIndividualAccountsAndExplicitApplyOverw
 		t.Fatal(err)
 	}
 
+	for _, ladder := range []string{"[10,20]", "[10,20,30,40]", "[1,0,2]", "[5,6,2147483647]"} {
+		body := []byte(`{"checkin_at":"10:00","timezone":"UTC","waf_retry_delays_minutes":` + ladder + `}`)
+		if res := doRequest(handler, http.MethodPut, "/api/v1/settings", "sched-token", body); res.Code != http.StatusBadRequest {
+			t.Fatalf("accepted invalid ladder %s", ladder)
+		}
+	}
+	limits := doRequest(handler, http.MethodPut, "/api/v1/settings", "sched-token", []byte(`{"checkin_at":"08:00","timezone":"UTC","min_spacing_minutes":21,"waf_retry_delays_minutes":[7,21,30],"waf_max_daily_retries":2}`))
+	if limits.Code != http.StatusOK {
+		t.Fatalf("save limits: %s", limits.Body.String())
+	}
 	// Default PUT /api/v1/settings (without apply_to_all_accounts) updates global default only.
 	res := doRequest(handler, http.MethodPut, "/api/v1/settings", "sched-token", []byte(`{"checkin_at":"08:00","jitter_minutes":20,"timezone":"Asia/Tokyo"}`))
 	if res.Code != http.StatusOK {
 		t.Fatalf("PUT settings failed: %d %s", res.Code, res.Body.String())
+	}
+	readBack := doRequest(handler, http.MethodGet, "/api/v1/settings", "sched-token", nil)
+	var saved config.ScheduleConfig
+	if err := json.Unmarshal(readBack.Body.Bytes(), &saved); err != nil || saved.MinSpacingMinutes != 21 || saved.WAFMaxDailyRetries != 2 || saved.WAFRetryDelaysMinutes != [3]int{7, 21, 30} {
+		t.Fatalf("old client dropped limits: %+v, %v", saved, err)
 	}
 	afterDefault, err := store.GetAccount(context.Background(), custom.ID)
 	if err != nil {

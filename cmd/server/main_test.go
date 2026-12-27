@@ -35,6 +35,26 @@ func TestResolveEffectiveSchedulePrefersDatabaseOverConfig(t *testing.T) {
 	if err != nil || got != saved {
 		t.Fatalf("expected DB schedule to take precedence over config: got=%+v want=%+v err=%v", got, saved, err)
 	}
+	// A legacy schedule has no limits. Inherit these from YAML/environment,
+	// then prefer all explicit DB values on restart.
+	fallback = config.Default().Schedule
+	fallback.MinSpacingMinutes = 22
+	fallback.WAFRetryDelaysMinutes = [3]int{12, 25, 70}
+	fallback.WAFMaxDailyRetries = 4
+	got, err = resolveEffectiveSchedule(context.Background(), store, fallback)
+	if err != nil || got != saved.WithLimitsFrom(fallback) {
+		t.Fatalf("missing legacy fallback: %+v, %v", got, err)
+	}
+	saved.MinSpacingMinutes = 20
+	saved.WAFRetryDelaysMinutes = [3]int{5, 15, 30}
+	saved.WAFMaxDailyRetries = 2
+	if err := store.SetSetting(context.Background(), "schedule", saved); err != nil {
+		t.Fatal(err)
+	}
+	got, err = resolveEffectiveSchedule(context.Background(), store, fallback)
+	if err != nil || got != saved {
+		t.Fatalf("lost custom limits: %+v, %v", got, err)
+	}
 }
 
 func TestResolveEffectiveEvidenceScreenshots(t *testing.T) {

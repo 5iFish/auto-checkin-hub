@@ -19,16 +19,23 @@ type SchedulerOptions struct {
 	Random   func(min, max time.Duration) time.Duration
 	Interval time.Duration
 }
+
+type scheduledJob struct {
+	id   string
+	plan time.Time
+	key  string
+}
+
 type Scheduler struct {
-	store      *storage.Store
-	runner     *Runner
-	mu         sync.RWMutex
-	fallback   config.ScheduleConfig
-	now        func() time.Time
-	random     func(time.Duration, time.Duration) time.Duration
-	interval   time.Duration
-	pending    map[int64]string
-	minSpacing time.Duration
+	store    *storage.Store
+	runner   *Runner
+	mu       sync.Mutex
+	pending  map[int64]scheduledJob
+	policyMu sync.RWMutex
+	fallback config.ScheduleConfig
+	now      func() time.Time
+	random   func(time.Duration, time.Duration) time.Duration
+	interval time.Duration
 }
 
 func NewScheduler(store *storage.Store, runner *Runner, fallback config.ScheduleConfig, options SchedulerOptions) *Scheduler {
@@ -49,15 +56,26 @@ func NewScheduler(store *storage.Store, runner *Runner, fallback config.Schedule
 	if interval <= 0 {
 		interval = 15 * time.Second
 	}
-	fallback = config.NormalizeSchedule(fallback)
-	return &Scheduler{store: store, runner: runner, fallback: fallback, now: now, random: random, interval: interval, pending: make(map[int64]string), minSpacing: time.Duration(fallback.MinSpacingMinutes) * time.Minute}
+	s := &Scheduler{store: store, runner: runner, now: now, random: random, interval: interval, pending: make(map[int64]scheduledJob)}
+	s.SetFallback(fallback)
+	return s
 }
+
 func (s *Scheduler) SetFallback(value config.ScheduleConfig) {
-	s.mu.Lock()
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
 	s.fallback = config.NormalizeSchedule(value)
-	s.minSpacing = time.Duration(s.fallback.MinSpacingMinutes) * time.Minute
-	s.mu.Unlock()
+	if s.runner != nil {
+		s.runner.setRetryPolicy(s.fallback)
+	}
 }
+
+func (s *Scheduler) policy() config.ScheduleConfig {
+	s.policyMu.RLock()
+	defer s.policyMu.RUnlock()
+	return s.fallback
+}
+
 func (s *Scheduler) Run(ctx context.Context) error {
 	if err := s.initialize(ctx); err != nil {
 		return err
@@ -76,190 +94,160 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	}
 }
 
-func (s *Scheduler) initialize(ctx context.Context) error {
-	accounts, err := s.store.ListAccounts(ctx)
-	if err != nil {
-		return err
-	}
-	now := s.now().UTC()
-	for _, account := range accounts {
-		if !account.Enabled {
-			continue
-		}
-		if account.PlannedAt == nil {
-			planned, e := s.initialPlan(account, now)
-			if e != nil {
-				return e
-			}
-			if e := s.store.SetAccountPlannedAt(ctx, account.ID, planned); e != nil {
-				return e
-			}
-			continue
-		}
-		if account.PlannedAt.Before(now) {
-			// Any attempt at or after this plan consumes the slot, even when its
-			// outcome is failed/unknown. Restart must not turn that attempt into
-			// an automatic duplicate check-in.
-			attemptedThisPlan := account.LastAttemptPlannedAt != nil && account.LastAttemptPlannedAt.Equal(*account.PlannedAt) && account.LastAttemptAt != nil && !account.LastAttemptAt.Before(*account.PlannedAt)
-			if attemptedThisPlan || s.doneForPlanned(account, *account.PlannedAt) {
-				planned, e := s.nextFor(account, now)
-				if e != nil {
-					return e
-				}
-				if e := s.store.SetAccountPlannedAt(ctx, account.ID, planned); e != nil {
-					return e
-				}
-				continue
-			}
-			catchup := now.Add(2*time.Minute + s.random(0, 3*time.Minute))
-			if e := s.store.SetAccountPlannedAt(ctx, account.ID, catchup); e != nil {
-				return e
-			}
-		}
-	}
-	return s.enforceSpacing(ctx)
-}
-
-// siteProxyKey uses a normalized base URL and proxy binding as the shared
-// egress identity for anti-burst scheduling.
+// Paths can be case-sensitive. Canonicalize the origin, default port and
+// trailing slashes while retaining the site prefix and proxy binding.
 func siteProxyKey(account storage.Account) string {
 	raw := strings.TrimSpace(account.BaseURL)
 	if parsed, err := url.Parse(raw); err == nil && parsed.Host != "" {
 		parsed.Scheme = strings.ToLower(parsed.Scheme)
-		parsed.Host = strings.ToLower(parsed.Host)
-		parsed.Path = strings.TrimRight(parsed.Path, "/")
-		parsed.RawPath = strings.TrimRight(parsed.RawPath, "/")
-		parsed.RawQuery, parsed.Fragment, parsed.User = "", "", nil
-		raw = parsed.String()
+		host := strings.ToLower(parsed.Host)
+		if parsed.Scheme == "https" {
+			host = strings.TrimSuffix(host, ":443")
+		} else if parsed.Scheme == "http" {
+			host = strings.TrimSuffix(host, ":80")
+		}
+		raw = parsed.Scheme + "://" + host + strings.TrimRight(parsed.EscapedPath(), "/")
 	}
 	return raw + "#proxy:" + fmt.Sprint(account.ProxyID)
 }
 
-func (s *Scheduler) enforceSpacing(ctx context.Context) error {
-	if s.store == nil || s.minSpacing <= 0 {
-		return nil
+type planningMode int
+
+const (
+	startup planningMode = iota
+	reschedule
+	dispatch
+)
+
+func (s *Scheduler) initialize(ctx context.Context) error    { return s.schedule(ctx, startup) }
+func (s *Scheduler) RescheduleAll(ctx context.Context) error { return s.schedule(ctx, reschedule) }
+func (s *Scheduler) Tick(ctx context.Context) error          { return s.schedule(ctx, dispatch) }
+
+// Resolve completed jobs before reading plans. A runner can persist a new
+// slot before the next tick, even when that tick is much later than the retry.
+func (s *Scheduler) schedule(ctx context.Context, mode planningMode) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now().UTC()
+	spacing := time.Duration(s.policy().MinSpacingMinutes) * time.Minute
+	type visit struct {
+		accountID int64
+		at        time.Time
+	}
+	last := make(map[string]visit)
+	finished := make(map[int64]time.Time)
+	for id, pending := range s.pending {
+		if job, ok := s.runner.GetJob(pending.id); ok && job.CompletedAt == nil {
+			last[pending.key] = visit{id, now}
+			continue
+		}
+		finished[id] = pending.plan
+		delete(s.pending, id)
 	}
 	accounts, err := s.store.ListAccounts(ctx)
 	if err != nil {
 		return err
 	}
-	sort.SliceStable(accounts, func(i, j int) bool {
-		if accounts[i].PlannedAt == nil {
-			return false
-		}
-		if accounts[j].PlannedAt == nil {
-			return true
-		}
-		if accounts[i].PlannedAt.Equal(*accounts[j].PlannedAt) {
-			return accounts[i].ID < accounts[j].ID
-		}
-		return accounts[i].PlannedAt.Before(*accounts[j].PlannedAt)
-	})
-	last := make(map[string]time.Time)
-	for _, account := range accounts {
-		if !account.Enabled || account.PlannedAt == nil {
+	candidates := make([]storage.Account, 0, len(accounts))
+	for _, a := range accounts {
+		if !a.Enabled || s.pending[a.ID].id != "" {
 			continue
 		}
-		key := siteProxyKey(account)
-		planned := *account.PlannedAt
-		if prev, ok := last[key]; ok {
-			minimum := prev.Add(s.minSpacing)
-			if planned.Before(minimum) {
-				planned = minimum
-				if err := s.store.SetAccountPlannedAt(ctx, account.ID, planned); err != nil {
-					return err
-				}
-			}
+		key := siteProxyKey(a)
+		if at := a.LastAttemptAt; at != nil && !at.After(now) && at.After(last[key].at) {
+			last[key] = visit{a.ID, *at}
 		}
-		last[key] = planned
+		plan, err := s.candidate(ctx, a, now, finished[a.ID], mode)
+		if err != nil {
+			return err
+		}
+		if a.PlannedAt == nil || !plan.Equal(*a.PlannedAt) {
+			if err := s.store.SetAccountPlannedAt(ctx, a.ID, plan); err != nil {
+				return err
+			}
+			a.PlannedAt = &plan
+		}
+		candidates = append(candidates, a)
+	}
+	// ListAccounts is ordered by ID, giving equal plans a stable tie-break.
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].PlannedAt.Before(*candidates[j].PlannedAt)
+	})
+	var ready []storage.Account
+	for _, a := range candidates {
+		key := siteProxyKey(a)
+		plan := *a.PlannedAt
+		if prev, ok := last[key]; ok && prev.accountID != a.ID && plan.Before(prev.at.Add(spacing)) {
+			plan = prev.at.Add(spacing)
+			if err := s.store.SetAccountPlannedAt(ctx, a.ID, plan); err != nil {
+				return err
+			}
+			a.PlannedAt = &plan
+		}
+		// Overdue plans share the real dispatch time. Keep the original slot
+		// identity on the dispatched job so restart recovery can recognize it.
+		if !plan.After(now) {
+			plan = now
+			ready = append(ready, a)
+		}
+		last[key] = visit{a.ID, plan}
+	}
+	if mode != dispatch || len(ready) == 0 {
+		return nil
+	}
+	for i, job := range s.runner.EnqueueBatch(ctx, ready) {
+		// Manual jobs returned by deduplication never own a scheduled slot.
+		if job.scheduled {
+			s.pending[job.AccountID] = scheduledJob{job.ID, *ready[i].PlannedAt, siteProxyKey(ready[i])}
+		}
 	}
 	return nil
 }
 
-func (s *Scheduler) Tick(ctx context.Context) error {
-	if err := s.enforceSpacing(ctx); err != nil {
-		return err
-	}
-	now := s.now().UTC()
-	due, err := s.store.DueAccounts(ctx, now)
-	if err != nil {
-		return err
-	}
-	ready := make([]storage.Account, 0, len(due))
-	for _, account := range due {
-		if !account.Enabled {
-			continue
+func (s *Scheduler) candidate(ctx context.Context, a storage.Account, now, finished time.Time, mode planningMode) (time.Time, error) {
+	if a.PlannedAt == nil {
+		if mode == dispatch {
+			return now, nil
 		}
-		s.mu.Lock()
-		jobID := s.pending[account.ID]
-		if jobID != "" {
-			job, exists := s.runner.GetJob(jobID)
-			completed := !exists || job.Status == JobSucceeded || job.Status == JobAlreadyCheckedIn || job.Status == JobUnknown || job.Status == JobFailed || job.Status == JobNeedsChallenge
-			if completed {
-				delete(s.pending, account.ID)
-			}
-			s.mu.Unlock()
-			if completed {
-				// Runner may have persisted a WAF cooling retry plan while this
-				// completion was in flight; never overwrite that plan with the
-				// normal next-daily slot.
-				current, getErr := s.store.GetAccount(ctx, account.ID)
-				if getErr == nil && account.PlannedAt != nil && current.PlannedAt != nil && !current.PlannedAt.Equal(*account.PlannedAt) {
-					continue
-				}
-				planned, planErr := s.nextFor(account, now)
-				if planErr != nil {
-					return planErr
-				}
-				if setErr := s.store.SetAccountPlannedAt(ctx, account.ID, planned); setErr != nil {
-					return setErr
-				}
-			}
-			continue
+		if mode == startup {
+			return s.initialPlan(a, now)
 		}
-		s.mu.Unlock()
-		ready = append(ready, account)
+		return s.nextFor(a, now)
 	}
-	for _, job := range s.runner.EnqueueBatch(ctx, ready) {
-		// A manual job returned by deduplication does not own the due slot.
-		// Leave it due and try again on the next tick after that job finishes.
-		if !job.scheduled {
-			continue
+	plan := *a.PlannedAt
+	if finished.Equal(plan) || (a.LastAttemptPlannedAt != nil && a.LastAttemptPlannedAt.Equal(plan) && a.LastAttemptAt != nil && !a.LastAttemptAt.Before(plan)) {
+		return s.nextFor(a, now)
+	}
+	if a.Status == string(JobWAFCooldown) && a.LastAttemptAt != nil {
+		loc, err := time.LoadLocation(a.Timezone)
+		if err != nil {
+			return time.Time{}, err
 		}
-		s.mu.Lock()
-		s.pending[job.AccountID] = job.ID
-		s.mu.Unlock()
+		if a.LastAttemptAt.In(loc).Format(time.DateOnly) == now.In(loc).Format(time.DateOnly) {
+			return plan, nil
+		}
+		// An overnight outage must not replay yesterday's retry in addition
+		// to today's daily slot. Restore normal startup/catch-up semantics.
+		if err := s.store.SetAccountStatus(ctx, a.ID, "pending", ""); err != nil {
+			return time.Time{}, err
+		}
+		return s.initialPlan(a, now)
 	}
-	return nil
+	if mode == reschedule || (!plan.After(now) && a.LastCheckInAt != nil && !a.LastCheckInAt.After(now) && s.doneForPlanned(a, plan)) {
+		return s.nextFor(a, now)
+	}
+	if mode == startup && plan.Before(now) {
+		return now.Add(s.CatchUpDelay()), nil
+	}
+	return plan, nil
 }
-func (s *Scheduler) RescheduleAll(ctx context.Context) error {
-	accounts, err := s.store.ListAccounts(ctx)
-	if err != nil {
-		return err
-	}
-	now := s.now().UTC()
-	for _, account := range accounts {
-		if !account.Enabled {
-			continue
-		}
-		planned, e := s.nextFor(account, now)
-		if e != nil {
-			return e
-		}
-		if e := s.store.SetAccountPlannedAt(ctx, account.ID, planned); e != nil {
-			return e
-		}
-	}
-	return s.enforceSpacing(ctx)
-}
+
 func (s *Scheduler) Plan(account storage.Account, now time.Time) (time.Time, error) {
 	return s.nextFor(account, now)
 }
 
 func (s *Scheduler) scheduleParams(account storage.Account) (hour, minute, jitter int, location *time.Location, err error) {
-	s.mu.RLock()
-	fallback := s.fallback
-	s.mu.RUnlock()
+	fallback := s.policy()
 	checkin := account.CheckInAt
 	if checkin == "" {
 		checkin = fallback.CheckInAt
@@ -286,12 +274,8 @@ func (s *Scheduler) scheduleParams(account storage.Account) (hour, minute, jitte
 	return parsed.Hour(), parsed.Minute(), jitter, location, nil
 }
 
-// doneForPlanned reports whether account.LastCheckInAt already satisfies the
-// scheduled run planned at plannedAt. When plannedAt falls within the account's
-// additive jitter window [scheduledBase, scheduledBase+jitter], a check-in at or
-// after scheduledBase satisfies that run; an earlier check-in on the same
-// calendar day (e.g. a 09:47 manual run before a 12:00 reset when scheduled for
-// 12:30) does not.
+// Spacing and cooldown may extend beyond jitter. A manual success after the
+// local scheduled base satisfies that cycle, a pre-reset success does not.
 func (s *Scheduler) doneForPlanned(account storage.Account, plannedAt time.Time) bool {
 	if account.LastCheckInAt == nil {
 		return false
@@ -303,7 +287,10 @@ func (s *Scheduler) doneForPlanned(account storage.Account, plannedAt time.Time)
 		if base.After(localPlanned) {
 			base = base.AddDate(0, 0, -1)
 		}
-		if localPlanned.Sub(base) <= time.Duration(jitter)*time.Minute {
+		// A job started before a non-jittered slot and completed after it
+		// can still belong to the previous cycle. Preserve that boundary.
+		if localPlanned.Sub(base) <= time.Duration(jitter)*time.Minute ||
+			(base.Day() == localPlanned.Day() && account.LastCheckInAt.Before(plannedAt)) {
 			threshold = base
 		}
 	}

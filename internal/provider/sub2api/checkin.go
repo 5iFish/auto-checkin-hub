@@ -62,7 +62,9 @@ func (p *Provider) checkInByAPI(ctx context.Context, session provider.Session) (
 		return provider.CheckInResult{}, err
 	}
 	var quotaBefore *int64
-	if rawProfile, _, profErr := p.client.request(siteChallengeContext(ctx, session), session.Account.BaseURL, http.MethodGet, "/api/v1/auth/me", credentialsValue(session, "access_token"), credentialsValue(session, "cookie"), nil); profErr == nil {
+	if rawProfile, _, profErr := p.client.request(siteChallengeContext(ctx, session), session.Account.BaseURL, http.MethodGet, "/api/v1/auth/me", credentialsValue(session, "access_token"), credentialsValue(session, "cookie"), nil); isChallengeError(profErr) {
+		return provider.CheckInResult{}, profErr
+	} else if profErr == nil {
 		if bal := lookupShallow(unwrapProfileObject(decodeMap(rawProfile)), "balance", "quota", "credits", "amount"); bal != nil {
 			q := moneyUnits(bal)
 			quotaBefore = &q

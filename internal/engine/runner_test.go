@@ -9,40 +9,76 @@ import (
 	"testing"
 	"time"
 
+	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
 )
 
 func TestRunnerAliyunWAFRetryBudgetResetsByAccountDay(t *testing.T) {
+	ctx := context.Background()
 	store := testEngineStore(t)
 	id := addTestAccount(t, store)
-	current := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-	r := NewRunner(store, provider.NewRegistry(fakeProvider{}), RunnerOptions{
-		Now: func() time.Time { return current }, WAFRetryDelays: []time.Duration{15 * time.Minute, 30 * time.Minute, 60 * time.Minute}, WAFMaxDailyRetries: 3,
-	})
+	// Cross Shanghai midnight while both dates are still the same in UTC.
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	var calls, alerts atomic.Int32
+	p := fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
+		calls.Add(1)
+		return provider.CheckInResult{}, aliyunBlock()
+	}}
+	r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{Now: clock, Sleeper: noSleep, Random: noRandom, OnAlert: func(context.Context, storage.Account, string) { alerts.Add(1) }})
 	defer r.Close()
-	plan := current
-	rc := &accountRunContext{account: storage.Account{ID: id, Timezone: "UTC"}, attemptedPlan: &plan}
-	challenge := provider.ChallengeRequest{Type: provider.ChallengeWAF, Metadata: map[string]string{"waf_marker": "aliyun_waf"}}
-	for i, want := range []time.Duration{15 * time.Minute, 30 * time.Minute, 60 * time.Minute} {
-		r.scheduleWAFRetry(rc, challenge)
-		account, err := store.GetAccount(context.Background(), id)
-		if err != nil || account.PlannedAt == nil || !account.PlannedAt.Equal(current.Add(want)) {
-			t.Fatalf("retry %d plan=%v err=%v", i+1, account.PlannedAt, err)
+	newScheduler := func() *Scheduler {
+		return NewScheduler(store, r, config.Default().Schedule, SchedulerOptions{Now: clock, Random: noRandom})
+	}
+	s := newScheduler()
+	setPlan(t, store, id, now)
+	for i, delay := range []time.Duration{15 * time.Minute, 30 * time.Minute, time.Hour} {
+		runSlot(t, s, id, JobWAFCooldown)
+		want := now.Add(delay)
+		checkPlan(t, store, id, want)
+		checkBudget(t, store, id, "2026-12-13", i+1)
+		if i == 1 {
+			s = newScheduler()
+			if err := s.initialize(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.RescheduleAll(ctx); err != nil {
+				t.Fatal(err)
+			}
 		}
+		// Jump straight to the first due tick on retry 1. An old pending
+		// completion must not advance this slot to the next day.
+		if i > 0 {
+			now = want.Add(-time.Second)
+			if err := s.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			checkPlan(t, store, id, want)
+		}
+		if calls.Load() != int32(i+1) || alerts.Load() != 0 {
+			t.Fatal("inline retry or premature alert")
+		}
+		now = want
 	}
-	r.scheduleWAFRetry(rc, challenge)
-	state, _, err := store.GetAccountRuntimeState(context.Background(), id)
-	if err != nil || state.WAFRetryCount != 3 {
-		t.Fatalf("daily budget exceeded: state=%+v err=%v", state, err)
+	runSlot(t, s, id, JobNeedsChallenge)
+	checkBudget(t, store, id, "2026-12-13", 3)
+	checkPlan(t, store, id, now)
+	if err := s.Tick(ctx); err != nil {
+		t.Fatal(err)
 	}
-	current = current.AddDate(0, 0, 1)
-	r.scheduleWAFRetry(rc, challenge)
-	state, _, err = store.GetAccountRuntimeState(context.Background(), id)
-	if err != nil || state.WAFRetryCount != 1 {
-		t.Fatalf("daily retry count did not reset: state=%+v err=%v", state, err)
+	checkPlan(t, store, id, time.Date(2026, 12, 14, 1, 15, 0, 0, time.UTC))
+	traces, err := store.ListChallengeTraces(ctx, id, time.Time{}, 10)
+	if err != nil || len(traces) != 1 || traces[0].Status != "manual_verification_required" || alerts.Load() != 1 || calls.Load() != 4 {
+		t.Fatalf("missing manual fallback: traces=%d calls=%d alerts=%d err=%v", len(traces), calls.Load(), alerts.Load(), err)
 	}
+	now = time.Date(2026, 12, 13, 16, 1, 0, 0, time.UTC)
+	setPlan(t, store, id, now)
+	runSlot(t, s, id, JobWAFCooldown)
+	checkBudget(t, store, id, "2026-12-14", 1)
+	checkPlan(t, store, id, now.Add(15*time.Minute))
 }
+
 func TestRunnerPersistsFailedStatusWhenJobContextExpires(t *testing.T) {
 	store := testEngineStore(t)
 	id := addTestAccount(t, store)

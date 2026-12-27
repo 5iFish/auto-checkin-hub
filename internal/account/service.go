@@ -728,14 +728,14 @@ func (s *Service) defaults(in Input) Input {
 }
 
 func (s *Service) ApplySchedule(ctx context.Context, schedule config.ScheduleConfig, applyToAllAccounts bool) error {
+	if err := s.store.SetSetting(ctx, "schedule", schedule); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	s.defaultSchedule = schedule
 	s.mu.Unlock()
 	if s.scheduler != nil {
 		s.scheduler.SetFallback(schedule)
-	}
-	if err := s.store.SetSetting(ctx, "schedule", schedule); err != nil {
-		return err
 	}
 	if !applyToAllAccounts {
 		return nil

@@ -156,16 +156,21 @@ func run(configPath string) error {
 	}
 	notifications := notify.New(store, nil)
 	runner := engine.NewRunner(store, registry, engine.RunnerOptions{
-		ChallengeSolver:    challengeSolver,
-		WAFRetryDelays:     scheduleRetryDurations(cfg.Schedule),
-		WAFMaxDailyRetries: config.NormalizeSchedule(cfg.Schedule).WAFMaxDailyRetries,
+		ChallengeSolver: challengeSolver,
 		OnBatchComplete: func(ctx context.Context, summary engine.BatchSummary) {
 			header := fmt.Sprintf("每日签到汇总：成功 %d，已签到 %d，失败 %d", summary.Succeeded, summary.Already, summary.Failed)
 			if summary.Unknown > 0 || summary.ChallengeRequired > 0 {
 				header = fmt.Sprintf("每日签到汇总：成功 %d，已签到 %d，待人工验证 %d，未确认 %d，失败 %d", summary.Succeeded, summary.Already, summary.ChallengeRequired, summary.Unknown, summary.Failed)
 			}
+			if summary.Cooling > 0 {
+				header += fmt.Sprintf("，等待补签 %d", summary.Cooling)
+			}
 			lines := []string{header}
 			for _, job := range summary.Jobs {
+				if job.Status == engine.JobWAFCooldown {
+					lines = append(lines, fmt.Sprintf("账号 #%d %s", job.AccountID, job.Message))
+					continue
+				}
 				if job.Status == engine.JobNeedsChallenge {
 					lines = append(lines, fmt.Sprintf("账号 #%d 待人工验证：请打开控制台点击「启动人工接管」完成验证", job.AccountID))
 					continue
@@ -279,17 +284,6 @@ func run(configPath string) error {
 	}
 }
 
-func scheduleRetryDurations(schedule config.ScheduleConfig) []time.Duration {
-	schedule = config.NormalizeSchedule(schedule)
-	out := make([]time.Duration, 0, len(schedule.WAFRetryDelaysMinutes))
-	for _, minutes := range schedule.WAFRetryDelaysMinutes {
-		if minutes > 0 {
-			out = append(out, time.Duration(minutes)*time.Minute)
-		}
-	}
-	return out
-}
-
 func cleanupDeprecatedAutoResidentSetting(ctx context.Context, store *storage.Store) {
 	if store == nil {
 		return
@@ -339,6 +333,10 @@ func resolveEffectiveSchedule(ctx context.Context, store *storage.Store, fallbac
 	}
 	if _, err := time.LoadLocation(saved.Timezone); err != nil {
 		return config.ScheduleConfig{}, fmt.Errorf("invalid saved schedule.timezone: %w", err)
+	}
+	saved = saved.WithLimitsFrom(fallback)
+	if err := config.NormalizeSchedule(saved).ValidateLimits(); err != nil {
+		return config.ScheduleConfig{}, fmt.Errorf("invalid saved schedule: %w", err)
 	}
 	return saved, nil
 }

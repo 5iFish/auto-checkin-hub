@@ -171,6 +171,12 @@ OAuth 只支持同一标签页授权流程；硬件密钥、新窗口、多步�
 
 > 说明：所有布尔/整数/时长环境变量统一严格校验，非法值将在启动阶段直接 fail-fast 报错；`ACH_BROWSER_CDP_URL` / `browser.cdp_url` 已废弃，配置非空值将 fail-fast 报错；`ACH_BROWSER_AGENT_BIN` / `ACH_AGENT_BROWSER_BIN` / `browser.agent_browser_bin` 及静态常驻账号配置（`ACH_BROWSER_PERSISTENT_ACCOUNT_IDS` / `browser.persistent_account_ids`）已废弃，启动时打印弃用日志并忽略，浏览器自动化统一使用原生 `go-rod` CDP，常驻仅由登录/验证阻塞自动原地提升。
 
+定时签到按归一化 `base_url` 和 `proxy_id` 分组，直连账号共用直连出口。同组排程默认至少间隔 15 分钟，服务重启、错过多个时段和自动补签时也按实际派发时间错峰。手动签到与「全部签到」仍由用户主动触发。
+
+定时签到在 HTTP 请求或浏览器签到预检中遇到明确的 `aliyun_waf` 标记时，状态显示为「冷却后补签」。默认依次等待 15、30、60 分钟，站点要求更长的 `Retry-After` 时遵守该时长。每天按账号时区最多预约 3 次，次数与补签时间一起持久化。冷却会跨日、次数已用完或需要人工交互时，保留人工接管入口。补签前本轮已成功的账号会跳过重复签到。
+
+通过 `/api/v1/settings` 保存排程时，未传的错峰和补签参数沿用现有值。`waf_retry_delays_minutes` 接受三个 1–1440 之间的整数，次数上限大于 3 时沿用最后一级时长。
+
 服务启动时、每次求解结束后以及每 24 小时均按配置的 `challenge_trace_retention_days` 与 `challenge_trace_max_rows` 清理过检审计记录及其加密截图。先删除超过保留天数的记录，再按时间保留所有账号合计最新的指定条数。
 
 排程优先级：环境变量与 `config.yaml` 仅作为首次启动的初始默认值；控制台保存后以 SQLite `settings["schedule"]` 为运行时唯一真源（重启自动沿用）。保存全局排程默认只更新全局默认排程与后续新建账号，仅在显式勾选「同时覆盖所有现有账号的排程」（`apply_to_all_accounts: true`）时才批量覆写已有账号排程。主密钥支持 32 字节原始值、64 位 hex 或 Base64；不要在已有数据库上更换，否则密文不可解密。

@@ -36,6 +36,7 @@ const (
 	JobUnknown          JobStatus = "unknown"
 	JobFailed           JobStatus = "failed"
 	JobNeedsChallenge   JobStatus = "challenge_required"
+	JobWAFCooldown      JobStatus = "waf_cooldown"
 )
 
 type Job struct {
@@ -65,6 +66,7 @@ type BatchSummary struct {
 	Succeeded         int       `json:"succeeded"`
 	Already           int       `json:"already_checked_in"`
 	Unknown           int       `json:"unknown,omitempty"`
+	Cooling           int       `json:"waf_cooldown,omitempty"`
 	ChallengeRequired int       `json:"challenge_required,omitempty"`
 	Failed            int       `json:"failed"`
 }
@@ -161,7 +163,7 @@ func NewRunner(store *storage.Store, registry *provider.Registry, options Runner
 	}
 	wafDelays := append([]time.Duration(nil), options.WAFRetryDelays...)
 	if len(wafDelays) == 0 {
-		wafDelays = []time.Duration{15 * time.Minute, 30 * time.Minute, 60 * time.Minute}
+		wafDelays = retryDurations(config.Default().Schedule)
 	}
 	maxWAF := options.WAFMaxDailyRetries
 	if maxWAF <= 0 {
@@ -401,6 +403,11 @@ func (r *Runner) execute(jobID string, account storage.Account, manual bool, cre
 		r.fail(jobID, account.ID, errors.New("unable to read encrypted credentials"), attemptedPlan)
 		return
 	}
+	// Reset stale budgets through the same snapshot as rotated credentials.
+	// Same-day successes must not grant another daily retry allowance.
+	if loc, err := time.LoadLocation(account.Timezone); err == nil && snapshot.Runtime.WAFRetryDate != "" && snapshot.Runtime.WAFRetryDate != r.now().In(loc).Format(time.DateOnly) {
+		snapshot.Runtime.WAFRetryDate, snapshot.Runtime.WAFRetryCount = "", 0
+	}
 	creds := provider.Credentials(snapshot.Values)
 	session := provider.Session{
 		Account: provider.SiteAccount{
@@ -499,7 +506,7 @@ type recoveryOutcome struct {
 	casConflict        bool
 	fatalErr           error
 	lastErr            error
-	lastChallenge      provider.ChallengeRequest
+	cooldown           bool
 }
 
 // runAccount dispatches explicitly by checkin_mode:
@@ -687,7 +694,6 @@ func runWithChallengeRecovery[T any](r *Runner, rc *accountRunContext, op func(c
 	var lastCategory string
 	var lastSolverErr error
 	var lastSolverCategory string
-	var lastChallenge provider.ChallengeRequest
 	lastSolverKey := ""
 	timeoutRetries := 0
 	solvedChallengeKey := ""
@@ -723,7 +729,6 @@ func runWithChallengeRecovery[T any](r *Runner, rc *accountRunContext, op func(c
 		}
 		if errors.Is(runErr, provider.ErrChallengeRequired) && errors.As(runErr, &challengeErr) {
 			challenge = challengeErr.ChallengeRequest()
-			lastChallenge = challenge
 			challenge.AccountID = rc.account.ID
 			if state := challenge.Metadata["state"]; state != "" {
 				if activeChallenge != nil && activeChallenge.Code != "" && attemptOAuthState != "" && state != attemptOAuthState {
@@ -754,6 +759,11 @@ func runWithChallengeRecovery[T any](r *Runner, rc *accountRunContext, op func(c
 		if errors.Is(runErr, provider.ErrChallengeRequired) {
 			if challengeErr == nil {
 				return zero, recoveryOutcome{manualVerification: true, errorCategory: lastCategory}
+			}
+			// A scheduled Aliyun block ends this attempt immediately. A challenge
+			// persisting after interaction always stays on the manual path.
+			if rc.attemptedPlan != nil && challenge.Type == provider.ChallengeWAF && challenge.Metadata["waf_marker"] == "aliyun_waf" {
+				return zero, recoveryOutcome{manualVerification: true, cooldown: activeChallenge == nil, challenge: challenge, errorCategory: "aliyun_waf", lastErr: runErr}
 			}
 			challengeKey := strings.Join([]string{string(challenge.Type), challenge.Metadata["action"], challenge.Metadata["provider"], challenge.Metadata["callback_url"]}, "|")
 			if lastSolverKey != "" && lastSolverKey != challengeKey {
@@ -823,7 +833,6 @@ func runWithChallengeRecovery[T any](r *Runner, rc *accountRunContext, op func(c
 				continue
 			}
 		} else {
-			lastChallenge = provider.ChallengeRequest{}
 			lastSolverErr, lastSolverCategory, lastSolverKey = nil, "", ""
 			log.Printf("checkin attempt_failed job=%s account=%d attempt=%d duration_ms=%d category=%s", rc.jobID, rc.account.ID, rc.attempts, time.Since(attemptStart).Milliseconds(), lastCategory)
 		}
@@ -853,7 +862,7 @@ func runWithChallengeRecovery[T any](r *Runner, rc *accountRunContext, op func(c
 			break
 		}
 	}
-	return zero, recoveryOutcome{lastErr: lastErr, errorCategory: lastCategory, challenge: lastChallenge}
+	return zero, recoveryOutcome{lastErr: lastErr, errorCategory: lastCategory}
 }
 
 func (r *Runner) handleRecoveryTerminal(rc *accountRunContext, outcome recoveryOutcome) bool {
@@ -866,80 +875,85 @@ func (r *Runner) handleRecoveryTerminal(rc *accountRunContext, outcome recoveryO
 		return true
 	}
 	if outcome.manualVerification {
-		// Aliyun's interstitial is a cooling signal, not a reason to immediately
-		// hammer the same egress. Keep the existing manual challenge record while
-		// moving only scheduled jobs to the persisted retry slot.
-		r.scheduleWAFRetry(rc, outcome.challenge)
+		if outcome.cooldown && r.scheduleWAFRetry(rc, outcome.lastErr) {
+			return true
+		}
 		r.finishManualVerification(rc.jobID, rc.account, rc.attemptedPlan, max(rc.attempts, 1), outcome.challenge, outcome.errorCategory, outcome.auditRecorded, rc.wallStart)
 		return true
 	}
 	if outcome.lastErr != nil {
-		if isAliyunWAF(outcome.challenge) {
-			r.scheduleWAFRetry(rc, outcome.challenge)
-		}
 		r.finishFailure(rc, outcome.lastErr, outcome.errorCategory)
 		return true
 	}
 	return false
 }
 
-func isAliyunWAF(challenge provider.ChallengeRequest) bool {
-	if challenge.Type != provider.ChallengeWAF {
-		return false
+func retryDurations(schedule config.ScheduleConfig) []time.Duration {
+	delays := make([]time.Duration, len(schedule.WAFRetryDelaysMinutes))
+	for i, minutes := range schedule.WAFRetryDelaysMinutes {
+		delays[i] = time.Duration(minutes) * time.Minute
 	}
-	marker := strings.ToLower(challenge.Metadata["waf_marker"] + " " + challenge.PageText)
-	return strings.Contains(marker, "aliyun_waf") || strings.Contains(marker, "aliyuncaptcha") || strings.Contains(marker, "acw"+"_sc__v2")
+	return delays
 }
 
-func (r *Runner) scheduleWAFRetry(rc *accountRunContext, challenge provider.ChallengeRequest) {
-	if rc == nil || rc.attemptedPlan == nil || !isAliyunWAF(challenge) || r.store == nil {
-		return
-	}
+func (r *Runner) setRetryPolicy(schedule config.ScheduleConfig) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.wafRetryDelays = retryDurations(schedule)
+	r.wafMaxDailyRetries = schedule.WAFMaxDailyRetries
+}
+
+func (r *Runner) scheduleWAFRetry(rc *accountRunContext, cause error) bool {
 	loc, err := time.LoadLocation(rc.account.Timezone)
 	if err != nil {
-		loc = time.UTC
+		return false
 	}
 	now := r.now().UTC()
-	date := now.In(loc).Format("2006-01-02")
+	date := now.In(loc).Format(time.DateOnly)
 	count := 0
-	err = r.store.UpdateAccountRuntimeState(context.Background(), rc.account.ID, func(state *storage.AccountRuntimeState) {
-		if state.WAFRetryDate != date {
-			state.WAFRetryDate, state.WAFRetryCount = date, 0
-		}
-		count = state.WAFRetryCount
-		if count < r.wafMaxDailyRetries {
-			state.WAFRetryCount++
-			count = state.WAFRetryCount
-		}
+	if rc.snapshot.Runtime.WAFRetryDate == date {
+		count = rc.snapshot.Runtime.WAFRetryCount
+	}
+	r.mu.Lock()
+	delays, limit := r.wafRetryDelays, r.wafMaxDailyRetries
+	r.mu.Unlock()
+	if count < 0 || count >= limit || len(delays) == 0 || rc.startedAt.In(loc).Format(time.DateOnly) != date {
+		return false
+	}
+	delay := delays[min(count, len(delays)-1)]
+	var hint interface{ RetryAfterDuration() time.Duration }
+	if errors.As(cause, &hint) {
+		delay = max(delay, hint.RetryAfterDuration())
+	}
+	planned := now.Add(delay)
+	if delay <= 0 || planned.In(loc).Format(time.DateOnly) != date {
+		return false
+	}
+	message := fmt.Sprintf("阿里云 WAF 拦截，预计 %s 后自动补签（%d/%d）", planned.In(loc).Format("15:04 MST"), count+1, limit)
+	ctx, cancel := r.terminalContext()
+	defer cancel()
+	err = r.store.SaveCheckInRecord(ctx, rc.account.ID, storage.CheckInRecord{
+		StartedAt: &rc.startedAt, AttemptedPlanAt: rc.attemptedPlan, CheckedInAt: now,
+		Status: string(JobWAFCooldown), Outcome: string(provider.CheckInOutcomeUnknown),
+		EvidenceLevel: string(provider.EvidenceNone), Message: message,
+		WAFRetry: &storage.WAFRetry{Date: date, Number: count + 1, PlannedAt: planned},
 	})
-	if err != nil || count <= 0 || count > r.wafMaxDailyRetries {
-		return
+	if err != nil {
+		log.Printf("checkin job=%s account=%d persist WAF retry failed: %v", rc.jobID, rc.account.ID, err)
+		return false
 	}
-	if count > len(r.wafRetryDelays) {
-		count = len(r.wafRetryDelays)
-	}
-	if count == 0 {
-		return
-	}
-	_ = r.store.SetAccountPlannedAt(context.Background(), rc.account.ID, now.Add(r.wafRetryDelays[count-1]))
-}
-
-func (r *Runner) resetWAFRetries(accountID int64) {
-	if r.store == nil {
-		return
-	}
-	_ = r.store.UpdateAccountRuntimeState(context.Background(), accountID, func(state *storage.AccountRuntimeState) {
-		state.WAFRetryDate, state.WAFRetryCount = "", 0
+	r.updateJob(rc.jobID, func(j *Job) {
+		j.Outcome = provider.CheckInOutcomeUnknown
+		j.EvidenceLevel = provider.EvidenceNone
 	})
+	r.finish(rc.jobID, JobWAFCooldown, message, "")
+	return true
 }
 
 func (r *Runner) finishCheckInResult(rc *accountRunContext, result provider.CheckInResult) {
 	result.Message = redactMessage(result.Message, rc.session.Credentials, &rc.snapshot.Runtime)
 	result.EvidenceSummary = redactMessage(result.EvidenceSummary, rc.session.Credentials, &rc.snapshot.Runtime)
 	outcome := resolveCheckInOutcome(result)
-	if outcome == provider.CheckInOutcomeSucceeded || outcome == provider.CheckInOutcomeAlreadyCheckedIn {
-		r.resetWAFRetries(rc.account.ID)
-	}
 	already := outcome == provider.CheckInOutcomeAlreadyCheckedIn
 	status, jobStatus := "failed", JobFailed
 	switch outcome {
@@ -1210,6 +1224,8 @@ func (r *Runner) finish(id string, status JobStatus, message, errText string) {
 				batch.summary.Already++
 			} else if finished.Status == JobSucceeded {
 				batch.summary.Succeeded++
+			} else if finished.Status == JobWAFCooldown {
+				batch.summary.Cooling++
 			} else if finished.Status == JobUnknown {
 				batch.summary.Unknown++
 			} else {

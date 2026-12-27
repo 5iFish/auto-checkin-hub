@@ -289,7 +289,7 @@ func TestExampleConfigDefaults(t *testing.T) {
 	if !cfg.Browser.Stealth || cfg.Browser.Headful || cfg.Browser.ResidentIdleTTL != DefaultResidentIdleTTL || cfg.Solver != Default().Solver || cfg.Evidence != (EvidenceConfig{ChallengeTraceRetentionDays: 7, ChallengeTraceMaxRows: 300}) {
 		t.Fatal("example does not match runtime defaults")
 	}
-	if cfg.Schedule.MinSpacingMinutes != 15 || cfg.Schedule.WAFMaxDailyRetries != 3 || len(cfg.Schedule.WAFRetryDelaysMinutes) != 3 {
+	if cfg.Schedule.MinSpacingMinutes != 15 || cfg.Schedule.WAFMaxDailyRetries != 3 || cfg.Schedule.WAFRetryDelaysMinutes != [3]int{15, 30, 60} {
 		t.Fatalf("example schedule spacing/WAF defaults missing: %+v", cfg.Schedule)
 	}
 }
@@ -304,7 +304,7 @@ func TestScheduleSpacingAndWAFRetryConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Schedule.MinSpacingMinutes != DefaultScheduleMinSpacingMinutes || cfg.Schedule.WAFMaxDailyRetries != DefaultWAFMaxDailyRetries || len(cfg.Schedule.WAFRetryDelaysMinutes) != 3 {
+	if cfg.Schedule.MinSpacingMinutes != DefaultScheduleMinSpacingMinutes || cfg.Schedule.WAFMaxDailyRetries != DefaultWAFMaxDailyRetries || cfg.Schedule.WAFRetryDelaysMinutes != [3]int{15, 30, 60} {
 		t.Fatalf("legacy schedule config lost defaults: %+v", cfg.Schedule)
 	}
 
@@ -322,7 +322,7 @@ func TestScheduleSpacingAndWAFRetryConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Schedule.MinSpacingMinutes != 30 || cfg.Schedule.WAFMaxDailyRetries != 2 || len(cfg.Schedule.WAFRetryDelaysMinutes) != 3 || cfg.Schedule.WAFRetryDelaysMinutes[1] != 25 {
+	if cfg.Schedule.MinSpacingMinutes != 30 || cfg.Schedule.WAFMaxDailyRetries != 2 || cfg.Schedule.WAFRetryDelaysMinutes != [3]int{10, 25, 30} {
 		t.Fatalf("schedule spacing/WAF overrides not applied: %+v", cfg.Schedule)
 	}
 
