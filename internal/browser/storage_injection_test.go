@@ -393,7 +393,7 @@ func TestPersistentStorageInjectionRearmsWithUpdatedToken(t *testing.T) {
 	}
 }
 
-func TestRodSharedPoolStorageInjectionIsolatesAccounts(t *testing.T) {
+func TestRodSerialStorageInjectionIsolatesAccounts(t *testing.T) {
 	bin, found := launcher.LookPath()
 	if !found {
 		t.Skip("没有系统 Chrome/Chromium/Edge")
@@ -407,27 +407,27 @@ func TestRodSharedPoolStorageInjectionIsolatesAccounts(t *testing.T) {
 	defer cancel()
 	manager := NewManager(Config{DataDir: t.TempDir(), Binary: bin, Stealth: true})
 	defer manager.Close()
-	open := func(accountID int64, token string) Session {
-		session, err := manager.Open(ctx, OpenOptions{
+	options := func(accountID int64, token string) OpenOptions {
+		return OpenOptions{
 			AccountID:          accountID,
 			ProfileKey:         fmt.Sprintf("account:%d", accountID),
 			AllowedOrigins:     []string{site.URL},
 			LocalStorageOrigin: site.URL,
 			LocalStorage:       []StorageValue{{Key: "auth_token", Value: token}},
-		})
-		if err != nil {
-			t.Fatal(err)
 		}
-		return session
 	}
-	first := open(81, "token-for-81")
-	defer first.Close()
-	second := open(82, "token-for-82")
-	defer second.Close()
+	first, err := manager.Open(ctx, options(81, "token-for-81"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := first.Navigate(ctx, site.URL); err != nil {
 		t.Fatal(err)
 	}
-	if err := second.Navigate(ctx, site.URL); err != nil {
+	// Production permits a single live browser, including normal sessions.
+	if concurrent, err := manager.Open(ctx, options(82, "token-for-82")); err == nil {
+		concurrent.Close()
+		t.Fatal("a second browser opened while the first account was active")
+	} else if !strings.Contains(err.Error(), "当前浏览器会话正在使用") {
 		t.Fatal(err)
 	}
 	readToken := func(session Session) string {
@@ -442,6 +442,17 @@ func TestRodSharedPoolStorageInjectionIsolatesAccounts(t *testing.T) {
 	}
 	if got := readToken(first); got != "token-for-81" {
 		t.Fatalf("first account token = %q", got)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := manager.Open(ctx, options(82, "token-for-82"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if err := second.Navigate(ctx, site.URL); err != nil {
+		t.Fatal(err)
 	}
 	if got := readToken(second); got != "token-for-82" {
 		t.Fatalf("second account token leaked across contexts: %q", got)
