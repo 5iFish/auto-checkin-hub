@@ -156,7 +156,9 @@ func run(configPath string) error {
 	}
 	notifications := notify.New(store, nil)
 	runner := engine.NewRunner(store, registry, engine.RunnerOptions{
-		ChallengeSolver: challengeSolver,
+		ChallengeSolver:    challengeSolver,
+		WAFRetryDelays:     scheduleRetryDurations(cfg.Schedule),
+		WAFMaxDailyRetries: config.NormalizeSchedule(cfg.Schedule).WAFMaxDailyRetries,
 		OnBatchComplete: func(ctx context.Context, summary engine.BatchSummary) {
 			header := fmt.Sprintf("每日签到汇总：成功 %d，已签到 %d，失败 %d", summary.Succeeded, summary.Already, summary.Failed)
 			if summary.Unknown > 0 || summary.ChallengeRequired > 0 {
@@ -275,6 +277,17 @@ func run(configPath string) error {
 		log.Printf("HTTP server stopped gracefully")
 		return nil
 	}
+}
+
+func scheduleRetryDurations(schedule config.ScheduleConfig) []time.Duration {
+	schedule = config.NormalizeSchedule(schedule)
+	out := make([]time.Duration, 0, len(schedule.WAFRetryDelaysMinutes))
+	for _, minutes := range schedule.WAFRetryDelaysMinutes {
+		if minutes > 0 {
+			out = append(out, time.Duration(minutes)*time.Minute)
+		}
+	}
+	return out
 }
 
 func cleanupDeprecatedAutoResidentSetting(ctx context.Context, store *storage.Store) {

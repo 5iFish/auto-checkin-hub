@@ -125,7 +125,11 @@ func (c *Client) request(ctx context.Context, base, method, path, token, cookie 
 			"/api/v1/subscriptions/active", "/api/v1/subscriptions/summary":
 			target = siteLoginURL(normalized)
 		}
-		return nil, res, newChallenge(target, kind, res, "Site verification required")
+		challenge := newChallenge(target, kind, res, "Site verification required")
+		if marker := common.FirstWAFMarker(raw); marker != "" {
+			challenge.Challenge.Metadata = map[string]string{"waf_marker": marker}
+		}
+		return nil, res, challenge
 	}
 	var env map[string]json.RawMessage
 	envErr := json.Unmarshal(raw, &env)

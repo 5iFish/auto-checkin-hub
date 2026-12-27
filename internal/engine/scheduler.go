@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"net/url"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,14 +20,15 @@ type SchedulerOptions struct {
 	Interval time.Duration
 }
 type Scheduler struct {
-	store    *storage.Store
-	runner   *Runner
-	mu       sync.RWMutex
-	fallback config.ScheduleConfig
-	now      func() time.Time
-	random   func(time.Duration, time.Duration) time.Duration
-	interval time.Duration
-	pending  map[int64]string
+	store      *storage.Store
+	runner     *Runner
+	mu         sync.RWMutex
+	fallback   config.ScheduleConfig
+	now        func() time.Time
+	random     func(time.Duration, time.Duration) time.Duration
+	interval   time.Duration
+	pending    map[int64]string
+	minSpacing time.Duration
 }
 
 func NewScheduler(store *storage.Store, runner *Runner, fallback config.ScheduleConfig, options SchedulerOptions) *Scheduler {
@@ -45,11 +49,13 @@ func NewScheduler(store *storage.Store, runner *Runner, fallback config.Schedule
 	if interval <= 0 {
 		interval = 15 * time.Second
 	}
-	return &Scheduler{store: store, runner: runner, fallback: fallback, now: now, random: random, interval: interval, pending: make(map[int64]string)}
+	fallback = config.NormalizeSchedule(fallback)
+	return &Scheduler{store: store, runner: runner, fallback: fallback, now: now, random: random, interval: interval, pending: make(map[int64]string), minSpacing: time.Duration(fallback.MinSpacingMinutes) * time.Minute}
 }
 func (s *Scheduler) SetFallback(value config.ScheduleConfig) {
 	s.mu.Lock()
-	s.fallback = value
+	s.fallback = config.NormalizeSchedule(value)
+	s.minSpacing = time.Duration(s.fallback.MinSpacingMinutes) * time.Minute
 	s.mu.Unlock()
 }
 func (s *Scheduler) Run(ctx context.Context) error {
@@ -111,9 +117,69 @@ func (s *Scheduler) initialize(ctx context.Context) error {
 			}
 		}
 	}
+	return s.enforceSpacing(ctx)
+}
+
+// siteProxyKey uses a normalized base URL and proxy binding as the shared
+// egress identity for anti-burst scheduling.
+func siteProxyKey(account storage.Account) string {
+	raw := strings.TrimSpace(account.BaseURL)
+	if parsed, err := url.Parse(raw); err == nil && parsed.Host != "" {
+		parsed.Scheme = strings.ToLower(parsed.Scheme)
+		parsed.Host = strings.ToLower(parsed.Host)
+		parsed.Path = strings.TrimRight(parsed.Path, "/")
+		parsed.RawPath = strings.TrimRight(parsed.RawPath, "/")
+		parsed.RawQuery, parsed.Fragment, parsed.User = "", "", nil
+		raw = parsed.String()
+	}
+	return raw + "#proxy:" + fmt.Sprint(account.ProxyID)
+}
+
+func (s *Scheduler) enforceSpacing(ctx context.Context) error {
+	if s.store == nil || s.minSpacing <= 0 {
+		return nil
+	}
+	accounts, err := s.store.ListAccounts(ctx)
+	if err != nil {
+		return err
+	}
+	sort.SliceStable(accounts, func(i, j int) bool {
+		if accounts[i].PlannedAt == nil {
+			return false
+		}
+		if accounts[j].PlannedAt == nil {
+			return true
+		}
+		if accounts[i].PlannedAt.Equal(*accounts[j].PlannedAt) {
+			return accounts[i].ID < accounts[j].ID
+		}
+		return accounts[i].PlannedAt.Before(*accounts[j].PlannedAt)
+	})
+	last := make(map[string]time.Time)
+	for _, account := range accounts {
+		if !account.Enabled || account.PlannedAt == nil {
+			continue
+		}
+		key := siteProxyKey(account)
+		planned := *account.PlannedAt
+		if prev, ok := last[key]; ok {
+			minimum := prev.Add(s.minSpacing)
+			if planned.Before(minimum) {
+				planned = minimum
+				if err := s.store.SetAccountPlannedAt(ctx, account.ID, planned); err != nil {
+					return err
+				}
+			}
+		}
+		last[key] = planned
+	}
 	return nil
 }
+
 func (s *Scheduler) Tick(ctx context.Context) error {
+	if err := s.enforceSpacing(ctx); err != nil {
+		return err
+	}
 	now := s.now().UTC()
 	due, err := s.store.DueAccounts(ctx, now)
 	if err != nil {
@@ -134,6 +200,13 @@ func (s *Scheduler) Tick(ctx context.Context) error {
 			}
 			s.mu.Unlock()
 			if completed {
+				// Runner may have persisted a WAF cooling retry plan while this
+				// completion was in flight; never overwrite that plan with the
+				// normal next-daily slot.
+				current, getErr := s.store.GetAccount(ctx, account.ID)
+				if getErr == nil && account.PlannedAt != nil && current.PlannedAt != nil && !current.PlannedAt.Equal(*account.PlannedAt) {
+					continue
+				}
 				planned, planErr := s.nextFor(account, now)
 				if planErr != nil {
 					return planErr
@@ -177,7 +250,7 @@ func (s *Scheduler) RescheduleAll(ctx context.Context) error {
 			return e
 		}
 	}
-	return nil
+	return s.enforceSpacing(ctx)
 }
 func (s *Scheduler) Plan(account storage.Account, now time.Time) (time.Time, error) {
 	return s.nextFor(account, now)

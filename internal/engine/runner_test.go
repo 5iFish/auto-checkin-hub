@@ -13,6 +13,36 @@ import (
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
 )
 
+func TestRunnerAliyunWAFRetryBudgetResetsByAccountDay(t *testing.T) {
+	store := testEngineStore(t)
+	id := addTestAccount(t, store)
+	current := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	r := NewRunner(store, provider.NewRegistry(fakeProvider{}), RunnerOptions{
+		Now: func() time.Time { return current }, WAFRetryDelays: []time.Duration{15 * time.Minute, 30 * time.Minute, 60 * time.Minute}, WAFMaxDailyRetries: 3,
+	})
+	defer r.Close()
+	plan := current
+	rc := &accountRunContext{account: storage.Account{ID: id, Timezone: "UTC"}, attemptedPlan: &plan}
+	challenge := provider.ChallengeRequest{Type: provider.ChallengeWAF, Metadata: map[string]string{"waf_marker": "aliyun_waf"}}
+	for i, want := range []time.Duration{15 * time.Minute, 30 * time.Minute, 60 * time.Minute} {
+		r.scheduleWAFRetry(rc, challenge)
+		account, err := store.GetAccount(context.Background(), id)
+		if err != nil || account.PlannedAt == nil || !account.PlannedAt.Equal(current.Add(want)) {
+			t.Fatalf("retry %d plan=%v err=%v", i+1, account.PlannedAt, err)
+		}
+	}
+	r.scheduleWAFRetry(rc, challenge)
+	state, _, err := store.GetAccountRuntimeState(context.Background(), id)
+	if err != nil || state.WAFRetryCount != 3 {
+		t.Fatalf("daily budget exceeded: state=%+v err=%v", state, err)
+	}
+	current = current.AddDate(0, 0, 1)
+	r.scheduleWAFRetry(rc, challenge)
+	state, _, err = store.GetAccountRuntimeState(context.Background(), id)
+	if err != nil || state.WAFRetryCount != 1 {
+		t.Fatalf("daily retry count did not reset: state=%+v err=%v", state, err)
+	}
+}
 func TestRunnerPersistsFailedStatusWhenJobContextExpires(t *testing.T) {
 	store := testEngineStore(t)
 	id := addTestAccount(t, store)

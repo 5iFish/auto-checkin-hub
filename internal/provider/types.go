@@ -164,6 +164,10 @@ type AccountRuntimeState struct {
 	LastCheckInDate string            `json:"last_checkin_date,omitempty"`
 	LastCheckInPath string            `json:"last_checkin_path,omitempty"`
 	ChallengeOrigin string            `json:"challenge_origin,omitempty"`
+	// WAF retry state is persisted so restarts cannot reset or duplicate the
+	// per-account daily cooling budget. Date is interpreted in account timezone.
+	WAFRetryDate  string `json:"waf_retry_date,omitempty"`
+	WAFRetryCount int    `json:"waf_retry_count,omitempty"`
 }
 
 // Clone returns a deep copy of the runtime state.

@@ -164,7 +164,7 @@ func (c *Client) request(ctx context.Context, base, method, path, token string, 
 				marker = "unknown"
 			}
 			log.Printf("newapi challenge_detected method=%s path=%s status=%d content_type=%s marker=%s", method, path, res.StatusCode, res.Header.Get("Content-Type"), marker)
-			return nil, res, challengeError(base, "waf", res, path)
+			return nil, res, challengeErrorWithMarker(base, "waf", res, path, marker)
 		}
 		return nil, res, errors.New("unsupported NewAPI response")
 	}
@@ -176,6 +176,9 @@ func (c *Client) request(ctx context.Context, base, method, path, token string, 
 				kind = "turnstile"
 			}
 			log.Printf("newapi challenge_detected method=%s path=%s status=%d content_type=%s kind=%s envelope=true", method, path, res.StatusCode, res.Header.Get("Content-Type"), kind)
+			if strings.Contains(text, "aliyun_waf") || strings.Contains(text, "aliyuncaptcha") || strings.Contains(text, "acw_sc__v2") {
+				return nil, res, challengeErrorWithMarker(base, kind, res, path, "aliyun_waf")
+			}
 			return nil, res, challengeError(base, kind, res, path)
 		}
 		return nil, res, apiError(res, &env)
@@ -281,6 +284,15 @@ func challengeError(base, kind string, res *http.Response, path string) error {
 	}
 	retry := retryAfter(res)
 	return &ChallengeError{Challenge: provider.ChallengeRequest{Site: provider.SiteNewAPI, Type: challengeType, URL: challengeURL(base, path), ExpiresAt: time.Now().Add(10 * time.Minute)}, RetryAfter: retry}
+}
+
+func challengeErrorWithMarker(base, kind string, res *http.Response, path, marker string) error {
+	err := challengeError(base, kind, res, path)
+	var challenge *ChallengeError
+	if errors.As(err, &challenge) && marker != "" {
+		challenge.Challenge.Metadata = map[string]string{"waf_marker": marker}
+	}
+	return err
 }
 
 func apiError(res *http.Response, env *envelope) error {

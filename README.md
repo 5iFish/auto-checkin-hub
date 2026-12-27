@@ -158,6 +158,9 @@ OAuth 只支持同一标签页授权流程；硬件密钥、新窗口、多步�
 | `schedule.checkin_at` | `ACH_SCHEDULE_CHECKIN_AT` | `09:00` |
 | `schedule.jitter_minutes` | `ACH_SCHEDULE_JITTER_MINUTES` | `10` |
 | `schedule.timezone` | `ACH_SCHEDULE_TIMEZONE` | `Asia/Shanghai` |
+| `schedule.min_spacing_minutes` | `ACH_SCHEDULE_MIN_SPACING_MINUTES` | `15`（同站点+同代理出口最小错峰间隔） |
+| `schedule.waf_retry_delays_minutes` | — | `[15,30,60]`（Aliyun WAF 冷却阶梯） |
+| `schedule.waf_max_daily_retries` | `ACH_SCHEDULE_WAF_MAX_DAILY_RETRIES` | `3`（账号时区当日上限） |
 | `browser.bin` | `ACH_BROWSER_BIN` | 自动探测本机浏览器（原生 go-rod CDP 单引擎） |
 | `browser.headful` / `browser.stealth` | `ACH_BROWSER_HEADFUL` / `ACH_BROWSER_STEALTH` | `false` / `true` |
 | `solver.timeout` / `solver.vlm_timeout` | `ACH_SOLVER_TIMEOUT` / `ACH_SOLVER_VLM_TIMEOUT`（兼容旧名 `ACH_VLM_TIMEOUT`） | `5m` / `90s`，环境变量也支持整数秒 |

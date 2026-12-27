@@ -12,6 +12,33 @@ import (
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
 )
 
+func TestSchedulerStaggersSameSiteAndProxy(t *testing.T) {
+	store := testEngineStore(t)
+	ctx := context.Background()
+	for _, name := range []string{"one", "two"} {
+		if _, err := store.CreateAccountWithOptions(ctx, storage.AccountInput{
+			Name: name, SiteType: "newapi", BaseURL: "https://same.example/", Enabled: true,
+			AuthMode: "token", CheckInMode: "api", CheckInAt: "09:00", Timezone: "UTC",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	scheduler := NewScheduler(store, nil, config.ScheduleConfig{CheckInAt: "09:00", Timezone: "UTC", MinSpacingMinutes: 15}, SchedulerOptions{Now: func() time.Time { return now }, Random: noRandom})
+	if err := scheduler.initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	accounts, err := store.ListAccounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(accounts) != 2 || accounts[0].PlannedAt == nil || accounts[1].PlannedAt == nil {
+		t.Fatalf("missing plans: %+v", accounts)
+	}
+	if accounts[1].PlannedAt.Sub(*accounts[0].PlannedAt) < 15*time.Minute {
+		t.Fatalf("same egress plans are not staggered: %v and %v", accounts[0].PlannedAt, accounts[1].PlannedAt)
+	}
+}
 func TestSchedulerStartupCatchupAndDailyDispatch(t *testing.T) {
 	store := testEngineStore(t)
 	id := addTestAccount(t, store)

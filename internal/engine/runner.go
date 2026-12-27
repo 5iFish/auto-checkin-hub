@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
 )
@@ -70,13 +71,15 @@ type BatchSummary struct {
 
 type Sleeper func(context.Context, time.Duration) error
 type RunnerOptions struct {
-	ChallengeSolver provider.ChallengeSolver
-	Sleeper         Sleeper
-	Random          func(min, max time.Duration) time.Duration
-	Now             func() time.Time
-	OnBatchComplete func(context.Context, BatchSummary)
-	OnAlert         func(context.Context, storage.Account, string)
-	JobTimeout      time.Duration
+	ChallengeSolver    provider.ChallengeSolver
+	Sleeper            Sleeper
+	Random             func(min, max time.Duration) time.Duration
+	Now                func() time.Time
+	OnBatchComplete    func(context.Context, BatchSummary)
+	OnAlert            func(context.Context, storage.Account, string)
+	JobTimeout         time.Duration
+	WAFRetryDelays     []time.Duration
+	WAFMaxDailyRetries int
 }
 
 type batchState struct {
@@ -85,24 +88,26 @@ type batchState struct {
 }
 
 type Runner struct {
-	store           *storage.Store
-	registry        *provider.Registry
-	solver          provider.ChallengeSolver
-	sleep           Sleeper
-	random          func(time.Duration, time.Duration) time.Duration
-	now             func() time.Time
-	onBatchComplete func(context.Context, BatchSummary)
-	onAlert         func(context.Context, storage.Account, string)
-	jobTimeout      time.Duration
-	mu              sync.Mutex
-	jobs            map[string]*Job
-	active          map[int64]string
-	batches         map[string]*batchState
-	lastStart       time.Time
-	life            context.Context
-	cancel          context.CancelFunc
-	workers         sync.WaitGroup
-	closed          bool
+	store              *storage.Store
+	registry           *provider.Registry
+	solver             provider.ChallengeSolver
+	sleep              Sleeper
+	random             func(time.Duration, time.Duration) time.Duration
+	now                func() time.Time
+	onBatchComplete    func(context.Context, BatchSummary)
+	onAlert            func(context.Context, storage.Account, string)
+	jobTimeout         time.Duration
+	wafRetryDelays     []time.Duration
+	wafMaxDailyRetries int
+	mu                 sync.Mutex
+	jobs               map[string]*Job
+	active             map[int64]string
+	batches            map[string]*batchState
+	lastStart          time.Time
+	life               context.Context
+	cancel             context.CancelFunc
+	workers            sync.WaitGroup
+	closed             bool
 }
 
 const manualVerificationMessage = "网站交互验证待人工处理，签到结果尚未确认"
@@ -154,8 +159,16 @@ func NewRunner(store *storage.Store, registry *provider.Registry, options Runner
 	if jobTimeout <= 0 {
 		jobTimeout = defaultJobTimeout
 	}
+	wafDelays := append([]time.Duration(nil), options.WAFRetryDelays...)
+	if len(wafDelays) == 0 {
+		wafDelays = []time.Duration{15 * time.Minute, 30 * time.Minute, 60 * time.Minute}
+	}
+	maxWAF := options.WAFMaxDailyRetries
+	if maxWAF <= 0 {
+		maxWAF = config.DefaultWAFMaxDailyRetries
+	}
 	life, cancel := context.WithCancel(context.Background())
-	r := &Runner{store: store, registry: registry, solver: options.ChallengeSolver, sleep: sleep, random: random, now: nowFn, onBatchComplete: options.OnBatchComplete, onAlert: options.OnAlert, jobTimeout: jobTimeout, jobs: map[string]*Job{}, active: map[int64]string{}, batches: map[string]*batchState{}, life: life, cancel: cancel}
+	r := &Runner{store: store, registry: registry, solver: options.ChallengeSolver, sleep: sleep, random: random, now: nowFn, onBatchComplete: options.OnBatchComplete, onAlert: options.OnAlert, jobTimeout: jobTimeout, wafRetryDelays: wafDelays, wafMaxDailyRetries: maxWAF, jobs: map[string]*Job{}, active: map[int64]string{}, batches: map[string]*batchState{}, life: life, cancel: cancel}
 	if store != nil {
 		recoverCtx, recoverCancel := context.WithTimeout(context.Background(), terminalPersistenceTimeout)
 		recovered, err := store.RecoverRunningAccounts(recoverCtx, staleRunningRecoveryReason)
@@ -486,6 +499,7 @@ type recoveryOutcome struct {
 	casConflict        bool
 	fatalErr           error
 	lastErr            error
+	lastChallenge      provider.ChallengeRequest
 }
 
 // runAccount dispatches explicitly by checkin_mode:
@@ -673,6 +687,7 @@ func runWithChallengeRecovery[T any](r *Runner, rc *accountRunContext, op func(c
 	var lastCategory string
 	var lastSolverErr error
 	var lastSolverCategory string
+	var lastChallenge provider.ChallengeRequest
 	lastSolverKey := ""
 	timeoutRetries := 0
 	solvedChallengeKey := ""
@@ -708,6 +723,7 @@ func runWithChallengeRecovery[T any](r *Runner, rc *accountRunContext, op func(c
 		}
 		if errors.Is(runErr, provider.ErrChallengeRequired) && errors.As(runErr, &challengeErr) {
 			challenge = challengeErr.ChallengeRequest()
+			lastChallenge = challenge
 			challenge.AccountID = rc.account.ID
 			if state := challenge.Metadata["state"]; state != "" {
 				if activeChallenge != nil && activeChallenge.Code != "" && attemptOAuthState != "" && state != attemptOAuthState {
@@ -807,6 +823,7 @@ func runWithChallengeRecovery[T any](r *Runner, rc *accountRunContext, op func(c
 				continue
 			}
 		} else {
+			lastChallenge = provider.ChallengeRequest{}
 			lastSolverErr, lastSolverCategory, lastSolverKey = nil, "", ""
 			log.Printf("checkin attempt_failed job=%s account=%d attempt=%d duration_ms=%d category=%s", rc.jobID, rc.account.ID, rc.attempts, time.Since(attemptStart).Milliseconds(), lastCategory)
 		}
@@ -836,7 +853,7 @@ func runWithChallengeRecovery[T any](r *Runner, rc *accountRunContext, op func(c
 			break
 		}
 	}
-	return zero, recoveryOutcome{lastErr: lastErr, errorCategory: lastCategory}
+	return zero, recoveryOutcome{lastErr: lastErr, errorCategory: lastCategory, challenge: lastChallenge}
 }
 
 func (r *Runner) handleRecoveryTerminal(rc *accountRunContext, outcome recoveryOutcome) bool {
@@ -849,20 +866,80 @@ func (r *Runner) handleRecoveryTerminal(rc *accountRunContext, outcome recoveryO
 		return true
 	}
 	if outcome.manualVerification {
+		// Aliyun's interstitial is a cooling signal, not a reason to immediately
+		// hammer the same egress. Keep the existing manual challenge record while
+		// moving only scheduled jobs to the persisted retry slot.
+		r.scheduleWAFRetry(rc, outcome.challenge)
 		r.finishManualVerification(rc.jobID, rc.account, rc.attemptedPlan, max(rc.attempts, 1), outcome.challenge, outcome.errorCategory, outcome.auditRecorded, rc.wallStart)
 		return true
 	}
 	if outcome.lastErr != nil {
+		if isAliyunWAF(outcome.challenge) {
+			r.scheduleWAFRetry(rc, outcome.challenge)
+		}
 		r.finishFailure(rc, outcome.lastErr, outcome.errorCategory)
 		return true
 	}
 	return false
 }
 
+func isAliyunWAF(challenge provider.ChallengeRequest) bool {
+	if challenge.Type != provider.ChallengeWAF {
+		return false
+	}
+	marker := strings.ToLower(challenge.Metadata["waf_marker"] + " " + challenge.PageText)
+	return strings.Contains(marker, "aliyun_waf") || strings.Contains(marker, "aliyuncaptcha") || strings.Contains(marker, "acw"+"_sc__v2")
+}
+
+func (r *Runner) scheduleWAFRetry(rc *accountRunContext, challenge provider.ChallengeRequest) {
+	if rc == nil || rc.attemptedPlan == nil || !isAliyunWAF(challenge) || r.store == nil {
+		return
+	}
+	loc, err := time.LoadLocation(rc.account.Timezone)
+	if err != nil {
+		loc = time.UTC
+	}
+	now := r.now().UTC()
+	date := now.In(loc).Format("2006-01-02")
+	count := 0
+	err = r.store.UpdateAccountRuntimeState(context.Background(), rc.account.ID, func(state *storage.AccountRuntimeState) {
+		if state.WAFRetryDate != date {
+			state.WAFRetryDate, state.WAFRetryCount = date, 0
+		}
+		count = state.WAFRetryCount
+		if count < r.wafMaxDailyRetries {
+			state.WAFRetryCount++
+			count = state.WAFRetryCount
+		}
+	})
+	if err != nil || count <= 0 || count > r.wafMaxDailyRetries {
+		return
+	}
+	if count > len(r.wafRetryDelays) {
+		count = len(r.wafRetryDelays)
+	}
+	if count == 0 {
+		return
+	}
+	_ = r.store.SetAccountPlannedAt(context.Background(), rc.account.ID, now.Add(r.wafRetryDelays[count-1]))
+}
+
+func (r *Runner) resetWAFRetries(accountID int64) {
+	if r.store == nil {
+		return
+	}
+	_ = r.store.UpdateAccountRuntimeState(context.Background(), accountID, func(state *storage.AccountRuntimeState) {
+		state.WAFRetryDate, state.WAFRetryCount = "", 0
+	})
+}
+
 func (r *Runner) finishCheckInResult(rc *accountRunContext, result provider.CheckInResult) {
 	result.Message = redactMessage(result.Message, rc.session.Credentials, &rc.snapshot.Runtime)
 	result.EvidenceSummary = redactMessage(result.EvidenceSummary, rc.session.Credentials, &rc.snapshot.Runtime)
 	outcome := resolveCheckInOutcome(result)
+	if outcome == provider.CheckInOutcomeSucceeded || outcome == provider.CheckInOutcomeAlreadyCheckedIn {
+		r.resetWAFRetries(rc.account.ID)
+	}
 	already := outcome == provider.CheckInOutcomeAlreadyCheckedIn
 	status, jobStatus := "failed", JobFailed
 	switch outcome {

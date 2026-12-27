@@ -289,4 +289,56 @@ func TestExampleConfigDefaults(t *testing.T) {
 	if !cfg.Browser.Stealth || cfg.Browser.Headful || cfg.Browser.ResidentIdleTTL != DefaultResidentIdleTTL || cfg.Solver != Default().Solver || cfg.Evidence != (EvidenceConfig{ChallengeTraceRetentionDays: 7, ChallengeTraceMaxRows: 300}) {
 		t.Fatal("example does not match runtime defaults")
 	}
+	if cfg.Schedule.MinSpacingMinutes != 15 || cfg.Schedule.WAFMaxDailyRetries != 3 || len(cfg.Schedule.WAFRetryDelaysMinutes) != 3 {
+		t.Fatalf("example schedule spacing/WAF defaults missing: %+v", cfg.Schedule)
+	}
+}
+
+func TestScheduleSpacingAndWAFRetryConfiguration(t *testing.T) {
+	// Legacy YAML without the new keys keeps defaults (backward compatible).
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("schedule:\n  checkin_at: '10:00'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadWithEnvironment(path, func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Schedule.MinSpacingMinutes != DefaultScheduleMinSpacingMinutes || cfg.Schedule.WAFMaxDailyRetries != DefaultWAFMaxDailyRetries || len(cfg.Schedule.WAFRetryDelaysMinutes) != 3 {
+		t.Fatalf("legacy schedule config lost defaults: %+v", cfg.Schedule)
+	}
+
+	// YAML and env overrides.
+	path = filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("schedule:\n  min_spacing_minutes: 20\n  waf_retry_delays_minutes: [10, 25, 30]\n  waf_max_daily_retries: 2\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadWithEnvironment(path, func(key string) (string, bool) {
+		if key == "ACH_SCHEDULE_MIN_SPACING_MINUTES" {
+			return "30", true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Schedule.MinSpacingMinutes != 30 || cfg.Schedule.WAFMaxDailyRetries != 2 || len(cfg.Schedule.WAFRetryDelaysMinutes) != 3 || cfg.Schedule.WAFRetryDelaysMinutes[1] != 25 {
+		t.Fatalf("schedule spacing/WAF overrides not applied: %+v", cfg.Schedule)
+	}
+
+	for _, tc := range []struct{ key, val string }{
+		{"ACH_SCHEDULE_MIN_SPACING_MINUTES", "-1"},
+		{"ACH_SCHEDULE_MIN_SPACING_MINUTES", "abc"},
+		{"ACH_SCHEDULE_WAF_MAX_DAILY_RETRIES", "-2"},
+	} {
+		_, err := LoadWithEnvironment("", func(key string) (string, bool) {
+			if key == tc.key {
+				return tc.val, true
+			}
+			return "", false
+		})
+		if err == nil {
+			t.Fatalf("expected %s=%q to fail fast", tc.key, tc.val)
+		}
+	}
 }

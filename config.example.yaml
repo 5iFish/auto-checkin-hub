@@ -17,6 +17,9 @@ schedule:
   checkin_at: "09:00"
   jitter_minutes: 10
   timezone: Asia/Shanghai
+  min_spacing_minutes: 15       # same site + proxy egress spacing
+  waf_retry_delays_minutes: [15, 30, 60]
+  waf_max_daily_retries: 3
 
 # 账号 Profile 位于 data_dir/profiles，请限制访问权限。
 # 常驻浏览器会话仅在登录/WAF/Cloudflare 阻塞时自动提升，无需静态配置。

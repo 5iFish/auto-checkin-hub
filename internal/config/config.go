@@ -42,6 +42,13 @@ type ScheduleConfig struct {
 	CheckInAt     string `yaml:"checkin_at" json:"checkin_at"`
 	JitterMinutes int    `yaml:"jitter_minutes" json:"jitter_minutes"`
 	Timezone      string `yaml:"timezone" json:"timezone"`
+	// MinSpacingMinutes prevents accounts sharing a site and proxy egress from
+	// being planned back-to-back. Zero uses the safe default of 15 minutes.
+	MinSpacingMinutes int `yaml:"min_spacing_minutes,omitempty" json:"min_spacing_minutes,omitempty"`
+	// WAFRetryDelaysMinutes is the per-account daily Aliyun WAF cooling ladder.
+	// Zero uses 15, 30, 60 minutes; WAFMaxDailyRetries defaults to three.
+	WAFRetryDelaysMinutes [3]int `yaml:"waf_retry_delays_minutes,omitempty" json:"waf_retry_delays_minutes,omitempty"`
+	WAFMaxDailyRetries    int    `yaml:"waf_max_daily_retries,omitempty" json:"waf_max_daily_retries,omitempty"`
 }
 
 type BrowserConfig struct {
@@ -61,11 +68,26 @@ type BrowserConfig struct {
 }
 
 const (
-	MinVLMMaxTokens        = 64
-	MaxVLMMaxTokens        = 16384
-	DefaultVLMMaxTokens    = 2048
-	DefaultResidentIdleTTL = 15 * time.Minute
+	MinVLMMaxTokens                  = 64
+	MaxVLMMaxTokens                  = 16384
+	DefaultVLMMaxTokens              = 2048
+	DefaultResidentIdleTTL           = 15 * time.Minute
+	DefaultScheduleMinSpacingMinutes = 15
+	DefaultWAFMaxDailyRetries        = 3
 )
+
+func NormalizeSchedule(value ScheduleConfig) ScheduleConfig {
+	if value.MinSpacingMinutes == 0 {
+		value.MinSpacingMinutes = DefaultScheduleMinSpacingMinutes
+	}
+	if value.WAFMaxDailyRetries == 0 {
+		value.WAFMaxDailyRetries = DefaultWAFMaxDailyRetries
+	}
+	if value.WAFRetryDelaysMinutes[0] == 0 {
+		value.WAFRetryDelaysMinutes = [3]int{15, 30, 60}
+	}
+	return value
+}
 
 type SolverConfig struct {
 	Timeout      time.Duration `yaml:"timeout"`
@@ -83,7 +105,7 @@ func Default() Config {
 	return Config{
 		Server:   ServerConfig{Addr: "127.0.0.1:8080"},
 		DataDir:  "./data",
-		Schedule: ScheduleConfig{CheckInAt: "09:00", JitterMinutes: 10, Timezone: "Asia/Shanghai"},
+		Schedule: ScheduleConfig{CheckInAt: "09:00", JitterMinutes: 10, Timezone: "Asia/Shanghai", MinSpacingMinutes: 15, WAFRetryDelaysMinutes: [3]int{15, 30, 60}, WAFMaxDailyRetries: 3},
 		Browser:  BrowserConfig{Stealth: true, ResidentIdleTTL: DefaultResidentIdleTTL},
 		Solver:   SolverConfig{Timeout: 5 * time.Minute, VLMTimeout: 90 * time.Second, VLMMaxTokens: DefaultVLMMaxTokens},
 		Evidence: EvidenceConfig{ChallengeTraceRetentionDays: 7, ChallengeTraceMaxRows: 300},
@@ -205,6 +227,20 @@ func (c *Config) applyEnvironment(lookup func(string) (string, bool)) error {
 	setString("ACH_AUTH_ADMIN_PASSWORD", &c.Auth.AdminPassword)
 	setString("ACH_SCHEDULE_CHECKIN_AT", &c.Schedule.CheckInAt)
 	setString("ACH_SCHEDULE_TIMEZONE", &c.Schedule.Timezone)
+	if raw, ok := lookup("ACH_SCHEDULE_MIN_SPACING_MINUTES"); ok && strings.TrimSpace(raw) != "" {
+		n, err := parseIntEnv("ACH_SCHEDULE_MIN_SPACING_MINUTES", raw)
+		if err != nil {
+			return err
+		}
+		c.Schedule.MinSpacingMinutes = n
+	}
+	if raw, ok := lookup("ACH_SCHEDULE_WAF_MAX_DAILY_RETRIES"); ok && strings.TrimSpace(raw) != "" {
+		n, err := parseIntEnv("ACH_SCHEDULE_WAF_MAX_DAILY_RETRIES", raw)
+		if err != nil {
+			return err
+		}
+		c.Schedule.WAFMaxDailyRetries = n
+	}
 	setString("ACH_BROWSER_BIN", &c.Browser.Binary)
 	if value, ok := lookup("ACH_BROWSER_CDP_URL"); ok {
 		c.Browser.CDPURL = value
@@ -315,6 +351,17 @@ func (c Config) Validate() error {
 	}
 	if _, err := time.Parse("15:04", c.Schedule.CheckInAt); err != nil {
 		return fmt.Errorf("schedule.checkin_at must use HH:MM: %w", err)
+	}
+	if c.Schedule.MinSpacingMinutes < 0 {
+		return errors.New("schedule.min_spacing_minutes must be non-negative")
+	}
+	if c.Schedule.WAFMaxDailyRetries < 0 {
+		return errors.New("schedule.waf_max_daily_retries must be non-negative")
+	}
+	for _, minutes := range c.Schedule.WAFRetryDelaysMinutes {
+		if minutes <= 0 {
+			return errors.New("schedule.waf_retry_delays_minutes must be positive")
+		}
 	}
 	if c.Schedule.JitterMinutes < 0 || c.Schedule.JitterMinutes > 1440 {
 		return errors.New("schedule.jitter_minutes must be between 0 and 1440")

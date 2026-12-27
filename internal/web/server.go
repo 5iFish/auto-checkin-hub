@@ -34,16 +34,22 @@ const (
 var Version = "dev"
 
 type scheduleSettings struct {
-	CheckInAt     string `json:"checkin_at"`
-	JitterMinutes int    `json:"jitter_minutes"`
-	Timezone      string `json:"timezone"`
+	CheckInAt             string `json:"checkin_at"`
+	JitterMinutes         int    `json:"jitter_minutes"`
+	Timezone              string `json:"timezone"`
+	MinSpacingMinutes     int    `json:"min_spacing_minutes,omitempty"`
+	WAFRetryDelaysMinutes []int  `json:"waf_retry_delays_minutes,omitempty"`
+	WAFMaxDailyRetries    int    `json:"waf_max_daily_retries,omitempty"`
 }
 
 type updateScheduleRequest struct {
-	CheckInAt          string `json:"checkin_at"`
-	JitterMinutes      int    `json:"jitter_minutes"`
-	Timezone           string `json:"timezone"`
-	ApplyToAllAccounts bool   `json:"apply_to_all_accounts,omitempty"`
+	CheckInAt             string `json:"checkin_at"`
+	JitterMinutes         int    `json:"jitter_minutes"`
+	Timezone              string `json:"timezone"`
+	MinSpacingMinutes     int    `json:"min_spacing_minutes,omitempty"`
+	WAFRetryDelaysMinutes []int  `json:"waf_retry_delays_minutes,omitempty"`
+	WAFMaxDailyRetries    int    `json:"waf_max_daily_retries,omitempty"`
+	ApplyToAllAccounts    bool   `json:"apply_to_all_accounts,omitempty"`
 }
 type Server struct {
 	config                      config.Config
@@ -339,8 +345,16 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"token": token, "token_type": "Bearer"})
 }
+func scheduleDelayArray(values []int) [3]int {
+	var out [3]int
+	for i := 0; i < len(values) && i < len(out); i++ {
+		out[i] = values[i]
+	}
+	return out
+}
+
 func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
-	settings := scheduleSettings{CheckInAt: s.config.Schedule.CheckInAt, JitterMinutes: s.config.Schedule.JitterMinutes, Timezone: s.config.Schedule.Timezone}
+	settings := scheduleSettings{CheckInAt: s.config.Schedule.CheckInAt, JitterMinutes: s.config.Schedule.JitterMinutes, Timezone: s.config.Schedule.Timezone, MinSpacingMinutes: s.config.Schedule.MinSpacingMinutes, WAFRetryDelaysMinutes: append([]int(nil), s.config.Schedule.WAFRetryDelaysMinutes[:]...), WAFMaxDailyRetries: s.config.Schedule.WAFMaxDailyRetries}
 	if s.store != nil {
 		if _, err := s.store.GetSetting(r.Context(), settingsKey, &settings); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to read settings")
@@ -433,7 +447,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid settings request")
 		return
 	}
-	settings := scheduleSettings{CheckInAt: req.CheckInAt, JitterMinutes: req.JitterMinutes, Timezone: req.Timezone}
+	settings := scheduleSettings{CheckInAt: req.CheckInAt, JitterMinutes: req.JitterMinutes, Timezone: req.Timezone, MinSpacingMinutes: req.MinSpacingMinutes, WAFRetryDelaysMinutes: req.WAFRetryDelaysMinutes, WAFMaxDailyRetries: req.WAFMaxDailyRetries}
 	if err := settings.validate(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -447,7 +461,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "failed to save settings")
 			return
 		}
-	} else if err := s.accounts.ApplySchedule(r.Context(), config.ScheduleConfig{CheckInAt: settings.CheckInAt, JitterMinutes: settings.JitterMinutes, Timezone: settings.Timezone}, req.ApplyToAllAccounts); err != nil {
+	} else if err := s.accounts.ApplySchedule(r.Context(), config.ScheduleConfig{CheckInAt: settings.CheckInAt, JitterMinutes: settings.JitterMinutes, Timezone: settings.Timezone, MinSpacingMinutes: settings.MinSpacingMinutes, WAFRetryDelaysMinutes: scheduleDelayArray(settings.WAFRetryDelaysMinutes), WAFMaxDailyRetries: settings.WAFMaxDailyRetries}, req.ApplyToAllAccounts); err != nil {
 		writeError(w, http.StatusInternalServerError, "schedule saved but accounts could not be rescheduled")
 		return
 	}
@@ -824,6 +838,14 @@ func (settings scheduleSettings) validate() error {
 	}
 	if _, err := time.LoadLocation(settings.Timezone); err != nil {
 		return errors.New("timezone is invalid")
+	}
+	if settings.MinSpacingMinutes < 0 || settings.WAFMaxDailyRetries < 0 {
+		return errors.New("spacing and WAF retry limits must be non-negative")
+	}
+	for _, minutes := range settings.WAFRetryDelaysMinutes {
+		if minutes <= 0 {
+			return errors.New("WAF retry delays must be positive")
+		}
 	}
 	return nil
 }
