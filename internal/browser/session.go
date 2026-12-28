@@ -1261,8 +1261,8 @@ func (s *rodSession) Close() error {
 func buildLauncher(ctx context.Context, bin, userDataDir string, headful, stealthMode bool, proxyURL string) *launcher.Launcher {
 	l := launcher.New().Context(ctx).Bin(bin).UserDataDir(userDataDir).Headless(!headful).Leakless(false)
 	if headful && runtime.GOOS == "linux" {
-		// 显式指定 Xvfb 1280x720x24 虚拟屏，避免默认超大分辨率或高位深占用额外帧缓冲内存。
-		l.XVFB("-a", "-s", "-screen 0 1280x720x24")
+		// 显式指定 Xvfb 1280x960x24 虚拟屏，完整覆盖 1280x900 视口并避免默认超大分辨率或高位深占用额外帧缓冲内存。
+		l.XVFB("-a", "-s", "-screen 0 1280x960x24")
 	}
 	// 禁止低内存主机上 Chromium 后台下载 100MB+ 组件与无关网络请求，避免磁盘与 Swap 抖动，同时不影响 Stealth 指纹。
 	l.Set("disable-component-update")

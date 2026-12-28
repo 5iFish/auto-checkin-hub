@@ -1229,11 +1229,56 @@
       pointerId: null,
       pointerDown: false,
       lastPointerPoint: null,
+      pendingDragPoint: null,
+      pendingMoveHandle: null,
+      pendingMoveKind: "",
       suppressClick: false,
+      suppressClickTimer: null,
       imageURL: "",
+      pendingRevoke: null,
       authenticated: false,
       connecting: false,
       connectionSequence: 0,
+    };
+    const DRAG_MOVE_INTERVAL_MS = 16;
+    const HOVER_MOVE_INTERVAL_MS = 70;
+    const clearSuppressClickTimer = () => {
+      if (state.suppressClickTimer !== null && typeof clearTimeout === "function") {
+        clearTimeout(state.suppressClickTimer);
+      }
+      state.suppressClickTimer = null;
+    };
+    const scheduleSuppressClickReset = () => {
+      clearSuppressClickTimer();
+      if (typeof setTimeout === "function") {
+        state.suppressClickTimer = setTimeout(() => {
+          state.suppressClickTimer = null;
+          state.suppressClick = false;
+        }, 0);
+      }
+    };
+    const cancelPendingMove = () => {
+      if (state.pendingMoveHandle !== null) {
+        if (state.pendingMoveKind === "raf" && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(state.pendingMoveHandle);
+        } else if (state.pendingMoveKind === "timeout" && typeof clearTimeout === "function") {
+          clearTimeout(state.pendingMoveHandle);
+        }
+      }
+      state.pendingMoveHandle = null;
+      state.pendingMoveKind = "";
+    };
+    const flushPendingRevoke = () => {
+      if (state.pendingRevoke) {
+        const revoke = state.pendingRevoke;
+        state.pendingRevoke = null;
+        revoke();
+      }
+    };
+    state.cleanupTimers = () => {
+      clearSuppressClickTimer();
+      cancelPendingMove();
+      flushPendingRevoke();
     };
     activeBrowserTakeover = state;
     frame.setAttribute("draggable", "false");
@@ -1270,9 +1315,23 @@
         socket.addEventListener("message", event => {
           if (activeBrowserTakeover !== state || state.socket !== socket) return;
           if (typeof event.data !== "string") {
-            if (state.imageURL) URL.revokeObjectURL(state.imageURL);
-            state.imageURL = URL.createObjectURL(event.data);
-            frame.src = state.imageURL;
+            const nextURL = URL.createObjectURL(event.data);
+            const prevURL = state.imageURL;
+            state.imageURL = nextURL;
+            if (prevURL) {
+              flushPendingRevoke();
+              let revoked = false;
+              const done = () => {
+                if (revoked) return;
+                revoked = true;
+                if (state.pendingRevoke === done) state.pendingRevoke = null;
+                URL.revokeObjectURL(prevURL);
+              };
+              state.pendingRevoke = done;
+              frame.addEventListener("load", done, { once: true, signal: socketAbort.signal });
+              frame.addEventListener("error", done, { once: true, signal: socketAbort.signal });
+            }
+            frame.src = nextURL;
             return;
           }
           let message;
@@ -1301,6 +1360,7 @@
           socketAbort.abort();
           if (state.socket === socket) {
             releasePointer();
+            flushPendingRevoke();
             state.socket = null;
             state.socketAbort = null;
             state.connecting = false;
@@ -1321,50 +1381,148 @@
     state.connect = connect;
     status.textContent = "正在连接账号浏览器…";
     const send = message => { if (state.socket?.readyState === WebSocket.OPEN) state.socket.send(JSON.stringify(message)); };
-    const point = event => {
+    const point = (event, { clamp = false } = {}) => {
       const rect = frame.getBoundingClientRect();
       if (!rect.width || !rect.height) return null;
-      return { x: Math.max(0, Math.min(1280, (event.clientX - rect.left) * 1280 / rect.width)), y: Math.max(0, Math.min(900, (event.clientY - rect.top) * 900 / rect.height)) };
+      const srcW = frame.naturalWidth || 1280;
+      const srcH = frame.naturalHeight || 900;
+      const imgRatio = srcW / srcH;
+      const boxRatio = rect.width / rect.height;
+      let renderedW = rect.width;
+      let renderedH = rect.height;
+      let offsetX = 0;
+      let offsetY = 0;
+      if (boxRatio > imgRatio) {
+        renderedH = rect.height;
+        renderedW = renderedH * imgRatio;
+        offsetX = (rect.width - renderedW) / 2;
+      } else if (boxRatio < imgRatio) {
+        renderedW = rect.width;
+        renderedH = renderedW / imgRatio;
+        offsetY = (rect.height - renderedH) / 2;
+      }
+      if (!renderedW || !renderedH) return null;
+      const relX = event.clientX - (rect.left + offsetX);
+      const relY = event.clientY - (rect.top + offsetY);
+      if (!clamp && (relX < 0 || relX > renderedW || relY < 0 || relY > renderedH)) return null;
+      const clampedX = Math.max(0, Math.min(renderedW, relX));
+      const clampedY = Math.max(0, Math.min(renderedH, relY));
+      return {
+        x: Math.max(0, Math.min(srcW, (clampedX * srcW) / renderedW)),
+        y: Math.max(0, Math.min(srcH, (clampedY * srcH) / renderedH)),
+      };
+    };
+    const flushPendingMove = () => {
+      state.pendingMoveHandle = null;
+      state.pendingMoveKind = "";
+      if (!state.pointerDown || !state.pendingDragPoint) return;
+      const pending = state.pendingDragPoint;
+      state.pendingDragPoint = null;
+      state.lastMoveAt = performance.now();
+      send({ type: "move", ...pending });
+    };
+    const schedulePendingMove = () => {
+      if (state.pendingMoveHandle !== null) return;
+      if (typeof requestAnimationFrame === "function") {
+        state.pendingMoveKind = "raf";
+        state.pendingMoveHandle = requestAnimationFrame(flushPendingMove);
+      } else if (typeof setTimeout === "function") {
+        state.pendingMoveKind = "timeout";
+        state.pendingMoveHandle = setTimeout(flushPendingMove, DRAG_MOVE_INTERVAL_MS);
+      }
     };
     const releasePointer = event => {
       if (!state.pointerDown || (event?.pointerId !== undefined && event.pointerId !== state.pointerId)) return;
-      const at = event && Number.isFinite(event.clientX) ? point(event) : state.lastPointerPoint;
+      cancelPendingMove();
+      const pending = state.pendingDragPoint;
+      state.pendingDragPoint = null;
+      const at = event && Number.isFinite(event.clientX) ? point(event, { clamp: true }) : (pending || state.lastPointerPoint);
+      if (pending) {
+        const finalMove = at && event?.type !== "pointercancel" && event?.type !== "lostpointercapture" ? at : pending;
+        send({ type: "move", ...finalMove });
+      }
       if (at) send({ type: "mouse_up", ...at });
-      if (event?.type === "pointercancel" || event?.type === "lostpointercapture") state.suppressClick = false;
+      if (!event || event.type === "pointercancel" || event.type === "lostpointercapture") {
+        clearSuppressClickTimer();
+        state.suppressClick = false;
+      } else {
+        scheduleSuppressClickReset();
+      }
+      const pointerId = state.pointerId;
       state.pointerDown = false;
       state.pointerId = null;
       state.lastPointerPoint = at || state.lastPointerPoint;
-      if (event?.type !== "lostpointercapture" && event?.pointerId !== undefined && frame.hasPointerCapture?.(event.pointerId)) {
-        frame.releasePointerCapture(event.pointerId);
+      if (event?.type !== "lostpointercapture" && pointerId !== null && pointerId !== undefined && frame.hasPointerCapture?.(pointerId)) {
+        try {
+          frame.releasePointerCapture(pointerId);
+        } catch {}
       }
     };
+    frame.addEventListener("dragstart", event => {
+      event.preventDefault?.();
+    }, { signal: state.abort.signal });
     frame.addEventListener("click", event => {
-      if (state.suppressClick) { state.suppressClick = false; event.preventDefault?.(); return; }
-      const at = point(event); if (at) send({ type: "click", ...at });
+      if (state.suppressClick) {
+        clearSuppressClickTimer();
+        state.suppressClick = false;
+        event.preventDefault?.();
+        return;
+      }
+      const at = point(event, { clamp: false });
+      if (at) send({ type: "click", ...at });
     }, { signal: state.abort.signal });
     frame.addEventListener("pointerdown", event => {
       if (event.button !== undefined && event.button !== 0) return;
-      const at = point(event);
+      const at = point(event, { clamp: false });
       if (!at) return;
+      if (state.pointerDown) releasePointer();
+      clearSuppressClickTimer();
+      cancelPendingMove();
       state.pointerDown = true;
       state.pointerId = event.pointerId;
       state.lastPointerPoint = at;
+      state.pendingDragPoint = null;
+      state.lastMoveAt = 0;
       state.suppressClick = true;
-      frame.setPointerCapture?.(event.pointerId);
+      try {
+        frame.setPointerCapture?.(event.pointerId);
+      } catch {}
+      try {
+        frame.focus?.({ preventScroll: true });
+      } catch {
+        frame.focus?.();
+      }
       send({ type: "mouse_down", ...at });
       event.preventDefault?.();
     }, { signal: state.abort.signal });
     frame.addEventListener("pointermove", event => {
-      const now = performance.now();
-      if (now - state.lastMoveAt < 80) return;
-      state.lastMoveAt = now;
-      const at = point(event);
-      if (at) {
-        if (state.pointerDown && event.pointerId === state.pointerId) {
-          state.lastPointerPoint = at;
+      if (state.pointerDown) {
+        if (event.pointerId !== undefined && event.pointerId !== state.pointerId) return;
+        if (event.pointerType === "mouse" && event.buttons === 0) {
+          releasePointer(event);
+          return;
         }
+        const at = point(event, { clamp: true });
+        if (!at) return;
+        state.lastPointerPoint = at;
+        const now = performance.now();
+        if (now - state.lastMoveAt < DRAG_MOVE_INTERVAL_MS) {
+          state.pendingDragPoint = at;
+          schedulePendingMove();
+          return;
+        }
+        cancelPendingMove();
+        state.pendingDragPoint = null;
+        state.lastMoveAt = now;
         send({ type: "move", ...at });
+        return;
       }
+      const now = performance.now();
+      if (now - state.lastMoveAt < HOVER_MOVE_INTERVAL_MS) return;
+      const at = point(event, { clamp: false });
+      if (!at) return;
+      state.lastMoveAt = now;
+      send({ type: "move", ...at });
     }, { signal: state.abort.signal });
     frame.addEventListener("pointerup", releasePointer, { signal: state.abort.signal });
     frame.addEventListener("pointercancel", releasePointer, { signal: state.abort.signal });
@@ -1393,14 +1551,21 @@
   let lastBrowserTakeoverAccount = null;
   function closeBrowserTakeover(state, preserveAccount = false) {
     if (!state) return;
+    state.cleanupTimers?.();
     if (state.pointerDown) {
       const frame = document.querySelector("#browser-takeover-frame");
-      if (state.lastPointerPoint) state.socket?.readyState === WebSocket.OPEN && state.socket.send(JSON.stringify({ type: "mouse_up", ...state.lastPointerPoint }));
+      const releasePoint = state.pendingDragPoint || state.lastPointerPoint;
+      if (releasePoint) state.socket?.readyState === WebSocket.OPEN && state.socket.send(JSON.stringify({ type: "mouse_up", ...releasePoint }));
       const pointerId = state.pointerId;
       state.pointerDown = false;
       state.pointerId = null;
       state.lastPointerPoint = null;
-      if (pointerId !== null && frame.hasPointerCapture?.(pointerId)) frame.releasePointerCapture(pointerId);
+      state.pendingDragPoint = null;
+      if (pointerId !== null && pointerId !== undefined && frame.hasPointerCapture?.(pointerId)) {
+        try {
+          frame.releasePointerCapture(pointerId);
+        } catch {}
+      }
     }
     state.abort.abort();
     state.socketAbort?.abort();

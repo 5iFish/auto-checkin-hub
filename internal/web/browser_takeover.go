@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/account"
@@ -21,6 +22,10 @@ const browserTakeoverTicketTTL = 30 * time.Second
 
 const browserTakeoverFrameInterval = 750 * time.Millisecond
 
+const browserTakeoverDragFrameInterval = 200 * time.Millisecond
+
+const browserTakeoverInboundCapacity = 128
+
 const browserTakeoverSlotWaitTimeout = 10 * time.Second
 
 const browserTakeoverPrepareTimeout = 60 * time.Second
@@ -28,6 +33,45 @@ const browserTakeoverPrepareTimeout = 60 * time.Second
 type browserTakeoverInbound struct {
 	messageType int
 	payload     []byte
+}
+
+type parsedTakeoverInbound struct {
+	raw     browserTakeoverInbound
+	input   browser.TakeoverInput
+	isInput bool
+}
+
+func coalesceTakeoverInbound(batch []browserTakeoverInbound) []parsedTakeoverInbound {
+	out := make([]parsedTakeoverInbound, 0, len(batch))
+	for _, msg := range batch {
+		item := parsedTakeoverInbound{raw: msg}
+		if msg.messageType == websocket.TextMessage {
+			var input browser.TakeoverInput
+			if err := json.Unmarshal(msg.payload, &input); err == nil {
+				item.input = input
+				item.isInput = true
+				if input.Type == "move" && len(out) > 0 && out[len(out)-1].isInput && out[len(out)-1].input.Type == "move" {
+					out[len(out)-1] = item
+					continue
+				}
+			}
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func drainTakeoverInbound(first browserTakeoverInbound, inbound <-chan browserTakeoverInbound) []browserTakeoverInbound {
+	batch := make([]browserTakeoverInbound, 0, 8)
+	batch = append(batch, first)
+	for {
+		select {
+		case msg := <-inbound:
+			batch = append(batch, msg)
+		default:
+			return batch
+		}
+	}
 }
 
 type browserTakeoverTicketResponse struct {
@@ -181,12 +225,9 @@ func (s *Server) browserTakeoverStream(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "browser slot is currently occupied by another task")
 			return
 		}
-		released := false
+		var releaseOnce sync.Once
 		releaseSlotOnce = func() {
-			if !released {
-				released = true
-				rel()
-			}
+			releaseOnce.Do(rel)
 		}
 		defer releaseSlotOnce()
 	}
@@ -219,8 +260,64 @@ func (s *Server) browserTakeoverStream(w http.ResponseWriter, r *http.Request) {
 	}
 	conn.SetReadLimit(4096)
 	ctx, cancel := context.WithCancel(r.Context())
-	inbound := make(chan browserTakeoverInbound)
+	var writeMu sync.Mutex
+	var streamClosed bool
+	writeJSON := func(message map[string]string) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if streamClosed {
+			return netErrClosed
+		}
+		if err := conn.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			return err
+		}
+		if message["type"] == "authenticated" || message["type"] == "stream_error" {
+			streamClosed = true
+		}
+		return conn.WriteJSON(message)
+	}
+	writeFrameBytes := func(image []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if streamClosed {
+			return netErrClosed
+		}
+		if err := conn.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			return err
+		}
+		return conn.WriteMessage(websocket.BinaryMessage, image)
+	}
+	writeFrame := func() (bool, error) {
+		if !takeover.IsPointerDown() {
+			cleared, stateErr := takeover.LoginCleared(ctx)
+			if stateErr == nil && cleared {
+				takeover.Close()
+				if releaseSlotOnce != nil {
+					releaseSlotOnce()
+				}
+				return true, writeJSON(map[string]string{"type": "authenticated"})
+			}
+		}
+		image, imageErr := takeover.Screenshot(ctx)
+		if imageErr != nil || len(image) > 2<<20 {
+			if ctx.Err() != nil {
+				return true, ctx.Err()
+			}
+			return true, writeJSON(map[string]string{"type": "stream_error", "message": "browser frame unavailable"})
+		}
+		return false, writeFrameBytes(image)
+	}
+	if done, frameErr := writeFrame(); done || frameErr != nil {
+		cancel()
+		_ = conn.Close()
+		return
+	}
+
+	inbound := make(chan browserTakeoverInbound, browserTakeoverInboundCapacity)
+	dragWake := make(chan struct{}, 1)
 	readerDone := make(chan struct{})
+	frameDone := make(chan struct{})
+
 	go func() {
 		defer close(readerDone)
 		for {
@@ -236,67 +333,112 @@ func (s *Server) browserTakeoverStream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
+
+	go func() {
+		defer close(frameDone)
+		currentInterval := func() time.Duration {
+			if takeover.IsPointerDown() {
+				return browserTakeoverDragFrameInterval
+			}
+			return browserTakeoverFrameInterval
+		}
+		timer := time.NewTimer(currentInterval())
+		defer timer.Stop()
+		lastFrameAt := time.Now()
+		resetTimer := func(d time.Duration) {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			if d < 0 {
+				d = 0
+			}
+			timer.Reset(d)
+		}
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-dragWake:
+				if takeover.IsPointerDown() {
+					remaining := browserTakeoverDragFrameInterval - time.Since(lastFrameAt)
+					resetTimer(remaining)
+				}
+			case <-timer.C:
+				if len(inbound) > 0 && time.Since(lastFrameAt) < browserTakeoverDragFrameInterval*2 {
+					// Yield briefly when input events are waiting so input dispatch keeps priority,
+					// while bounding frame deferral so visual feedback never starves.
+					resetTimer(10 * time.Millisecond)
+					continue
+				}
+				done, frameErr := writeFrame()
+				lastFrameAt = time.Now()
+				if done || frameErr != nil {
+					cancel()
+					return
+				}
+				resetTimer(currentInterval())
+			}
+		}
+	}()
+
 	defer func() {
 		cancel()
+		writeMu.Lock()
+		streamClosed = true
+		writeMu.Unlock()
 		_ = conn.Close()
 		<-readerDone
+		<-frameDone
 	}()
-	writeJSON := func(message map[string]string) error {
-		if err := conn.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
-			return err
+
+	notifyDrag := func() {
+		select {
+		case dragWake <- struct{}{}:
+		default:
 		}
-		return conn.WriteJSON(message)
 	}
-	writeFrame := func() (bool, error) {
-		cleared, stateErr := takeover.LoginCleared(ctx)
-		if stateErr == nil && cleared {
-			takeover.Close()
-			if releaseSlotOnce != nil {
-				releaseSlotOnce()
-			}
-			return true, writeJSON(map[string]string{"type": "authenticated"})
-		}
-		image, imageErr := takeover.Screenshot(ctx)
-		if imageErr != nil || len(image) > 2<<20 {
-			return true, writeJSON(map[string]string{"type": "stream_error", "message": "browser frame unavailable"})
-		}
-		if err := conn.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
-			return true, err
-		}
-		return false, conn.WriteMessage(websocket.BinaryMessage, image)
-	}
-	if done, frameErr := writeFrame(); done || frameErr != nil {
-		return
-	}
-	ticker := time.NewTicker(browserTakeoverFrameInterval)
-	defer ticker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			if done, frameErr := writeFrame(); done || frameErr != nil {
-				return
-			}
-		case message := <-inbound:
-			if message.messageType != websocket.TextMessage {
-				if err := writeJSON(map[string]string{"type": "input_error", "message": "text input messages required"}); err != nil {
+		case first := <-inbound:
+			batch := coalesceTakeoverInbound(drainTakeoverInbound(first, inbound))
+			for _, item := range batch {
+				if ctx.Err() != nil {
 					return
 				}
-				continue
-			}
-			var input browser.TakeoverInput
-			if err := json.Unmarshal(message.payload, &input); err != nil {
-				if err := writeJSON(map[string]string{"type": "input_error", "message": "invalid input"}); err != nil {
-					return
+				if item.raw.messageType != websocket.TextMessage {
+					if err := writeJSON(map[string]string{"type": "input_error", "message": "text input messages required"}); err != nil {
+						return
+					}
+					continue
 				}
-				continue
-			}
-			if err := takeover.Input(ctx, input); err != nil {
-				if err := writeJSON(map[string]string{"type": "input_error", "message": "input rejected"}); err != nil {
-					return
+				if !item.isInput {
+					if err := writeJSON(map[string]string{"type": "input_error", "message": "invalid input"}); err != nil {
+						return
+					}
+					continue
+				}
+				wasDown := takeover.IsPointerDown()
+				if err := takeover.Input(ctx, item.input); err != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					if err := writeJSON(map[string]string{"type": "input_error", "message": "input rejected"}); err != nil {
+						return
+					}
+					continue
+				}
+				if !wasDown && takeover.IsPointerDown() {
+					notifyDrag()
 				}
 			}
 		}
 	}
 }
+
+var netErrClosed = errors.New("takeover stream closed")

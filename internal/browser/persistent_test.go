@@ -2,8 +2,11 @@ package browser
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-rod/rod/lib/launcher"
 	"github.com/go-rod/rod/lib/proto"
 )
 
@@ -847,51 +851,323 @@ func TestPersistentTakeoverCloseWithoutSessionOrManagerIsSafe(t *testing.T) {
 	(&persistentTakeover{}).Close()
 }
 
-type recordedTakeoverMouse struct {
-	events  []string
-	pressed bool
-}
-
-func (mouse *recordedTakeoverMouse) MoveTo(point proto.Point) error {
-	mouse.events = append(mouse.events, fmt.Sprintf("move:%.0f,%.0f:pressed=%t", point.X, point.Y, mouse.pressed))
-	return nil
-}
-
-func (mouse *recordedTakeoverMouse) Down(button proto.InputMouseButton, clicks int) error {
-	mouse.events = append(mouse.events, fmt.Sprintf("down:%s:%d", button, clicks))
-	mouse.pressed = true
-	return nil
-}
-
-func (mouse *recordedTakeoverMouse) Up(button proto.InputMouseButton, clicks int) error {
-	mouse.events = append(mouse.events, fmt.Sprintf("up:%s:%d", button, clicks))
-	mouse.pressed = false
-	return nil
+func formatMouseCDP(ev proto.InputDispatchMouseEvent) string {
+	buttons := -1
+	if ev.Buttons != nil {
+		buttons = *ev.Buttons
+	}
+	return fmt.Sprintf("%s:%.0f,%.0f:btn=%s:btns=%d:clicks=%d", ev.Type, ev.X, ev.Y, ev.Button, buttons, ev.ClickCount)
 }
 
 func TestTakeoverMouseDragDispatchesLeftButtonSequence(t *testing.T) {
-	mouse := &recordedTakeoverMouse{}
+	var recorded []string
+	takeover := &persistentTakeover{
+		dispatchMouse: func(_ context.Context, ev proto.InputDispatchMouseEvent) error {
+			recorded = append(recorded, formatMouseCDP(ev))
+			return nil
+		},
+	}
 	inputs := []TakeoverInput{
 		{Type: "mouse_down", X: 100, Y: 200},
 		{Type: "move", X: 150, Y: 220},
 		{Type: "move", X: 300, Y: 240},
 		{Type: "mouse_up", X: 300, Y: 240},
+		{Type: "move", X: 310, Y: 240},
 	}
 	for _, event := range inputs {
-		if err := validateTakeoverInput(event); err != nil {
-			t.Fatalf("input %q rejected: %v", event.Type, err)
+		if err := takeover.Input(context.Background(), event); err != nil {
+			t.Fatalf("input %q failed: %v", event.Type, err)
 		}
-		if event.Type == "move" {
-			if err := mouse.MoveTo(proto.Point{X: event.X, Y: event.Y}); err != nil {
+		if event.Type == "mouse_down" && !takeover.IsPointerDown() {
+			t.Fatal("IsPointerDown must be true after mouse_down")
+		}
+		if event.Type == "mouse_up" && takeover.IsPointerDown() {
+			t.Fatal("IsPointerDown must be false after mouse_up")
+		}
+	}
+	want := []string{
+		"mouseMoved:100,200:btn=none:btns=0:clicks=0",
+		"mousePressed:100,200:btn=left:btns=1:clicks=1",
+		"mouseMoved:150,220:btn=left:btns=1:clicks=0",
+		"mouseMoved:300,240:btn=left:btns=1:clicks=0",
+		"mouseReleased:300,240:btn=left:btns=0:clicks=1",
+		"mouseMoved:310,240:btn=none:btns=0:clicks=0",
+	}
+	if !reflect.DeepEqual(recorded, want) {
+		t.Fatalf("mouse drag sequence mismatch:\ngot  %v\nwant %v", recorded, want)
+	}
+
+	// Duplicate mouse_down must release the previous press before pressing again,
+	// and a single mouse_up must cleanly reset IsPointerDown to false.
+	recorded = nil
+	for _, event := range []TakeoverInput{
+		{Type: "mouse_down", X: 120, Y: 180},
+		{Type: "mouse_down", X: 140, Y: 180},
+		{Type: "mouse_up", X: 200, Y: 180},
+	} {
+		if err := takeover.Input(context.Background(), event); err != nil {
+			t.Fatalf("duplicate mouse_down input %q failed: %v", event.Type, err)
+		}
+	}
+	if takeover.IsPointerDown() {
+		t.Fatal("IsPointerDown remained true after single mouse_up following duplicate mouse_down")
+	}
+	wantDup := []string{
+		"mouseMoved:120,180:btn=none:btns=0:clicks=0",
+		"mousePressed:120,180:btn=left:btns=1:clicks=1",
+		"mouseReleased:120,180:btn=left:btns=0:clicks=1",
+		"mouseMoved:140,180:btn=none:btns=0:clicks=0",
+		"mousePressed:140,180:btn=left:btns=1:clicks=1",
+		"mouseMoved:200,180:btn=left:btns=1:clicks=0",
+		"mouseReleased:200,180:btn=left:btns=0:clicks=1",
+	}
+	if !reflect.DeepEqual(recorded, wantDup) {
+		t.Fatalf("duplicate mouse_down sequence mismatch:\ngot  %v\nwant %v", recorded, wantDup)
+	}
+}
+
+func TestPersistentTakeoverCloseHonorsContextTimeoutAndCancel(t *testing.T) {
+	var blockRelease atomic.Bool
+	var sawDeadline atomic.Bool
+	var sawRelease atomic.Bool
+	takeover := &persistentTakeover{
+		closeTimeout: 60 * time.Millisecond,
+		dispatchMouse: func(ctx context.Context, ev proto.InputDispatchMouseEvent) error {
+			if ev.Type == proto.InputDispatchMouseEventTypeMouseReleased && blockRelease.Load() {
+				sawRelease.Store(true)
+				if _, ok := ctx.Deadline(); ok {
+					sawDeadline.Store(true)
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		},
+	}
+	if err := takeover.Input(context.Background(), TakeoverInput{Type: "mouse_down", X: 50, Y: 60}); err != nil {
+		t.Fatal(err)
+	}
+	if !takeover.IsPointerDown() {
+		t.Fatal("expected IsPointerDown true before Close")
+	}
+
+	// Verify Input(ctx) also obeys caller context cancellation.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	takeover.dispatchMouse = func(ctx context.Context, ev proto.InputDispatchMouseEvent) error {
+		if ev.Type == proto.InputDispatchMouseEventTypeMouseReleased && blockRelease.Load() {
+			sawRelease.Store(true)
+			if _, ok := ctx.Deadline(); ok {
+				sawDeadline.Store(true)
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return nil
+	}
+	if err := takeover.Input(canceledCtx, TakeoverInput{Type: "move", X: 80, Y: 60}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected Input(canceledCtx) to return context.Canceled, got %v", err)
+	}
+
+	// Verify Close() bounds mouseReleased wait by closeTimeout instead of hanging forever.
+	blockRelease.Store(true)
+	start := time.Now()
+	takeover.Close()
+	elapsed := time.Since(start)
+	if !sawRelease.Load() || !sawDeadline.Load() {
+		t.Fatalf("Close did not dispatch mouseReleased with bounded deadline: sawRelease=%t sawDeadline=%t", sawRelease.Load(), sawDeadline.Load())
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("Close took too long (%v); timeout context did not propagate", elapsed)
+	}
+	if takeover.IsPointerDown() {
+		t.Fatal("Close did not reset IsPointerDown")
+	}
+}
+
+func TestPersistentTakeoverSliderDragMainAndCrossOriginIframe(t *testing.T) {
+	bin, found := launcher.LookPath()
+	if !found {
+		t.Skip("requires Chromium")
+	}
+	const sliderScript = `
+		const track = document.getElementById('track');
+		const knob = document.getElementById('knob');
+		const maxX = 300 - 42;
+		const st = { dragging: false, startX: 0, offset: 0, solved: false, moveCount: 0, buttonsOneCount: 0, trustedCount: 0, hoverButtons: [] };
+		window.__slider = st;
+		const notify = () => {
+			if (window.parent && window.parent !== window) {
+				window.parent.postMessage({ type: 'iframe-slider', state: { ...st } }, '*');
+			}
+		};
+		knob.addEventListener('mousedown', (e) => {
+			if (e.button !== 0) return;
+			st.dragging = true;
+			st.startX = e.clientX - st.offset;
+			notify();
+		});
+		window.addEventListener('mousemove', (e) => {
+			if (!st.dragging) {
+				st.hoverButtons.push(e.buttons);
+				return;
+			}
+			st.moveCount += 1;
+			if (e.buttons === 1) st.buttonsOneCount += 1;
+			if (e.isTrusted) st.trustedCount += 1;
+			if (e.buttons !== 1) {
+				st.dragging = false;
+				st.offset = 0;
+				knob.style.left = '0px';
+				notify();
+				return;
+			}
+			st.offset = Math.max(0, Math.min(maxX, e.clientX - st.startX));
+			knob.style.left = st.offset + 'px';
+			notify();
+		});
+		window.addEventListener('mouseup', () => {
+			if (!st.dragging) return;
+			st.dragging = false;
+			if (st.offset >= maxX - 5) st.solved = true;
+			notify();
+		});
+	`
+	iframeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprintf(w, `<!doctype html><html><body style="margin:0;padding:0;background:#fff">
+			<div id="track" style="position:relative;width:300px;height:42px;background:#ddd">
+				<div id="knob" style="position:absolute;left:0;top:0;width:42px;height:42px;background:#1a7f5a"></div>
+			</div>
+			<script>%s</script>
+		</body></html>`, sliderScript)
+	}))
+	defer iframeServer.Close()
+
+	mainServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprintf(w, `<!doctype html><html><body style="margin:0;padding:0;background:#fff">
+			<div id="track" style="position:relative;left:490px;top:120px;width:300px;height:42px;background:#ddd">
+				<div id="knob" style="position:absolute;left:0;top:0;width:42px;height:42px;background:#1a7f5a"></div>
+			</div>
+			<iframe id="cap-frame" src="%s" style="position:absolute;left:490px;top:300px;width:300px;height:42px;border:0"></iframe>
+			<script>
+				window.__iframeSlider = null;
+				window.addEventListener('message', (e) => {
+					if (e.data && e.data.type === 'iframe-slider') window.__iframeSlider = e.data.state;
+				});
+				%s
+			</script>
+		</body></html>`, iframeServer.URL, sliderScript)
+	}))
+	defer mainServer.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	manager := NewManager(Config{DataDir: t.TempDir(), Binary: bin, Headful: false})
+	defer manager.Close()
+	session, err := manager.Open(ctx, OpenOptions{
+		ProfileKey:     "slider-drag-test",
+		AllowedOrigins: []string{mainServer.URL, iframeServer.URL},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if err := session.Navigate(ctx, mainServer.URL); err != nil {
+		t.Fatal(err)
+	}
+	rodSess := testRodSession(session)
+	// Wait briefly for cross-origin iframe to finish loading.
+	time.Sleep(300 * time.Millisecond)
+
+	takeover := &persistentTakeover{session: rodSess}
+
+	dragSlider := func(y float64) {
+		t.Helper()
+		// Start at center of 42px knob on a 300px track starting at x=490 -> x=511, drag to x=769 (258px full travel).
+		if err := takeover.Input(ctx, TakeoverInput{Type: "mouse_down", X: 511, Y: y}); err != nil {
+			t.Fatal(err)
+		}
+		for step := 1; step <= 8; step++ {
+			x := 511 + float64(step)*(258.0/8.0)
+			if err := takeover.Input(ctx, TakeoverInput{Type: "move", X: x, Y: y}); err != nil {
 				t.Fatal(err)
 			}
-		} else if err := dispatchTakeoverMouse(mouse, event); err != nil {
+			time.Sleep(16 * time.Millisecond)
+		}
+		if err := takeover.Input(ctx, TakeoverInput{Type: "mouse_up", X: 769, Y: y}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	want := []string{"move:100,200:pressed=false", "down:left:1", "move:150,220:pressed=true", "move:300,240:pressed=true", "move:300,240:pressed=true", "up:left:1"}
-	if !reflect.DeepEqual(mouse.events, want) {
-		t.Fatalf("mouse drag sequence mismatch: got %v, want %v", mouse.events, want)
+
+	type sliderResult struct {
+		Solved          bool    `json:"solved"`
+		Offset          float64 `json:"offset"`
+		MoveCount       int     `json:"moveCount"`
+		ButtonsOneCount int     `json:"buttonsOneCount"`
+		TrustedCount    int     `json:"trustedCount"`
+		HoverButtons    []int   `json:"hoverButtons"`
+	}
+
+	// 1) Main-document slider drag.
+	dragSlider(141)
+	mainVal, err := rodSess.page.Context(ctx).Eval(`() => JSON.stringify(window.__slider)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mainRes sliderResult
+	if err := json.Unmarshal([]byte(mainVal.Value.Str()), &mainRes); err != nil {
+		t.Fatal(err)
+	}
+	if !mainRes.Solved || mainRes.Offset < 255 || mainRes.MoveCount < 6 || mainRes.ButtonsOneCount != mainRes.MoveCount || mainRes.TrustedCount != mainRes.MoveCount {
+		t.Fatalf("main-document slider drag failed: %+v", mainRes)
+	}
+
+	// 2) Cross-origin iframe slider drag.
+	dragSlider(321)
+	time.Sleep(100 * time.Millisecond)
+	iframeVal, err := rodSess.page.Context(ctx).Eval(`() => JSON.stringify(window.__iframeSlider)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var iframeRes sliderResult
+	if err := json.Unmarshal([]byte(iframeVal.Value.Str()), &iframeRes); err != nil {
+		t.Fatalf("cross-origin iframe slider produced no state (%q): %v", iframeVal.Value.Str(), err)
+	}
+	if !iframeRes.Solved || iframeRes.Offset < 255 || iframeRes.MoveCount < 6 || iframeRes.ButtonsOneCount != iframeRes.MoveCount || iframeRes.TrustedCount != iframeRes.MoveCount {
+		t.Fatalf("cross-origin iframe slider drag failed: %+v", iframeRes)
+	}
+
+	// 3) Duplicate mouse_down followed by single mouse_up leaves buttons === 0 on subsequent hover move.
+	if err := takeover.Input(ctx, TakeoverInput{Type: "mouse_down", X: 100, Y: 50}); err != nil {
+		t.Fatal(err)
+	}
+	if err := takeover.Input(ctx, TakeoverInput{Type: "mouse_down", X: 120, Y: 50}); err != nil {
+		t.Fatal(err)
+	}
+	if err := takeover.Input(ctx, TakeoverInput{Type: "mouse_up", X: 140, Y: 50}); err != nil {
+		t.Fatal(err)
+	}
+	if takeover.IsPointerDown() {
+		t.Fatal("IsPointerDown remained true after single mouse_up")
+	}
+	if err := takeover.Input(ctx, TakeoverInput{Type: "move", X: 160, Y: 50}); err != nil {
+		t.Fatal(err)
+	}
+	afterVal, err := rodSess.page.Context(ctx).Eval(`() => JSON.stringify(window.__slider)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var afterRes sliderResult
+	if err := json.Unmarshal([]byte(afterVal.Value.Str()), &afterRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterRes.HoverButtons) == 0 || afterRes.HoverButtons[len(afterRes.HoverButtons)-1] != 0 {
+		t.Fatalf("expected hover mousemove after duplicate mouse_down + single mouse_up to have buttons=0, got %+v", afterRes.HoverButtons)
 	}
 }
 

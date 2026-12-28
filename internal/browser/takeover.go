@@ -9,12 +9,15 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/input"
 	"github.com/go-rod/rod/lib/proto"
 )
+
+const takeoverCloseReleaseTimeout = 2 * time.Second
 
 type TakeoverInput struct {
 	Type      string  `json:"type"`
@@ -31,8 +34,18 @@ type Takeover interface {
 	Screenshot(context.Context) ([]byte, error)
 	Input(context.Context, TakeoverInput) error
 	LoginCleared(context.Context) (bool, error)
+	IsPointerDown() bool
 	Close()
 }
+
+type takeoverMouseState struct {
+	down   bool
+	hasPos bool
+	x      float64
+	y      float64
+}
+
+type mouseEventDispatcher func(proto.InputDispatchMouseEvent) error
 
 type persistentTakeover struct {
 	session        *rodSession
@@ -42,15 +55,14 @@ type persistentTakeover struct {
 	once           sync.Once
 	loginCandidate string
 	loginSamples   int
-	mouseDown      bool
-	mouseX         float64
-	mouseY         float64
+	mouse          takeoverMouseState
+	pointerDown    atomic.Bool
+	dispatchMouse  func(context.Context, proto.InputDispatchMouseEvent) error
+	closeTimeout   time.Duration
 }
 
-type takeoverMouse interface {
-	MoveTo(proto.Point) error
-	Down(proto.InputMouseButton, int) error
-	Up(proto.InputMouseButton, int) error
+func intPtr(v int) *int {
+	return &v
 }
 
 func (m *Manager) AcquirePersistentTakeover(accountID int64) (Takeover, error) {
@@ -98,46 +110,51 @@ func (t *persistentTakeover) Screenshot(ctx context.Context) ([]byte, error) {
 	return t.session.page.Context(ctx).Screenshot(false, &proto.PageCaptureScreenshot{Format: proto.PageCaptureScreenshotFormatJpeg, Quality: &quality})
 }
 
+func (t *persistentTakeover) IsPointerDown() bool {
+	return t.pointerDown.Load()
+}
+
+func (t *persistentTakeover) mouseDispatcher(ctx context.Context, page *rod.Page) mouseEventDispatcher {
+	if t.dispatchMouse != nil {
+		return func(ev proto.InputDispatchMouseEvent) error {
+			return t.dispatchMouse(ctx, ev)
+		}
+	}
+	return func(ev proto.InputDispatchMouseEvent) error {
+		return ev.Call(page)
+	}
+}
+
 func (t *persistentTakeover) Input(ctx context.Context, event TakeoverInput) error {
 	if err := validateTakeoverInput(event); err != nil {
 		return err
 	}
 	t.touchActivity()
-	t.session.opMu.Lock()
-	defer t.session.opMu.Unlock()
-	page := t.session.page.Context(ctx)
+	if t.session != nil {
+		t.session.opMu.Lock()
+		defer t.session.opMu.Unlock()
+	}
+	var page *rod.Page
+	if t.session != nil && t.session.page != nil {
+		page = t.session.page.Context(ctx)
+	}
 	switch event.Type {
-	case "move":
-		if err := page.Mouse.MoveTo(proto.Point{X: event.X, Y: event.Y}); err != nil {
-			return err
+	case "move", "mouse_down", "mouse_up", "click", "wheel":
+		if page == nil && t.dispatchMouse == nil {
+			return errors.New("takeover browser page is unavailable")
 		}
-		if t.mouseDown {
-			t.mouseX, t.mouseY = event.X, event.Y
-		}
-		return nil
-	case "mouse_down":
-		if err := dispatchTakeoverMouse(page.Mouse, event); err != nil {
-			return err
-		}
-		t.mouseDown, t.mouseX, t.mouseY = true, event.X, event.Y
-		return nil
-	case "mouse_up":
-		if err := dispatchTakeoverMouse(page.Mouse, event); err != nil {
-			return err
-		}
-		t.mouseDown = false
-		t.mouseX, t.mouseY = event.X, event.Y
-		return nil
-	case "click":
-		if err := page.Mouse.MoveTo(proto.Point{X: event.X, Y: event.Y}); err != nil {
-			return err
-		}
-		return page.Mouse.Click(proto.InputMouseButtonLeft, 1)
-	case "wheel":
-		return page.Mouse.Scroll(event.DeltaX, event.DeltaY, 1)
+		err := dispatchTakeoverMouseInput(t.mouseDispatcher(ctx, page), &t.mouse, event)
+		t.pointerDown.Store(t.mouse.down)
+		return err
 	case "text":
+		if page == nil {
+			return errors.New("takeover browser page is unavailable")
+		}
 		return (proto.InputInsertText{Text: event.Text}).Call(page)
 	case "key":
+		if page == nil {
+			return errors.New("takeover browser page is unavailable")
+		}
 		return dispatchTakeoverKey(page, event.Key, event.Modifiers)
 	default:
 		return errors.New("unsupported takeover input")
@@ -166,15 +183,163 @@ func validateTakeoverInput(event TakeoverInput) error {
 	}
 }
 
-func dispatchTakeoverMouse(mouse takeoverMouse, event TakeoverInput) error {
-	point := proto.Point{X: event.X, Y: event.Y}
-	if err := mouse.MoveTo(point); err != nil {
-		return err
+func dispatchTakeoverMouseInput(dispatch mouseEventDispatcher, state *takeoverMouseState, event TakeoverInput) error {
+	switch event.Type {
+	case "move":
+		button := proto.InputMouseButtonNone
+		buttons := 0
+		if state.down {
+			button = proto.InputMouseButtonLeft
+			buttons = 1
+		}
+		if err := dispatch(proto.InputDispatchMouseEvent{
+			Type:        proto.InputDispatchMouseEventTypeMouseMoved,
+			X:           event.X,
+			Y:           event.Y,
+			Button:      button,
+			Buttons:     intPtr(buttons),
+			PointerType: proto.InputDispatchMouseEventPointerTypeMouse,
+		}); err != nil {
+			return err
+		}
+		state.x, state.y, state.hasPos = event.X, event.Y, true
+		return nil
+	case "mouse_down":
+		if state.down {
+			if err := dispatch(proto.InputDispatchMouseEvent{
+				Type:        proto.InputDispatchMouseEventTypeMouseReleased,
+				X:           state.x,
+				Y:           state.y,
+				Button:      proto.InputMouseButtonLeft,
+				Buttons:     intPtr(0),
+				ClickCount:  1,
+				PointerType: proto.InputDispatchMouseEventPointerTypeMouse,
+			}); err != nil {
+				return err
+			}
+			state.down = false
+		}
+		if err := dispatch(proto.InputDispatchMouseEvent{
+			Type:        proto.InputDispatchMouseEventTypeMouseMoved,
+			X:           event.X,
+			Y:           event.Y,
+			Button:      proto.InputMouseButtonNone,
+			Buttons:     intPtr(0),
+			PointerType: proto.InputDispatchMouseEventPointerTypeMouse,
+		}); err != nil {
+			return err
+		}
+		state.x, state.y, state.hasPos = event.X, event.Y, true
+		if err := dispatch(proto.InputDispatchMouseEvent{
+			Type:        proto.InputDispatchMouseEventTypeMousePressed,
+			X:           event.X,
+			Y:           event.Y,
+			Button:      proto.InputMouseButtonLeft,
+			Buttons:     intPtr(1),
+			ClickCount:  1,
+			PointerType: proto.InputDispatchMouseEventPointerTypeMouse,
+		}); err != nil {
+			return err
+		}
+		state.down = true
+		return nil
+	case "mouse_up":
+		if !state.down {
+			state.x, state.y, state.hasPos = event.X, event.Y, true
+			return nil
+		}
+		if !state.hasPos || state.x != event.X || state.y != event.Y {
+			if err := dispatch(proto.InputDispatchMouseEvent{
+				Type:        proto.InputDispatchMouseEventTypeMouseMoved,
+				X:           event.X,
+				Y:           event.Y,
+				Button:      proto.InputMouseButtonLeft,
+				Buttons:     intPtr(1),
+				PointerType: proto.InputDispatchMouseEventPointerTypeMouse,
+			}); err != nil {
+				return err
+			}
+			state.x, state.y, state.hasPos = event.X, event.Y, true
+		}
+		if err := dispatch(proto.InputDispatchMouseEvent{
+			Type:        proto.InputDispatchMouseEventTypeMouseReleased,
+			X:           event.X,
+			Y:           event.Y,
+			Button:      proto.InputMouseButtonLeft,
+			Buttons:     intPtr(0),
+			ClickCount:  1,
+			PointerType: proto.InputDispatchMouseEventPointerTypeMouse,
+		}); err != nil {
+			return err
+		}
+		state.down = false
+		return nil
+	case "click":
+		if state.down {
+			if err := dispatch(proto.InputDispatchMouseEvent{
+				Type:        proto.InputDispatchMouseEventTypeMouseReleased,
+				X:           state.x,
+				Y:           state.y,
+				Button:      proto.InputMouseButtonLeft,
+				Buttons:     intPtr(0),
+				ClickCount:  1,
+				PointerType: proto.InputDispatchMouseEventPointerTypeMouse,
+			}); err != nil {
+				return err
+			}
+			state.down = false
+		}
+		if err := dispatch(proto.InputDispatchMouseEvent{
+			Type:        proto.InputDispatchMouseEventTypeMouseMoved,
+			X:           event.X,
+			Y:           event.Y,
+			Button:      proto.InputMouseButtonNone,
+			Buttons:     intPtr(0),
+			PointerType: proto.InputDispatchMouseEventPointerTypeMouse,
+		}); err != nil {
+			return err
+		}
+		state.x, state.y, state.hasPos = event.X, event.Y, true
+		if err := dispatch(proto.InputDispatchMouseEvent{
+			Type:        proto.InputDispatchMouseEventTypeMousePressed,
+			X:           event.X,
+			Y:           event.Y,
+			Button:      proto.InputMouseButtonLeft,
+			Buttons:     intPtr(1),
+			ClickCount:  1,
+			PointerType: proto.InputDispatchMouseEventPointerTypeMouse,
+		}); err != nil {
+			return err
+		}
+		return dispatch(proto.InputDispatchMouseEvent{
+			Type:        proto.InputDispatchMouseEventTypeMouseReleased,
+			X:           event.X,
+			Y:           event.Y,
+			Button:      proto.InputMouseButtonLeft,
+			Buttons:     intPtr(0),
+			ClickCount:  1,
+			PointerType: proto.InputDispatchMouseEventPointerTypeMouse,
+		})
+	case "wheel":
+		button := proto.InputMouseButtonNone
+		buttons := 0
+		if state.down {
+			button = proto.InputMouseButtonLeft
+			buttons = 1
+		}
+		return dispatch(proto.InputDispatchMouseEvent{
+			Type:        proto.InputDispatchMouseEventTypeMouseWheel,
+			X:           state.x,
+			Y:           state.y,
+			DeltaX:      event.DeltaX,
+			DeltaY:      event.DeltaY,
+			Button:      button,
+			Buttons:     intPtr(buttons),
+			PointerType: proto.InputDispatchMouseEventPointerTypeMouse,
+		})
+	default:
+		return errors.New("unsupported takeover input")
 	}
-	if event.Type == "mouse_down" {
-		return mouse.Down(proto.InputMouseButtonLeft, 1)
-	}
-	return mouse.Up(proto.InputMouseButtonLeft, 1)
 }
 
 func dispatchTakeoverKey(page *rod.Page, key string, modifiers uint) error {
@@ -311,16 +476,36 @@ func authenticationRoute(raw string) bool {
 
 func (t *persistentTakeover) Close() {
 	t.once.Do(func() {
-		if t.session != nil {
-			t.session.opMu.Lock()
-			if t.mouseDown && t.session.page != nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				page := t.session.page.Context(ctx)
-				_ = page.Mouse.Up(proto.InputMouseButtonLeft, 1)
-				cancel()
-				t.mouseDown = false
+		releaseTimeout := t.closeTimeout
+		if releaseTimeout <= 0 {
+			releaseTimeout = takeoverCloseReleaseTimeout
+		}
+		if t.session != nil || t.dispatchMouse != nil {
+			if t.session != nil {
+				t.session.opMu.Lock()
 			}
-			t.session.opMu.Unlock()
+			if t.mouse.down && (t.dispatchMouse != nil || (t.session != nil && t.session.page != nil)) {
+				ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
+				var page *rod.Page
+				if t.session != nil && t.session.page != nil {
+					page = t.session.page.Context(ctx)
+				}
+				_ = t.mouseDispatcher(ctx, page)(proto.InputDispatchMouseEvent{
+					Type:        proto.InputDispatchMouseEventTypeMouseReleased,
+					X:           t.mouse.x,
+					Y:           t.mouse.y,
+					Button:      proto.InputMouseButtonLeft,
+					Buttons:     intPtr(0),
+					ClickCount:  1,
+					PointerType: proto.InputDispatchMouseEventPointerTypeMouse,
+				})
+				cancel()
+				t.mouse.down = false
+				t.pointerDown.Store(false)
+			}
+			if t.session != nil {
+				t.session.opMu.Unlock()
+			}
 		}
 		if t.manager != nil {
 			t.manager.mu.Lock()

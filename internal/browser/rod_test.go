@@ -45,7 +45,7 @@ func TestBuildLauncherHeadful(t *testing.T) {
 			t.Fatalf("headful=%v, unexpected xvfb-run setting %q", headful, launch.Get(flags.XVFB))
 		}
 		if wantXVFB {
-			wantFlags := []string{"-a", "-s", "-screen 0 1280x720x24"}
+			wantFlags := []string{"-a", "-s", "-screen 0 1280x960x24"}
 			if got, ok := launch.GetFlags(flags.XVFB); !ok || !reflect.DeepEqual(got, wantFlags) {
 				t.Fatalf("headful=%v, unexpected xvfb-run args: ok=%t got %v want %v", headful, ok, got, wantFlags)
 			}
