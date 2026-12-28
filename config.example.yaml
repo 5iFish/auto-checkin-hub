@@ -24,10 +24,11 @@ schedule:
 # 账号 Profile 位于 data_dir/profiles，请限制访问权限。
 # 常驻浏览器会话仅在登录/WAF/Cloudflare 阻塞时自动提升，无需静态配置。
 browser:
-  bin: ""                 # 留空自动探测本机 Chromium（原生 go-rod CDP 单引擎）
-  headful: false          # Linux 有头模式需要 xvfb-run，full 镜像已包含
+  bin: ""                    # 留空自动探测本机 Chromium/CloakBrowser（原生 go-rod CDP 单引擎）
+  headful: false             # Linux 有头模式需要 xvfb-run，full 镜像已包含（1280x960x24）
   stealth: true
-  resident_idle_ttl: 15m  # 阻塞常驻浏览器的空闲自动回收时长；0 表示关闭自动回收
+  fingerprint_platform: ""   # "" 自动映射（Linux/Windows -> windows，macOS -> macos）；设为 "off" 关闭 --fingerprint* 注入以回滚标准 Chromium
+  resident_idle_ttl: 15m     # 阻塞常驻浏览器的空闲自动回收时长；0 表示关闭自动回收
 
 # 时长使用 Go 格式（环境变量也支持整数秒）。
 solver:

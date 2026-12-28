@@ -188,6 +188,15 @@ func TestProbeEngineReportsUnavailableBinaryCleanly(t *testing.T) {
 	}
 }
 
+func TestParseChromiumVersionHandlesCloakBrowserOutput(t *testing.T) {
+	if got := parseChromiumVersion("Chromium 146.0.7680.177\n"); got != "Chromium 146.0.7680.177" {
+		t.Fatalf("unexpected parsed version: %q", got)
+	}
+	if got := parseChromiumVersion("startup notice\nChromium 146.0.7680.177\n"); got != "Chromium 146.0.7680.177" {
+		t.Fatalf("expected version line to be preferred over notice: %q", got)
+	}
+}
+
 func TestNativeActionAndSnapshotNilPageGuards(t *testing.T) {
 	sess := &rodSession{
 		options: OpenOptions{AllowedOrigins: []string{"https://site.example"}},

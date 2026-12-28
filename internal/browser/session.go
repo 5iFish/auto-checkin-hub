@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -146,6 +147,23 @@ func (m *Manager) openFresh(launchCtx context.Context, options OpenOptions) (Ses
 		release()
 	}
 
+	bin := m.config.Binary
+	if bin == "" {
+		var found bool
+		bin, found = launcher.LookPath()
+		if !found {
+			fail()
+			return nil, ErrUnavailable
+		}
+	} else if bin, err = exec.LookPath(bin); err != nil {
+		fail()
+		return nil, ErrUnavailable
+	}
+
+	if _, downgradeErr := guardProfileVersionDowngrade(path, m.resolveBinaryMajorVersion(launchCtx, bin), m.currentTime); downgradeErr != nil {
+		log.Printf("browser profile_version_downgrade_failed profile=%s reason=%v", filepath.Base(path), downgradeErr)
+	}
+
 	// 上一个容器被重建后，Profile 里会残留指向旧容器主机名的 Chromium 锁，
 	// 直接启动会被 Chromium 拒绝。仅在确认锁指向的主机与进程都不存在、且没有进程
 	// 使用该 Profile 时清理，无法确认时保留锁。
@@ -155,6 +173,17 @@ func (m *Manager) openFresh(launchCtx context.Context, options OpenOptions) (Ses
 		log.Printf("browser stale_lock_removed profile=%s lock_target=%s reason=%s", filepath.Base(path), report.LockTarget, report.Reason)
 	} else if report.LockTarget != "" {
 		log.Printf("browser lock_retained profile=%s lock_target=%s reason=%s", filepath.Base(path), report.LockTarget, report.Reason)
+	}
+
+	fingerprintPlatform := resolveFingerprintPlatform(m.config.FingerprintPlatform, runtime.GOOS)
+	fingerprintSeed := 0
+	if fingerprintPlatform != "" {
+		seed, seedErr := ensureProfileFingerprintSeed(path)
+		if seedErr != nil {
+			fail()
+			return nil, fmt.Errorf("准备浏览器指纹种子失败: %w", seedErr)
+		}
+		fingerprintSeed = seed
 	}
 
 	proxyURL := ""
@@ -184,19 +213,15 @@ func (m *Manager) openFresh(launchCtx context.Context, options OpenOptions) (Ses
 		}
 	}
 
-	bin := m.config.Binary
-	if bin == "" {
-		var found bool
-		bin, found = launcher.LookPath()
-		if !found {
-			fail()
-			return nil, ErrUnavailable
-		}
-	} else if bin, err = exec.LookPath(bin); err != nil {
-		fail()
-		return nil, ErrUnavailable
-	}
-	launch = buildLauncher(launchCtx, bin, path, m.config.Headful, m.config.Stealth, proxyURL)
+	launch = buildLauncher(launchCtx, launcherOptions{
+		Bin:                 bin,
+		UserDataDir:         path,
+		Headful:             m.config.Headful,
+		StealthMode:         m.config.Stealth,
+		FingerprintSeed:     fingerprintSeed,
+		FingerprintPlatform: fingerprintPlatform,
+		ProxyURL:            proxyURL,
+	})
 	if xvfbTmpDir != "" {
 		launch.Env(envWithTempDir(os.Environ(), xvfbTmpDir)...)
 	}
@@ -1258,12 +1283,27 @@ func (s *rodSession) Close() error {
 	return nil
 }
 
-func buildLauncher(ctx context.Context, bin, userDataDir string, headful, stealthMode bool, proxyURL string) *launcher.Launcher {
-	l := launcher.New().Context(ctx).Bin(bin).UserDataDir(userDataDir).Headless(!headful).Leakless(false)
-	if headful && runtime.GOOS == "linux" {
-		// 显式指定 Xvfb 1280x720x24 虚拟屏，避免默认超大分辨率或高位深占用额外帧缓冲内存。
-		l.XVFB("-a", "-s", "-screen 0 1280x720x24")
+type launcherOptions struct {
+	Bin                 string
+	UserDataDir         string
+	Headful             bool
+	StealthMode         bool
+	FingerprintSeed     int
+	FingerprintPlatform string
+	ProxyURL            string
+}
+
+func buildLauncher(ctx context.Context, opts launcherOptions) *launcher.Launcher {
+	l := launcher.New().Context(ctx).Bin(opts.Bin).UserDataDir(opts.UserDataDir).Headless(!opts.Headful).Leakless(false)
+	if opts.Headful && runtime.GOOS == "linux" {
+		// 显式指定 Xvfb 1280x960x24 虚拟屏（对齐 1280x900 视口并预留窗口外框高度），
+		// 避免默认超大分辨率占用额外帧缓冲内存。
+		l.XVFB("-a", "-s", "-screen 0 1280x960x24")
 	}
+	// 实测在无 WM 的 Xvfb 1280x960x24 下，--window-size=1280,960 会被 Ozone/X11 收缩 1px 为
+	// outerWidth=1279 < innerWidth=1280；设为 1296,960（对应标准桌面窗口外框 +16px/+60px）可稳定保证
+	// screen (1920x1080) >= outer (1296x960) >= inner (1280x900) 一致。
+	l.Set("window-size", "1296,960")
 	// 禁止低内存主机上 Chromium 后台下载 100MB+ 组件与无关网络请求，避免磁盘与 Swap 抖动，同时不影响 Stealth 指纹。
 	l.Set("disable-component-update")
 	l.Set("disable-background-networking")
@@ -1271,23 +1311,26 @@ func buildLauncher(ctx context.Context, bin, userDataDir string, headful, stealt
 	l.Set("disable-default-apps")
 	l.Set("disable-sync")
 	l.Set("metrics-recording-only")
-	// 低内存 1.6 GiB 宿主机收敛：限制 V8 堆、渲染进程数、磁盘/媒体缓存与 GPU/软件光栅化进程，
-	// 不影响 2D Canvas、AX 树、CDP 截图及原生 UA/Stealth 指纹；保留 go-rod 默认的后台计时器不节流
-	// 参数，避免 Cloudflare Turnstile 计时挑战在 Xvfb 窗口中被节流失败，空闲内存回收交由短生命周期
-	// 与 ResidentIdleTTL 彻底释放。
+	// 低内存 1.6 GiB 宿主机收敛：限制 V8 堆、渲染进程数与磁盘/媒体缓存；
+	// 不再注入 --disable-software-rasterizer 或 --disable-gpu，并防御性移除
+	// --enable-unsafe-swiftshader，以确保 CloakBrowser C++ WebGL 补丁可用且不暴露 SwiftShader 字符串；
+	// 保留 go-rod 默认的后台计时器不节流参数，避免 Cloudflare Turnstile 计时挑战在 Xvfb 窗口中被节流失败。
 	l.Set("js-flags", "--max-old-space-size=256")
 	l.Set("renderer-process-limit", "1")
 	l.Set("disable-extensions")
 	l.Set("disk-cache-size", "33554432")
 	l.Set("media-cache-size", "16777216")
-	l.Set("disable-gpu")
-	l.Set("disable-software-rasterizer")
-	if stealthMode {
+	l.Delete("enable-unsafe-swiftshader")
+	if opts.StealthMode {
 		l.Delete("enable-automation")
 		l.Set("disable-blink-features", "AutomationControlled")
 	}
-	if proxyURL != "" {
-		l.Proxy(proxyURL)
+	if opts.FingerprintPlatform != "" && opts.FingerprintSeed > 0 {
+		l.Set("fingerprint", strconv.Itoa(opts.FingerprintSeed))
+		l.Set("fingerprint-platform", opts.FingerprintPlatform)
+	}
+	if opts.ProxyURL != "" {
+		l.Proxy(opts.ProxyURL)
 	}
 	return l
 }

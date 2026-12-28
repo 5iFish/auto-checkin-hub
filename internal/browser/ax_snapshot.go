@@ -168,6 +168,7 @@ func ProbeEngine(ctx context.Context, configuredBinary string) EngineDiagnostic 
 }
 
 func parseChromiumVersion(raw string) string {
+	first := ""
 	for _, line := range strings.Split(raw, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
@@ -176,9 +177,14 @@ func parseChromiumVersion(raw string) string {
 		if len(trimmed) > 80 {
 			trimmed = trimmed[:80]
 		}
-		return trimmed
+		if first == "" {
+			first = trimmed
+		}
+		if parseChromiumMajorVersion(trimmed) > 0 {
+			return trimmed
+		}
 	}
-	return ""
+	return first
 }
 
 func sanitizeEngineErrorText(raw string) string {

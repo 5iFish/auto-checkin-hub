@@ -60,6 +60,10 @@ type BrowserConfig struct {
 	CDPURL  string `yaml:"cdp_url,omitempty"`
 	Headful bool   `yaml:"headful"`
 	Stealth bool   `yaml:"stealth"`
+	// FingerprintPlatform controls CloakBrowser --fingerprint-platform injection.
+	// Empty ("") auto-maps Linux/Windows -> "windows" and macOS -> "macos";
+	// "off" disables --fingerprint* flag injection for instant rollback to standard Chromium.
+	FingerprintPlatform string `yaml:"fingerprint_platform,omitempty"`
 	// ResidentIdleTTL controls automatic shutdown of idle promoted resident
 	// browser sessions (0 disables idle reaping; negative values fail fast).
 	ResidentIdleTTL time.Duration `yaml:"resident_idle_ttl"`
@@ -262,6 +266,8 @@ func (c *Config) applyEnvironment(lookup func(string) (string, bool)) error {
 		c.Schedule.WAFMaxDailyRetries = n
 	}
 	setString("ACH_BROWSER_BIN", &c.Browser.Binary)
+	setString("ACH_BROWSER_FINGERPRINT_PLATFORM", &c.Browser.FingerprintPlatform)
+	c.Browser.FingerprintPlatform = strings.ToLower(strings.TrimSpace(c.Browser.FingerprintPlatform))
 	if value, ok := lookup("ACH_BROWSER_CDP_URL"); ok {
 		c.Browser.CDPURL = value
 	}
@@ -365,6 +371,11 @@ func (c Config) Validate() error {
 	}
 	if strings.TrimSpace(c.Browser.CDPURL) != "" {
 		return errors.New("browser.cdp_url (ACH_BROWSER_CDP_URL) is no longer supported; remove it and use local Chromium")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Browser.FingerprintPlatform)) {
+	case "", "off", "windows", "macos", "linux":
+	default:
+		return fmt.Errorf("browser.fingerprint_platform (ACH_BROWSER_FINGERPRINT_PLATFORM) must be one of \"\", \"off\", \"windows\", \"macos\", or \"linux\", got %q", c.Browser.FingerprintPlatform)
 	}
 	if c.Browser.ResidentIdleTTL < 0 {
 		return errors.New("browser.resident_idle_ttl must be a non-negative duration")

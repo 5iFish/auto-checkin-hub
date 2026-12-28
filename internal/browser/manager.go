@@ -34,6 +34,10 @@ type Config struct {
 	// Stealth 控制是否移除 Chromium 的 enable-automation 默认标记，并关闭
 	// AutomationControlled Blink feature；不改写浏览器原生 UA 或页面指纹。
 	Stealth bool
+	// FingerprintPlatform 控制 CloakBrowser 的 --fingerprint-platform 参数注入。
+	// 空字符串按宿主机 OS 自动映射（Linux/Windows -> windows，macOS -> macos）；
+	// 设为 "off" 时完全关闭 --fingerprint* 参数注入，以便秒级回滚标准 Chromium。
+	FingerprintPlatform string
 	// NavigateTimeout 控制页面导航与 WaitLoad 的单次子超时；默认 30s。
 	NavigateTimeout time.Duration
 	// LaunchTimeout 控制浏览器启动与 CDP 就绪阶段超时；默认 60s。
@@ -60,6 +64,7 @@ type Manager struct {
 	resetting       map[string]bool
 	persistent      map[string]*persistentSession
 	dormant         map[int64]*dormantTakeover
+	binaryMajor     map[string]int
 	openSession     func(context.Context, OpenOptions) (Session, error)
 	maxResidents    int
 	residentPending int
@@ -103,6 +108,7 @@ func NewManager(config Config) *Manager {
 		resetting:    map[string]bool{},
 		persistent:   map[string]*persistentSession{},
 		dormant:      map[int64]*dormantTakeover{},
+		binaryMajor:  map[string]int{},
 		maxResidents: maxResidentBrowsers,
 		now:          time.Now,
 	}
@@ -120,6 +126,29 @@ func (m *Manager) currentTime() time.Time {
 		return m.now()
 	}
 	return time.Now()
+}
+
+func (m *Manager) resolveBinaryMajorVersion(ctx context.Context, bin string) int {
+	if strings.TrimSpace(bin) == "" {
+		return 0
+	}
+	m.mu.Lock()
+	if major, ok := m.binaryMajor[bin]; ok && major > 0 {
+		m.mu.Unlock()
+		return major
+	}
+	m.mu.Unlock()
+
+	major := detectBinaryMajorVersion(ctx, bin)
+	if major > 0 {
+		m.mu.Lock()
+		if m.binaryMajor == nil {
+			m.binaryMajor = map[string]int{}
+		}
+		m.binaryMajor[bin] = major
+		m.mu.Unlock()
+	}
+	return major
 }
 
 func (m *Manager) runIdleReaper() {

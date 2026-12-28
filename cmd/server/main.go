@@ -103,11 +103,12 @@ func run(configPath string) error {
 	vision := storeVision{store: store, options: llm.Options{Timeout: cfg.Solver.VLMTimeout, MaxTokens: cfg.Solver.VLMMaxTokens}}
 	cleanupDeprecatedAutoResidentSetting(context.Background(), store)
 	browserManager := browser.NewManager(browser.Config{
-		DataDir:         cfg.DataDir,
-		Binary:          cfg.Browser.Binary,
-		Headful:         cfg.Browser.Headful,
-		Stealth:         cfg.Browser.Stealth,
-		ResidentIdleTTL: cfg.Browser.ResidentIdleTTL,
+		DataDir:             cfg.DataDir,
+		Binary:              cfg.Browser.Binary,
+		Headful:             cfg.Browser.Headful,
+		Stealth:             cfg.Browser.Stealth,
+		FingerprintPlatform: cfg.Browser.FingerprintPlatform,
+		ResidentIdleTTL:     cfg.Browser.ResidentIdleTTL,
 		LoadResidentState: func(accountID int64) ([]byte, error) {
 			rt, _, err := store.GetAccountRuntimeState(context.Background(), accountID)
 			if err != nil || len(rt.ResidentState) == 0 {
