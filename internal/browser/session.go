@@ -1296,8 +1296,8 @@ type launcherOptions struct {
 func buildLauncher(ctx context.Context, opts launcherOptions) *launcher.Launcher {
 	l := launcher.New().Context(ctx).Bin(opts.Bin).UserDataDir(opts.UserDataDir).Headless(!opts.Headful).Leakless(false)
 	if opts.Headful && runtime.GOOS == "linux" {
-		// 显式指定 Xvfb 1280x960x24 虚拟屏（对齐 1280x900 视口并预留窗口外框高度），
-		// 避免默认超大分辨率占用额外帧缓冲内存。
+		// 显式指定 Xvfb 1280x960x24 虚拟屏（完整覆盖 1280x900 视口并预留窗口外框高度），
+		// 避免默认超大分辨率或高位深占用额外帧缓冲内存。
 		l.XVFB("-a", "-s", "-screen 0 1280x960x24")
 	}
 	// 实测在无 WM 的 Xvfb 1280x960x24 下，--window-size=1280,960 会被 Ozone/X11 收缩 1px 为

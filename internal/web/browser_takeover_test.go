@@ -42,21 +42,47 @@ func (m takeoverManagerStub) AcquirePersistentTakeover(int64) (browser.Takeover,
 type immediateTakeover struct{ closed atomic.Bool }
 
 type streamingTakeover struct {
-	inputs    chan browser.TakeoverInput
-	closed    chan struct{}
-	closeOnce sync.Once
-	cleared   atomic.Bool
+	inputs            chan browser.TakeoverInput
+	closed            chan struct{}
+	closeOnce         sync.Once
+	cleared           atomic.Bool
+	pointerDown       atomic.Bool
+	loginClearedCalls atomic.Int32
+	screenshotCalls   atomic.Int32
+	screenshotDelayNs atomic.Int64
+	onScreenshotStart func()
+	onInput           func(context.Context, browser.TakeoverInput)
 }
 
 func newStreamingTakeover() *streamingTakeover {
-	return &streamingTakeover{inputs: make(chan browser.TakeoverInput, 4), closed: make(chan struct{})}
+	return &streamingTakeover{inputs: make(chan browser.TakeoverInput, 32), closed: make(chan struct{})}
 }
 
-func (t *streamingTakeover) Screenshot(context.Context) ([]byte, error) {
+func (t *streamingTakeover) Screenshot(ctx context.Context) ([]byte, error) {
+	t.screenshotCalls.Add(1)
+	if t.onScreenshotStart != nil {
+		t.onScreenshotStart()
+	}
+	if delay := time.Duration(t.screenshotDelayNs.Load()); delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	return []byte("frame"), nil
 }
 
 func (t *streamingTakeover) Input(ctx context.Context, input browser.TakeoverInput) error {
+	if t.onInput != nil {
+		t.onInput(ctx, input)
+	}
+	switch input.Type {
+	case "mouse_down":
+		t.pointerDown.Store(true)
+	case "mouse_up":
+		t.pointerDown.Store(false)
+	}
 	select {
 	case t.inputs <- input:
 		return nil
@@ -66,7 +92,12 @@ func (t *streamingTakeover) Input(ctx context.Context, input browser.TakeoverInp
 }
 
 func (t *streamingTakeover) LoginCleared(context.Context) (bool, error) {
+	t.loginClearedCalls.Add(1)
 	return t.cleared.Load(), nil
+}
+
+func (t *streamingTakeover) IsPointerDown() bool {
+	return t.pointerDown.Load()
 }
 
 func (t *streamingTakeover) Close() {
@@ -76,6 +107,7 @@ func (t *streamingTakeover) Close() {
 func (t *immediateTakeover) Screenshot(context.Context) ([]byte, error)         { return nil, nil }
 func (t *immediateTakeover) Input(context.Context, browser.TakeoverInput) error { return nil }
 func (t *immediateTakeover) LoginCleared(context.Context) (bool, error)         { return true, nil }
+func (t *immediateTakeover) IsPointerDown() bool                                { return false }
 func (t *immediateTakeover) Close()                                             { t.closed.Store(true) }
 
 func takeoverHandler(t *testing.T, manager takeoverManagerStub) http.Handler {
@@ -501,5 +533,173 @@ func TestDormantTakeoverSessionListedAndResumedOnTicketAndSlotReleased(t *testin
 	}
 	if slotAcquireCalls.Load() != 2 || slotReleaseCalls.Load() != 2 {
 		t.Fatalf("slot acquire/release mismatch: acquire=%d release=%d", slotAcquireCalls.Load(), slotReleaseCalls.Load())
+	}
+}
+
+func TestCoalesceTakeoverInboundMergesAdjacentMovesWithoutDroppingCriticalInputs(t *testing.T) {
+	mustJSON := func(v any) browserTakeoverInbound {
+		data, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return browserTakeoverInbound{messageType: websocket.TextMessage, payload: data}
+	}
+	batch := []browserTakeoverInbound{
+		mustJSON(browser.TakeoverInput{Type: "mouse_down", X: 100, Y: 200}),
+		mustJSON(browser.TakeoverInput{Type: "move", X: 120, Y: 200}),
+		mustJSON(browser.TakeoverInput{Type: "move", X: 180, Y: 200}),
+		mustJSON(browser.TakeoverInput{Type: "move", X: 260, Y: 200}),
+		mustJSON(browser.TakeoverInput{Type: "mouse_up", X: 260, Y: 200}),
+		mustJSON(browser.TakeoverInput{Type: "move", X: 300, Y: 210}),
+		mustJSON(browser.TakeoverInput{Type: "move", X: 320, Y: 210}),
+		mustJSON(browser.TakeoverInput{Type: "click", X: 320, Y: 210}),
+		mustJSON(browser.TakeoverInput{Type: "wheel", DeltaY: 50}),
+		mustJSON(browser.TakeoverInput{Type: "key", Key: "Enter"}),
+		mustJSON(browser.TakeoverInput{Type: "text", Text: "ok"}),
+	}
+	got := coalesceTakeoverInbound(batch)
+	want := []browser.TakeoverInput{
+		{Type: "mouse_down", X: 100, Y: 200},
+		{Type: "move", X: 260, Y: 200},
+		{Type: "mouse_up", X: 260, Y: 200},
+		{Type: "move", X: 320, Y: 210},
+		{Type: "click", X: 320, Y: 210},
+		{Type: "wheel", DeltaY: 50},
+		{Type: "key", Key: "Enter"},
+		{Type: "text", Text: "ok"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("coalesced len = %d, want %d (%+v)", len(got), len(want), got)
+	}
+	for i := range want {
+		if !got[i].isInput || got[i].input != want[i] {
+			t.Fatalf("item[%d] = %+v, want %+v", i, got[i].input, want[i])
+		}
+	}
+}
+
+func TestTakeoverStreamPrioritizesInputDuringSlowScreenshotCoalescesMovesAndSkipsLoginClearedWhileDragging(t *testing.T) {
+	takeover := newStreamingTakeover()
+	secondFrameStarted := make(chan struct{}, 1)
+	var screenshotNum atomic.Int32
+	takeover.onScreenshotStart = func() {
+		if screenshotNum.Add(1) == 2 {
+			select {
+			case secondFrameStarted <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	// Gate mouse_down briefly so subsequent moves + mouse_up queue up in inbound and coalesce cleanly.
+	releaseGate := make(chan struct{})
+	mouseDownStarted := make(chan struct{}, 1)
+	takeover.onInput = func(_ context.Context, input browser.TakeoverInput) {
+		if input.Type == "mouse_down" {
+			select {
+			case mouseDownStarted <- struct{}{}:
+			default:
+			}
+			<-releaseGate
+		}
+	}
+
+	server := httptest.NewServer(takeoverHandler(t, takeoverManagerStub{configured: true, takeover: takeover}))
+	defer server.Close()
+	conn := openTakeoverWebSocket(t, server)
+	defer conn.Close()
+
+	// Read initial frame cleanly (fast), then enable slow screenshots (350ms).
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if msgType, _, err := conn.ReadMessage(); err != nil || msgType != websocket.BinaryMessage {
+		t.Fatalf("initial frame failed: type=%d err=%v", msgType, err)
+	}
+	takeover.screenshotDelayNs.Store(int64(350 * time.Millisecond))
+
+	// Wait until the 2nd (slow) screenshot starts, then verify inputs arrive immediately without waiting 350ms.
+	select {
+	case <-secondFrameStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow screenshot to start")
+	}
+
+	started := time.Now()
+	if err := conn.WriteJSON(browser.TakeoverInput{Type: "mouse_down", X: 511, Y: 450}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-mouseDownStarted:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatalf("mouse_down was blocked by slow screenshot (elapsed=%v)", time.Since(started))
+	}
+
+	// Queue several back-to-back moves + mouse_up while mouse_down is paused, then release.
+	for _, ev := range []browser.TakeoverInput{
+		{Type: "move", X: 560, Y: 450},
+		{Type: "move", X: 620, Y: 450},
+		{Type: "move", X: 700, Y: 450},
+		{Type: "move", X: 769, Y: 450},
+	} {
+		if err := conn.WriteJSON(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Give reader goroutine a brief moment to buffer all moves in inbound.
+	time.Sleep(30 * time.Millisecond)
+	close(releaseGate)
+
+	// Drain mouse_down and verify coalesced move reaches x=769 while pointer is STILL down.
+	gotDown := <-takeover.inputs
+	if gotDown.Type != "mouse_down" || gotDown.X != 511 {
+		t.Fatalf("expected mouse_down first, got %+v", gotDown)
+	}
+	var gotMoves []browser.TakeoverInput
+	deadline := time.After(2 * time.Second)
+	for len(gotMoves) == 0 || gotMoves[len(gotMoves)-1].X != 769 {
+		select {
+		case ev := <-takeover.inputs:
+			gotMoves = append(gotMoves, ev)
+		case <-deadline:
+			t.Fatalf("did not receive final move x=769, got %+v", gotMoves)
+		}
+	}
+	if len(gotMoves) >= 4 {
+		t.Fatalf("expected backlogged adjacent moves to coalesce, got %d moves: %+v", len(gotMoves), gotMoves)
+	}
+
+	// While pointer is down: speed up screenshot, verify multiple drag frames arrive faster than 750ms
+	// and LoginCleared is NOT invoked while dragging.
+	takeover.screenshotDelayNs.Store(0)
+	// Drain the slow in-flight 2nd frame first.
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if msgType, _, err := conn.ReadMessage(); err != nil || msgType != websocket.BinaryMessage {
+		t.Fatalf("2nd frame failed: type=%d err=%v", msgType, err)
+	}
+	loginBeforeDrag := takeover.loginClearedCalls.Load()
+	dragFramesStart := time.Now()
+	for i := 0; i < 2; i++ {
+		_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
+		if msgType, _, err := conn.ReadMessage(); err != nil || msgType != websocket.BinaryMessage {
+			t.Fatalf("drag frame %d failed: type=%d err=%v", i+1, msgType, err)
+		}
+	}
+	if elapsed := time.Since(dragFramesStart); elapsed >= 700*time.Millisecond {
+		t.Fatalf("expected drag frame interval (~200ms) to deliver 2 frames well under 700ms, took %v", elapsed)
+	}
+	if gotLogin := takeover.loginClearedCalls.Load(); gotLogin != loginBeforeDrag {
+		t.Fatalf("LoginCleared was called during active drag: before=%d after=%d", loginBeforeDrag, gotLogin)
+	}
+
+	// Release pointer -> mouse_up delivered and LoginCleared resumes.
+	if err := conn.WriteJSON(browser.TakeoverInput{Type: "mouse_up", X: 769, Y: 450}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-takeover.inputs:
+		if ev.Type != "mouse_up" || ev.X != 769 {
+			t.Fatalf("expected mouse_up at 769, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for mouse_up")
 	}
 }

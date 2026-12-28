@@ -200,8 +200,11 @@ test("browser takeover opens, streams frames and inputs, and cleans up on every 
   const firstSocket = sockets[0];
   assert.equal(firstSocket.url, "ws://localhost/api/v1/browser/sessions/7/stream?ticket=ticket-1");
   assert.equal(firstSocket.binaryType, "blob");
-  assert.equal(activeFrameListeners(), 9);
+  assert.equal(activeFrameListeners(), 10);
   assert.equal(frame.getAttribute("draggable"), "false");
+  let dragPrevented = false;
+  frame.dispatchEvent({ type: "dragstart", preventDefault() { dragPrevented = true; } });
+  assert.equal(dragPrevented, true, "dragstart must be prevented");
   firstSocket.readyState = MockSocket.OPEN;
   firstSocket.dispatch("open");
   firstSocket.dispatch("message", new Blob(["image"]));
@@ -275,4 +278,234 @@ test("browser takeover opens, streams frames and inputs, and cleans up on every 
   assert.equal(loadCount, 1);
   assert.equal(checkinCount, 1, "successful login should resume check-in");
   assert.equal(activeFrameListeners(), 0, "successful login should remove frame event listeners");
+});
+
+function setupTakeoverHarness(options = {}) {
+  const env = createDialogsContext();
+  const { document, context } = env;
+  const dialog = makeElement("dialog");
+  const frame = makeElement("img");
+  frame.naturalWidth = options.naturalWidth ?? 1280;
+  frame.naturalHeight = options.naturalHeight ?? 900;
+  if (options.rect) {
+    frame.getBoundingClientRect = () => options.rect;
+  }
+  const status = makeElement("p");
+  const closeButton = makeElement("button");
+  const reconnectButton = makeElement("button");
+  const clearButton = makeElement("button");
+  const stopButton = makeElement("button");
+  closeButton.dialogAncestor = dialog;
+  document.nodes = new Map([
+    ["#confirm-dialog", makeElement("dialog")],
+    ["#confirm-accept", makeElement("button")],
+    ["#browser-takeover-dialog", dialog],
+    ["#browser-takeover-frame", frame],
+    ["#browser-takeover-status", status],
+    ["#browser-takeover-reconnect", reconnectButton],
+    ["#browser-takeover-clear", clearButton],
+    ["#browser-takeover-stop", stopButton],
+    ["#accounts-message", makeElement("p")],
+    [".tab.active", makeElement("button")],
+  ]);
+  document.querySelector = (selector) => document.nodes.get(selector) ?? null;
+  document.querySelectorAll = (selector) => selector === "[data-close]" ? [closeButton] : [];
+
+  let now = options.startTime ?? 1000;
+  const sockets = [];
+  const revoked = [];
+  let blobSeq = 0;
+  class MockSocket {
+    constructor(url) { this.url = String(url); this.readyState = 0; this.listeners = new Map(); this.sent = []; sockets.push(this); }
+    addEventListener(type, listener, opts = {}) {
+      const entries = this.listeners.get(type) || [];
+      entries.push({ listener, signal: opts?.signal });
+      this.listeners.set(type, entries);
+    }
+    dispatch(type, data) {
+      for (const entry of [...(this.listeners.get(type) || [])]) {
+        if (!entry.signal?.aborted) entry.listener({ type, data });
+      }
+    }
+    send(message) { this.sent.push(JSON.parse(message)); }
+    close() { this.readyState = MockSocket.CLOSED; this.dispatch("close"); }
+  }
+  MockSocket.OPEN = 1;
+  MockSocket.CLOSED = 3;
+  class MockURL extends URL {
+    static createObjectURL() { blobSeq += 1; return `blob:frame-${blobSeq}`; }
+    static revokeObjectURL(value) { revoked.push(value); }
+  }
+  const timers = new Map();
+  let timerSeq = 0;
+  Object.assign(context, {
+    URL: MockURL,
+    WebSocket: MockSocket,
+    AbortController,
+    performance: { now: () => now },
+    setTimeout: (fn) => { timerSeq += 1; timers.set(timerSeq, fn); return timerSeq; },
+    clearTimeout: (id) => { timers.delete(id); },
+    navigator: {},
+    window: { innerWidth: 1280, scrollX: 0, scrollY: 0, location: { href: "http://localhost/", protocol: "http:" }, scrollTo() {} },
+    api: async () => ({ ticket: "ticket-1" }),
+    loadAccounts: async () => {},
+    runCheckin: async () => {},
+    accountsMessage: makeElement("p"),
+  });
+  vm.runInNewContext(dialogsJS, context);
+  const start = appJS.indexOf("  async function openBrowserTakeover(account)");
+  const end = appJS.indexOf("  function renderAccount(account)", start);
+  vm.runInContext(`let activeBrowserTakeover = null;\n${appJS.slice(start, end)}`, context);
+  const flush = async () => { for (let i = 0; i < 12; i += 1) await Promise.resolve(); };
+  const runTimers = () => {
+    const entries = [...timers.entries()];
+    timers.clear();
+    for (const [, fn] of entries) fn();
+  };
+  return {
+    context,
+    dialog,
+    frame,
+    sockets,
+    revoked,
+    flush,
+    runTimers,
+    setNow(value) { now = value; },
+    async open() {
+      await vm.runInContext("openBrowserTakeover({ id: 7 })", context);
+      await flush();
+      const socket = sockets[sockets.length - 1];
+      socket.readyState = MockSocket.OPEN;
+      socket.dispatch("open");
+      return socket;
+    },
+  };
+}
+
+test("browser takeover maps object-fit:contain pillarbox and letterbox coordinates accurately", async () => {
+  // Pillarbox case: 1440x780 desktop where img box is 1280x577.2 around 1280x900 content.
+  const rect = { left: 20, top: 60, width: 1280, height: 577.2 };
+  const renderedH = 577.2;
+  const renderedW = renderedH * (1280 / 900);
+  const offsetX = (1280 - renderedW) / 2;
+  const harness = setupTakeoverHarness({ rect, naturalWidth: 1280, naturalHeight: 900 });
+  const socket = await harness.open();
+  const { frame } = harness;
+
+  // Clicking inside the left black bar is ignored (non-drag).
+  frame.dispatchEvent({ type: "click", clientX: rect.left + offsetX - 10, clientY: rect.top + 200 });
+  frame.dispatchEvent({ type: "pointerdown", pointerId: 1, button: 0, clientX: rect.left + 10, clientY: rect.top + 200, preventDefault() {} });
+  assert.equal(socket.sent.length, 0, "clicking in pillarbox margin must not send events");
+
+  // Slider drag from x=511 to x=769 at y=450 must map within < 0.5px error.
+  const toClientX = (pageX) => rect.left + offsetX + (pageX / 1280) * renderedW;
+  const toClientY = (pageY) => rect.top + (pageY / 900) * renderedH;
+  frame.dispatchEvent({ type: "pointerdown", pointerId: 1, button: 0, clientX: toClientX(511), clientY: toClientY(450), preventDefault() {} });
+  harness.setNow(1020);
+  frame.dispatchEvent({ type: "pointermove", pointerId: 1, pointerType: "mouse", buttons: 1, clientX: toClientX(640), clientY: toClientY(450) });
+  harness.setNow(1040);
+  frame.dispatchEvent({ type: "pointermove", pointerId: 1, pointerType: "mouse", buttons: 1, clientX: toClientX(769), clientY: toClientY(450) });
+  // Dragging past right image edge into right black bar clamps cleanly to x=1280.
+  harness.setNow(1060);
+  frame.dispatchEvent({ type: "pointermove", pointerId: 1, pointerType: "mouse", buttons: 1, clientX: rect.left + rect.width - 5, clientY: toClientY(450) });
+  frame.dispatchEvent({ type: "pointerup", pointerId: 1, clientX: toClientX(769), clientY: toClientY(450) });
+
+  assert.equal(socket.sent[0].type, "mouse_down");
+  assert.ok(Math.abs(socket.sent[0].x - 511) < 0.5, `knob x error too large: ${socket.sent[0].x}`);
+  assert.ok(Math.abs(socket.sent[0].y - 450) < 0.5, `knob y error too large: ${socket.sent[0].y}`);
+  assert.equal(socket.sent[1].type, "move");
+  assert.ok(Math.abs(socket.sent[1].x - 640) < 0.5, `mid x error too large: ${socket.sent[1].x}`);
+  assert.equal(socket.sent[2].type, "move");
+  assert.ok(Math.abs(socket.sent[2].x - 769) < 0.5, `end x error too large: ${socket.sent[2].x}`);
+  assert.equal(socket.sent[3].type, "move");
+  assert.equal(socket.sent[3].x, 1280, "dragging into right pillarbox must clamp to 1280");
+  assert.equal(socket.sent[4].type, "mouse_up");
+  assert.ok(Math.abs(socket.sent[4].x - 769) < 0.5);
+
+  // Letterbox case: narrow tall box 640x800 around 1280x900 content.
+  const narrowRect = { left: 10, top: 20, width: 640, height: 800 };
+  const lb = setupTakeoverHarness({ rect: narrowRect, naturalWidth: 1280, naturalHeight: 900 });
+  const lbSocket = await lb.open();
+  const lbH = 640 / (1280 / 900); // 450
+  const offsetY = (800 - lbH) / 2; // 175
+  // Click in top black bar ignored.
+  lb.frame.dispatchEvent({ type: "click", clientX: narrowRect.left + 320, clientY: narrowRect.top + 50 });
+  assert.equal(lbSocket.sent.length, 0, "clicking in letterbox margin must be ignored");
+  // Click exact center maps to (640, 450).
+  lb.frame.dispatchEvent({ type: "click", clientX: narrowRect.left + 320, clientY: narrowRect.top + offsetY + lbH / 2 });
+  assert.ok(Math.abs(lbSocket.sent[0].x - 640) < 0.5);
+  assert.ok(Math.abs(lbSocket.sent[0].y - 450) < 0.5);
+  // Dragging past bottom black bar clamps to y=900.
+  lb.frame.dispatchEvent({ type: "pointerdown", pointerId: 2, button: 0, clientX: narrowRect.left + 320, clientY: narrowRect.top + offsetY + lbH / 2, preventDefault() {} });
+  lb.setNow(1020);
+  lb.frame.dispatchEvent({ type: "pointermove", pointerId: 2, pointerType: "mouse", buttons: 1, clientX: narrowRect.left + 320, clientY: narrowRect.top + 790 });
+  assert.equal(lbSocket.sent[2].y, 900, "dragging into bottom letterbox must clamp to 900");
+});
+
+test("browser takeover drag sampling, pointer isolation, error resilience, and blob revocation", async () => {
+  const harness = setupTakeoverHarness({ startTime: 1000 });
+  const socket = await harness.open();
+  const { frame, revoked } = harness;
+
+  // 1) Pre-press hover must NOT eat the first drag move right after pointerdown.
+  frame.dispatchEvent({ type: "pointermove", pointerId: 1, pointerType: "mouse", buttons: 0, clientX: 200, clientY: 300 });
+  assert.deepEqual(socket.sent.slice(-1), [{ type: "move", x: 200, y: 300 }]);
+  harness.setNow(1010);
+  const focusBefore = frame.focusCount;
+  // setPointerCapture throwing must NOT prevent mouse_down from sending.
+  frame.setPointerCapture = () => { throw new Error("NotFoundError"); };
+  frame.dispatchEvent({ type: "pointerdown", pointerId: 1, button: 0, clientX: 200, clientY: 300, preventDefault() {} });
+  assert.equal(frame.focusCount, focusBefore + 1, "pointerdown should refocus frame");
+  harness.setNow(1015);
+  frame.dispatchEvent({ type: "pointermove", pointerId: 1, pointerType: "mouse", buttons: 1, clientX: 240, clientY: 300 });
+  // Non-captured pointerId must be ignored during active drag.
+  harness.setNow(1040);
+  frame.dispatchEvent({ type: "pointermove", pointerId: 99, pointerType: "touch", clientX: 900, clientY: 100 });
+  // Within 16ms of 1015 -> throttled into pendingDragPoint, then flushed before mouse_up on pointerup.
+  harness.setNow(1025);
+  frame.dispatchEvent({ type: "pointermove", pointerId: 1, pointerType: "mouse", buttons: 1, clientX: 280, clientY: 300 });
+  harness.setNow(1028);
+  frame.dispatchEvent({ type: "pointerup", pointerId: 1, clientX: 300, clientY: 300 });
+  assert.deepEqual(socket.sent.slice(1), [
+    { type: "mouse_down", x: 200, y: 300 },
+    { type: "move", x: 240, y: 300 },
+    { type: "move", x: 300, y: 300 },
+    { type: "mouse_up", x: 300, y: 300 },
+  ], "first drag move must not be eaten, foreign pointerId must be ignored, and trailing move must flush before mouse_up");
+
+  // 2) After pointerup without a following click (e.g. released outside frame), macrotask clears suppressClick
+  //    so the next standalone click is NOT swallowed.
+  harness.runTimers();
+  frame.dispatchEvent({ type: "click", clientX: 400, clientY: 400 });
+  assert.deepEqual(socket.sent.slice(-1), [{ type: "click", x: 400, y: 400 }]);
+
+  // 3) Mouse pointermove with buttons === 0 during drag triggers automatic mouse_up (anti-sticky).
+  harness.setNow(1100);
+  frame.dispatchEvent({ type: "pointerdown", pointerId: 2, button: 0, clientX: 100, clientY: 100, preventDefault() {} });
+  harness.setNow(1120);
+  frame.dispatchEvent({ type: "pointermove", pointerId: 2, pointerType: "mouse", buttons: 0, clientX: 150, clientY: 100 });
+  assert.deepEqual(socket.sent.slice(-2), [
+    { type: "mouse_down", x: 100, y: 100 },
+    { type: "mouse_up", x: 150, y: 100 },
+  ], "mouse pointermove with buttons===0 must auto-release drag");
+
+  // 4) Second pointerdown while already down releases old press first.
+  harness.setNow(1200);
+  frame.dispatchEvent({ type: "pointerdown", pointerId: 3, button: 0, clientX: 110, clientY: 110, preventDefault() {} });
+  frame.dispatchEvent({ type: "pointerdown", pointerId: 4, button: 0, clientX: 120, clientY: 120, preventDefault() {} });
+  assert.deepEqual(socket.sent.slice(-3), [
+    { type: "mouse_down", x: 110, y: 110 },
+    { type: "mouse_up", x: 110, y: 110 },
+    { type: "mouse_down", x: 120, y: 120 },
+  ]);
+  frame.dispatchEvent({ type: "pointerup", pointerId: 4, clientX: 120, clientY: 120 });
+
+  // 5) Blob URL revocation waits for new frame load event instead of revoking prematurely.
+  socket.dispatch("message", new Blob(["frame-1"]));
+  const firstURL = frame.src;
+  socket.dispatch("message", new Blob(["frame-2"]));
+  assert.notEqual(frame.src, firstURL);
+  assert.equal(revoked.length, 0, "previous blob URL should not be revoked before next frame loads");
+  frame.dispatchEvent({ type: "load" });
+  assert.deepEqual(revoked, [firstURL], "previous blob URL should be revoked once next frame loads");
 });
