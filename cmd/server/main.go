@@ -210,7 +210,7 @@ func run(configPath string) error {
 		if err != nil {
 			return err
 		}
-		return browserManager.ResumeTakeover(ctx, opts, cookies, targetURL, false, true)
+		return browserManager.ResumeTakeover(ctx, opts, cookies, targetURL, false, false)
 	}
 	server := &http.Server{
 		Addr: cfg.Server.Addr,

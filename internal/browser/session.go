@@ -561,6 +561,27 @@ func (s *rodSession) currentGoal() Goal {
 	return s.goal
 }
 
+func (s *rodSession) mergeMissingGoal(g Goal) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.goal.SessionOrigin == "" && g.SessionOrigin != "" {
+		s.goal.SessionOrigin = g.SessionOrigin
+		s.options.Goal.SessionOrigin = g.SessionOrigin
+	}
+	if s.goal.Kind == "" && g.Kind != "" {
+		s.goal.Kind = g.Kind
+		s.options.Goal.Kind = g.Kind
+	}
+	if s.goal.CallbackURL == "" && g.CallbackURL != "" {
+		s.goal.CallbackURL = g.CallbackURL
+		s.options.Goal.CallbackURL = g.CallbackURL
+	}
+	if s.goal.OAuthState == "" && g.OAuthState != "" {
+		s.goal.OAuthState = g.OAuthState
+		s.options.Goal.OAuthState = g.OAuthState
+	}
+}
+
 func (s *rodSession) currentAllowedOrigins() []string {
 	options := s.currentOptions()
 	return append([]string(nil), options.AllowedOrigins...)

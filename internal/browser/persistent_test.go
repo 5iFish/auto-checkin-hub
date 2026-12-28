@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1202,6 +1203,320 @@ func TestTakeoverLoginClearedRequiresStablePositiveAppPage(t *testing.T) {
 	}
 }
 
+func TestTakeoverLoginClearedAcceptsTitlelessJSONAndRejectsBlankPages(t *testing.T) {
+	goal := Goal{Kind: "waf", SessionOrigin: "https://account.example"}
+	jsonPage := State{
+		URL:            "https://account.example/api/status?u_atoken=tok&u_asig=sig",
+		Ready:          true,
+		PageObserved:   true,
+		DocumentStatus: http.StatusOK,
+	}
+	candidate, samples, cleared := nextTakeoverLoginCandidate(jsonPage, "", `{"success":true}`, goal, "", 0)
+	if cleared || samples != 1 || candidate == "" {
+		t.Fatalf("first titleless JSON sample should be pending (samples=1): %q %d %v", candidate, samples, cleared)
+	}
+	candidate, samples, cleared = nextTakeoverLoginCandidate(jsonPage, "", `{"success":true}`, goal, candidate, samples)
+	if !cleared || samples != 2 {
+		t.Fatalf("second stable titleless JSON sample must confirm clearance: %q %d %v", candidate, samples, cleared)
+	}
+
+	// Blank HTTP 200 (both title and body empty) and empty-body HTML shells must remain rejected.
+	for name, tc := range map[string]struct {
+		state State
+		title string
+		body  string
+	}{
+		"blank title and body":     {state: State{URL: jsonPage.URL, Ready: true, PageObserved: false, DocumentStatus: 200}, title: "", body: ""},
+		"whitespace body":          {state: State{URL: jsonPage.URL, Ready: true, PageObserved: true, DocumentStatus: 200}, title: "", body: "   \n\t  "},
+		"title without body":       {state: State{URL: jsonPage.URL, Ready: true, PageObserved: true, DocumentStatus: 200}, title: "Loading...", body: ""},
+		"not ready JSON":           {state: State{URL: jsonPage.URL, Ready: false, PageObserved: true, DocumentStatus: 200}, title: "", body: `{"success":true}`},
+		"WAF interstitial on JSON": {state: State{URL: jsonPage.URL, Ready: true, PageObserved: false, DocumentStatus: 200, Challenge: true}, title: "", body: `{"success":true}`},
+	} {
+		if next, count, ok := nextTakeoverLoginCandidate(tc.state, tc.title, tc.body, goal, "", 0); ok || next != "" || count != 0 {
+			t.Errorf("%s was falsely accepted: %q %d %v", name, next, count, ok)
+		}
+	}
+}
+
+func TestTakeoverLoginCleared401And403OnlyAllowedForSecurityChallengeGoals(t *testing.T) {
+	for _, kind := range []string{"waf", "turnstile"} {
+		goal := Goal{Kind: kind, SessionOrigin: "https://account.example"}
+		for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+			apiState := State{
+				URL:            "https://account.example/api/user/self",
+				Ready:          true,
+				PageObserved:   false,
+				DocumentStatus: status,
+			}
+			c, n, cleared := nextTakeoverLoginCandidate(apiState, "", `{"message":"unauthorized"}`, goal, "", 0)
+			if cleared || n != 1 {
+				t.Fatalf("kind=%s status=%d first sample = (%q,%d,%v), want pending sample 1", kind, status, c, n, cleared)
+			}
+			c, n, cleared = nextTakeoverLoginCandidate(apiState, "", `{"message":"unauthorized"}`, goal, c, n)
+			if !cleared || n != 2 {
+				t.Fatalf("kind=%s status=%d second stable sample did not clear: (%q,%d,%v)", kind, status, c, n, cleared)
+			}
+
+			// Status transition must reset stability counter.
+			okState := State{URL: apiState.URL, Ready: true, PageObserved: true, DocumentStatus: http.StatusOK}
+			_, n2, cleared2 := nextTakeoverLoginCandidate(okState, "", `{"message":"unauthorized"}`, goal, c, 1)
+			if cleared2 || n2 != 1 {
+				t.Fatalf("status change %d->200 did not reset stability counter: n=%d cleared=%v", status, n2, cleared2)
+			}
+		}
+
+		// WAF block page, auth form, auth route, not-ready, or cross-origin 401/403 must still be rejected.
+		for name, bad := range map[string]State{
+			"403 challenge":  {URL: "https://account.example/api/user/self", Ready: true, DocumentStatus: 403, Challenge: true},
+			"401 login form": {URL: "https://account.example/api/user/self", Ready: true, DocumentStatus: 401, LoginRequired: true},
+			"401 totp form":  {URL: "https://account.example/api/user/self", Ready: true, DocumentStatus: 401, TOTPRequired: true},
+			"401 not ready":  {URL: "https://account.example/api/user/self", Ready: false, DocumentStatus: 401},
+			"401 auth route": {URL: "https://account.example/login", Ready: true, DocumentStatus: 401},
+			"401 foreign":    {URL: "https://other.example/api/user/self", Ready: true, DocumentStatus: 401},
+		} {
+			if next, count, ok := nextTakeoverLoginCandidate(bad, "", `{"error":"blocked"}`, goal, "", 0); ok || next != "" || count != 0 {
+				t.Errorf("kind=%s %s was falsely accepted: %q %d %v", kind, name, next, count, ok)
+			}
+		}
+	}
+
+	// login / totp / oauth / browser_action / unset goals must NEVER accept 401 or 403.
+	for _, kind := range []string{"login", "totp", "oauth", "browser_action", ""} {
+		goal := Goal{Kind: kind, SessionOrigin: "https://account.example"}
+		for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+			apiState := State{
+				URL:            "https://account.example/api/user/self",
+				Ready:          true,
+				PageObserved:   false,
+				DocumentStatus: status,
+			}
+			if next, count, ok := nextTakeoverLoginCandidate(apiState, "", `{"message":"unauthorized"}`, goal, "", 0); ok || next != "" || count != 0 {
+				t.Errorf("kind=%q status=%d must reject 401/403: %q %d %v", kind, status, next, count, ok)
+			}
+		}
+	}
+}
+
+func TestTakeoverEffectiveGoalAndOAuthCallbackClearance(t *testing.T) {
+	// EffectiveGoal falls back to entry metadata, enables WAF 401/403 only for challenge-only entries,
+	// and demotes WAF to login when entry.loginRequired is true.
+	challengeOnly := &persistentTakeover{
+		session: &rodSession{},
+		entry: &persistentSession{
+			options:   OpenOptions{Goal: Goal{SessionOrigin: "https://site.example"}},
+			challenge: true,
+		},
+	}
+	if got := challengeOnly.effectiveGoal(); got.Kind != "waf" || got.SessionOrigin != "https://site.example" {
+		t.Fatalf("challenge-only effectiveGoal = %+v, want kind=waf origin=https://site.example", got)
+	}
+
+	loginBlocked := &persistentTakeover{
+		session: &rodSession{goal: Goal{Kind: "waf", SessionOrigin: "https://site.example"}},
+		entry: &persistentSession{
+			options:       OpenOptions{Goal: Goal{Kind: "waf", SessionOrigin: "https://site.example"}},
+			challenge:     true,
+			loginRequired: true,
+		},
+	}
+	if got := loginBlocked.effectiveGoal(); got.Kind != "login" {
+		t.Fatalf("login-blocked effectiveGoal = %+v, want kind=login to block 401/403 clearance", got)
+	}
+
+	// OAuth takeover must NOT clear on github.com or invalid callbacks, and MUST clear on matched callback or app page.
+	oauthGoal := Goal{
+		Kind:          "oauth",
+		SessionOrigin: "https://site.example",
+		CallbackURL:   "https://site.example/oauth/github",
+		OAuthState:    "st-expected",
+	}
+	for name, bad := range map[string]State{
+		"github 2fa page":         {URL: "https://github.com/sessions/two-factor/app", Ready: true, PageObserved: true, DocumentStatus: 200},
+		"github authorize page":   {URL: "https://github.com/login/oauth/authorize?client_id=1", Ready: true, PageObserved: true, DocumentStatus: 200},
+		"callback error param":    {URL: "https://site.example/oauth/github?state=st-expected&error=access_denied", Ready: true, PageObserved: true, DocumentStatus: 200},
+		"callback wrong state":    {URL: "https://site.example/oauth/github?state=wrong&code=abc", Ready: true, PageObserved: true, DocumentStatus: 200},
+		"callback missing code":   {URL: "https://site.example/oauth/github?state=st-expected", Ready: true, PageObserved: true, DocumentStatus: 200},
+		"callback unauthorized":   {URL: "https://site.example/oauth/github?state=st-expected&code=abc", Ready: true, PageObserved: false, DocumentStatus: 401},
+	} {
+		if next, count, ok := nextTakeoverLoginCandidate(bad, "OAuth", "ok", oauthGoal, "", 0); ok || next != "" || count != 0 {
+			t.Errorf("oauth %s was falsely cleared: %q %d %v", name, next, count, ok)
+		}
+	}
+
+	matchedCallback := State{
+		URL:            "https://site.example/oauth/github?state=st-expected&code=valid-code",
+		Ready:          true,
+		PageObserved:   true,
+		DocumentStatus: 200,
+	}
+	c, n, cleared := nextTakeoverLoginCandidate(matchedCallback, "", "ok", oauthGoal, "", 0)
+	if cleared || n != 1 {
+		t.Fatalf("first matched OAuth callback sample = (%q,%d,%v)", c, n, cleared)
+	}
+	if _, n, cleared = nextTakeoverLoginCandidate(matchedCallback, "", "ok", oauthGoal, c, n); !cleared || n != 2 {
+		t.Fatalf("second stable matched OAuth callback did not clear: n=%d cleared=%v", n, cleared)
+	}
+}
+
+func TestTakeoverLoginClearedRealChromiumJSONAnd401Endpoints(t *testing.T) {
+	bin, found := launcher.LookPath()
+	if !found {
+		t.Skip("requires Chromium")
+	}
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/status":
+			http.SetCookie(w, &http.Cookie{Name: "acw_sc__v2", Value: "waf_passed", Path: "/"})
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, `{"success":true,"data":{"version":"1.0"}}`)
+		case "/api/user/self":
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprint(w, `{"success":false,"message":"unauthorized"}`)
+		case "/blank":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			fmt.Fprint(w, aliyunWAFPage)
+		}
+	}))
+	defer site.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	t.Run("titleless JSON 200 clears takeover and saves resident state", func(t *testing.T) {
+		var savedCount atomic.Int32
+		var savedMu sync.Mutex
+		var lastSaved []byte
+		manager := NewManager(Config{
+			DataDir: t.TempDir(),
+			Binary:  bin,
+			SaveResidentState: func(accountID int64, state []byte) error {
+				if accountID == 2 && len(state) > 0 {
+					savedCount.Add(1)
+					savedMu.Lock()
+					lastSaved = append([]byte(nil), state...)
+					savedMu.Unlock()
+				}
+				return nil
+			},
+		})
+		defer manager.Close()
+		opts := OpenOptions{
+			AccountID:      2,
+			ProfileKey:     "account:2",
+			AllowedOrigins: []string{site.URL},
+			Goal:           Goal{Kind: "waf", SessionOrigin: site.URL},
+		}
+		sess, err := manager.Open(ctx, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sess.Navigate(ctx, site.URL+"/waf"); err != nil {
+			t.Fatal(err)
+		}
+		if err := sess.(interface{ PromoteResident(State) error }).PromoteResident(State{URL: site.URL + "/waf", Challenge: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := sess.Close(); err != nil {
+			t.Fatal(err)
+		}
+		takeover, err := manager.AcquirePersistentTakeover(2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer takeover.Close()
+		pt := takeover.(*persistentTakeover)
+		if err := pt.session.Navigate(ctx, site.URL+"/api/status?u_atoken=abc&u_asig=def"); err != nil {
+			t.Fatal(err)
+		}
+		savedBeforeClear := savedCount.Load()
+		cleared, err := takeover.LoginCleared(ctx)
+		if err != nil || cleared {
+			t.Fatalf("first JSON sample must not immediately clear: cleared=%v err=%v", cleared, err)
+		}
+		if savedCount.Load() != savedBeforeClear {
+			t.Fatalf("first JSON sample must not persist cleared state: before=%d after=%d", savedBeforeClear, savedCount.Load())
+		}
+		cleared, err = takeover.LoginCleared(ctx)
+		if err != nil || !cleared {
+			t.Fatalf("second stable JSON sample must clear takeover: cleared=%v err=%v", cleared, err)
+		}
+		if savedCount.Load() != savedBeforeClear+1 {
+			t.Fatalf("expected LoginCleared to invoke SaveResidentState once, before=%d after=%d", savedBeforeClear, savedCount.Load())
+		}
+		savedMu.Lock()
+		savedPayload := string(lastSaved)
+		savedMu.Unlock()
+		if !strings.Contains(savedPayload, "waf_passed") {
+			t.Fatalf("expected saved resident state to include WAF cookie, got %s", savedPayload)
+		}
+	})
+
+	t.Run("non-challenge 401 API clears WAF takeover but not login takeover", func(t *testing.T) {
+		for _, tc := range []struct {
+			kind       string
+			loginReq   bool
+			wantClear  bool
+			accountID  int64
+		}{
+			{kind: "waf", loginReq: false, wantClear: true, accountID: 3},
+			{kind: "login", loginReq: true, wantClear: false, accountID: 4},
+		} {
+			manager := NewManager(Config{DataDir: t.TempDir(), Binary: bin})
+			opts := OpenOptions{
+				AccountID:      tc.accountID,
+				ProfileKey:     fmt.Sprintf("account:%d", tc.accountID),
+				AllowedOrigins: []string{site.URL},
+				Goal:           Goal{Kind: tc.kind, SessionOrigin: site.URL},
+			}
+			sess, err := manager.Open(ctx, opts)
+			if err != nil {
+				manager.Close()
+				t.Fatal(err)
+			}
+			if err := sess.Navigate(ctx, site.URL+"/api/user/self"); err != nil {
+				sess.Close()
+				manager.Close()
+				t.Fatal(err)
+			}
+			if err := sess.(interface{ PromoteResident(State) error }).PromoteResident(State{
+				URL:           site.URL + "/api/user/self",
+				Challenge:     !tc.loginReq,
+				LoginRequired: tc.loginReq,
+			}); err != nil {
+				sess.Close()
+				manager.Close()
+				t.Fatal(err)
+			}
+			_ = sess.Close()
+			takeover, err := manager.AcquirePersistentTakeover(tc.accountID)
+			if err != nil {
+				manager.Close()
+				t.Fatal(err)
+			}
+			_, err = takeover.LoginCleared(ctx)
+			if err != nil {
+				takeover.Close()
+				manager.Close()
+				t.Fatal(err)
+			}
+			cleared, err := takeover.LoginCleared(ctx)
+			takeover.Close()
+			manager.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cleared != tc.wantClear {
+				t.Fatalf("kind=%s 401 LoginCleared=%v, want %v", tc.kind, cleared, tc.wantClear)
+			}
+		}
+	})
+}
+
 func TestTakeoverKeyEventsIncludeCDPKeyMetadata(t *testing.T) {
 	for _, test := range []struct {
 		key      string
@@ -1697,5 +2012,68 @@ func TestDormantTakeoverSurvivesEvictionAndIdleTTLAndResumesOnDemand(t *testing.
 	}
 	if maxLive.Load() > 1 {
 		t.Fatalf("strict single-Chromium cap violated: maxLive=%d", maxLive.Load())
+	}
+}
+
+func TestDormantTakeoverPreservesGoalKindAndSessionOriginOnResume(t *testing.T) {
+	manager := NewManager(Config{DataDir: t.TempDir()})
+	defer manager.Close()
+
+	var openedOptions []OpenOptions
+	manager.openSession = func(_ context.Context, opts OpenOptions) (Session, error) {
+		openedOptions = append(openedOptions, opts)
+		return &trackingResumeSession{
+			retainedTestSession: retainedTestSession{alive: true},
+		}, nil
+	}
+
+	opts2 := OpenOptions{
+		AccountID:      2,
+		ProfileKey:     "account:2",
+		AllowedOrigins: []string{"https://site.test", "https://github.com"},
+		Goal:           Goal{Kind: "oauth", SessionOrigin: "https://site.test"},
+	}
+	opts9 := OpenOptions{
+		AccountID:      9,
+		ProfileKey:     "account:9",
+		AllowedOrigins: []string{"https://other.test"},
+	}
+
+	// Account 2 blocks on GitHub 2FA (oauth goal, loginRequired=true) and is evicted by account 9.
+	s2, err := manager.Open(context.Background(), opts2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.(interface{ PromoteResident(State) error }).PromoteResident(State{
+		URL:          "https://github.com/sessions/two-factor/app",
+		TOTPRequired: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s9, err := manager.Open(context.Background(), opts9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s9.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// BuildTakeoverSpec defaults to Kind="waf", but ResumeTakeover must restore saved Goal.Kind="oauth"
+	// and SessionOrigin="https://site.test" from dormant state.
+	fallbackOpts := OpenOptions{
+		AccountID:      2,
+		ProfileKey:     "account:2",
+		AllowedOrigins: []string{"https://site.test", "https://github.com"},
+		Goal:           Goal{Kind: "waf", SessionOrigin: "https://site.test"},
+	}
+	if err := manager.ResumeTakeover(context.Background(), fallbackOpts, nil, "", false, false); err != nil {
+		t.Fatalf("ResumeTakeover failed: %v", err)
+	}
+	lastOpened := openedOptions[len(openedOptions)-1]
+	if lastOpened.Goal.Kind != "oauth" || lastOpened.Goal.SessionOrigin != "https://site.test" {
+		t.Fatalf("ResumeTakeover lost dormant goal context: got %+v, want kind=oauth origin=https://site.test", lastOpened.Goal)
 	}
 }

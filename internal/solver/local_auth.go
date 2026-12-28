@@ -3,13 +3,21 @@ package solver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/5iFish/auto-checkin-hub/internal/browser"
 	"github.com/5iFish/auto-checkin-hub/internal/totp"
+)
+
+var (
+	errLocalTOTPNotConfigured      = errors.New("需要 TOTP 但未配置本地密钥")
+	errLocalTOTPAlreadySubmitted   = errors.New("同一时间步长的 TOTP 验证码已提交过")
+	errLocalLoginAttemptsExhausted = errors.New("本地登录尝试已达到上限")
 )
 
 func (f *roundFSM) handleLocalAuthFilling(ctx context.Context) (bool, Result, error) {
@@ -21,17 +29,25 @@ func (f *roundFSM) handleLocalAuthFilling(ctx context.Context) (bool, Result, er
 	wasTOTP := state.TOTPRequired
 	loginURL := state.URL
 	handled, err := f.solver.localLogin(ctx, f.session, f.access, state, f.loginAttempts)
+	escalateTOTPManual := wasTOTP && (errors.Is(err, errLocalTOTPNotConfigured) ||
+		errors.Is(err, errLocalTOTPAlreadySubmitted) ||
+		errors.Is(err, errLocalLoginAttemptsExhausted) ||
+		(err == nil && !handled))
 	status := "pending"
-	if err != nil {
+	if escalateTOTPManual {
+		status = "manual_required"
+	} else if err != nil {
 		status = "failed"
-	}
-	if handled {
+	} else if handled {
 		status = "submitted"
 		f.loginOccurred = true
 	}
 	log.Printf("solver local_login account=%d round=%d step=%d totp=%v status=%s duration_ms=%d", f.access.AccountID, f.round, f.step, wasTOTP, status, time.Since(loginStart).Milliseconds())
 	if e := f.solver.trace(ctx, f.request, f.access, f.round, f.step, "local_login", status, "", f.stepStart, nil, nil, nil); e != nil {
 		return true, Result{}, e
+	}
+	if escalateTOTPManual {
+		return true, Result{}, f.manualVerification(ctx, f.step, "totp_manual_required")
 	}
 	if err != nil {
 		return true, Result{}, err
@@ -50,7 +66,7 @@ func (f *roundFSM) handleLocalAuthFilling(ctx context.Context) (bool, Result, er
 	if err := f.checkDocument(ctx, next, "post_login", f.step); err != nil {
 		return true, Result{}, err
 	}
-	if f.access.Goal.AuthSubmittedURL != "" && next.Completed && !next.Challenge && next.DocumentStatus < 500 {
+	if (f.access.Goal.AuthSubmittedURL != "" || f.access.Goal.Kind == "oauth") && next.Completed && !next.Challenge && next.DocumentStatus < 500 {
 		if err := f.solver.trace(ctx, f.request, f.access, f.round, f.step, "post_login", "done", "", f.stepStart, nil, nil, nil); err != nil {
 			return true, Result{}, err
 		}
@@ -119,21 +135,33 @@ func (s *Solver) localLogin(ctx context.Context, session browser.Session, a Acce
 		}
 		stage := origin + ":" + strconv.FormatBool(state.TOTPRequired)
 		if attempts[stage] >= 2 {
-			return false, errors.New("本地登录尝试已达到上限")
+			return false, errLocalLoginAttemptsExhausted
 		}
 		input := login.Input
 		input.Origin = origin
+		totpStepKey := ""
 		if state.TOTPRequired {
-			if login.TOTPSecret == "" {
-				return false, errors.New("需要 TOTP 但未配置本地密钥")
+			if strings.TrimSpace(login.TOTPSecret) == "" {
+				return false, errLocalTOTPNotConfigured
 			}
-			code, err := totp.GenerateAt(login.TOTPSecret, s.options.Now(), login.TOTPOptions)
+			period := login.TOTPOptions.Period
+			if period <= 0 {
+				period = 30 * time.Second
+			}
+			now := s.options.Now()
+			totpStepKey = fmt.Sprintf("%s:totp_step:%d", origin, now.Unix()/int64(period/time.Second))
+			if attempts[totpStepKey] > 0 {
+				return false, errLocalTOTPAlreadySubmitted
+			}
+			code, err := totp.GenerateAt(login.TOTPSecret, now, login.TOTPOptions)
 			if err != nil {
 				return false, errors.New("本地 TOTP 配置无效")
 			}
 			input.OTP = code
-			input.Username = ""
-			input.Password = ""
+			if !state.LoginRequired {
+				input.Username = ""
+				input.Password = ""
+			}
 		} else {
 			input.OTP = ""
 		}
@@ -141,6 +169,9 @@ func (s *Solver) localLogin(ctx context.Context, session browser.Session, a Acce
 		handled, err := session.FillLogin(ctx, input)
 		if err != nil {
 			return false, errors.New("本地浏览器登录提交失败")
+		}
+		if handled && totpStepKey != "" {
+			attempts[totpStepKey]++
 		}
 		return handled, nil
 	}

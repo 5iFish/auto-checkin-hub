@@ -380,8 +380,24 @@ const inspectScript = `(goal) => {
  // 提交控件被站点锁定（disabled）时本地登录必然无效，由调用方决定是否等待。
  const submits=all('button[type="submit"],input[type="submit"]');
  const submitLocked=submits.length>0&&submits.every(e=>e.disabled||e.getAttribute('aria-disabled')==='true');
- const login=has('input[type="password"]');
- const otp=has('input[autocomplete="one-time-code"],input[name="otp"],input[name="totp"]');
+ const otpSelector='input[autocomplete="one-time-code"],input[name="otp"],input[name="totp"],input[name="app_otp"],input#app_totp,input[name="sms_otp"],input#sms_totp,input[name="otp_code"],input[name="totp_code"],input[name="verification_code"],input[name="two_factor_code"],input[name="2fa_code"],input[name="mfa_code"]';
+ const otpAttrRe=/(?:^|[-_])(?:totp|otp|2fa|mfa|two.?factor)(?:$|[-_]|code|token|input|field)|(?:^|[-_])verification.?code(?:$|[-_])/i;
+ const nonOTPInputTypeRe=/^(?:hidden|checkbox|radio|button|submit|reset|file|image|range|color|email|search|url)$/i;
+ const isOTPInput=e=>{
+  if(!e||(e.tagName||'').toUpperCase()!=='INPUT')return false;
+  if(nonOTPInputTypeRe.test(e.type||''))return false;
+  if(!visible(e))return false;
+  if(e.matches(otpSelector))return true;
+  const key=((e.name||'')+' '+(e.id||'')).trim();
+  return key!==''&&otpAttrRe.test(key);
+ };
+ const inputs=all('input');
+ const otpInputs=inputs.filter(isOTPInput);
+ const otpSet=new Set(otpInputs);
+ const login=inputs.some(e=>(e.type||'').toLowerCase()==='password'&&visible(e)&&!otpSet.has(e));
+ const path=(location.pathname||'').toLowerCase();
+ const twoFactorRoute=!/\/settings(?:\/|$)/.test(path)&&/(?:^|\/)(?:sessions\/two-factor(?:\/|$)|two-factor(?:\/|$)|sessions\/verified-device(?:\/|$)|2fa(?:\/|$)|mfa(?:\/|$)|totp(?:\/|$))/.test(path);
+ const otp=otpInputs.length>0||(!login&&twoFactorRoute);
  let token='';if(goal.TokenSelector){const e=all(goal.TokenSelector)[0];if(e)token=e.value||e.textContent||'';}
  const bodyText=((document.body&&document.body.innerText)||'').trim().slice(0,1500);
  const lowerBody=bodyText.toLowerCase();
@@ -395,13 +411,57 @@ const inspectScript = `(goal) => {
 const fillScript = `(login) => {
  if(location.origin.toLowerCase()!==login.Origin.toLowerCase())return false;
  const roots=[document];for(let i=0;i<roots.length;i++){for(const e of roots[i].querySelectorAll('*'))if(e.shadowRoot)roots.push(e.shadowRoot);}
- const query=s=>{for(const r of roots){const e=r.querySelector(s);if(e)return e;}return null;};
- const put=(selector,value)=>{if(!value)return false;const e=query(selector);if(!e)return false;if(e.form&&new URL(e.form.action||location.href,location.href).origin.toLowerCase()!==login.Origin.toLowerCase())throw new Error('cross-origin form blocked');const r=e.getBoundingClientRect();if(!r.width||!r.height)return false;const proto=e instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(proto,'value').set.call(e,value);e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));return true;};
+ const visible=e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'};
+ const queryVisible=(s,scope)=>{
+  const list=scope?[scope]:roots;
+  for(const r of list){for(const e of r.querySelectorAll(s)){if(visible(e))return e;}}
+  return null;
+ };
+ const query=(s,scope)=>{
+  const hit=queryVisible(s,scope);
+  if(hit)return hit;
+  const list=scope?[scope]:roots;
+  for(const r of list){const e=r.querySelector(s);if(e)return e;}
+  return null;
+ };
+ const otpSelector='input[autocomplete="one-time-code"],input[name="otp"],input[name="totp"],input[name="app_otp"],input#app_totp,input[name="sms_otp"],input#sms_totp,input[name="otp_code"],input[name="totp_code"],input[name="verification_code"],input[name="two_factor_code"],input[name="2fa_code"],input[name="mfa_code"]';
+ const otpAttrRe=/(?:^|[-_])(?:totp|otp|2fa|mfa|two.?factor)(?:$|[-_]|code|token|input|field)|(?:^|[-_])verification.?code(?:$|[-_])/i;
+ const nonOTPInputTypeRe=/^(?:hidden|checkbox|radio|button|submit|reset|file|image|range|color|email|search|url)$/i;
+ const findOTP=()=>{
+  if(login.OTPSelector)return queryVisible(login.OTPSelector);
+  const direct=queryVisible(otpSelector);
+  if(direct)return direct;
+  for(const r of roots){
+   for(const e of r.querySelectorAll('input')){
+    if(nonOTPInputTypeRe.test(e.type||'')||!visible(e))continue;
+    const key=((e.name||'')+' '+(e.id||'')).trim();
+    if(key!==''&&otpAttrRe.test(key))return e;
+   }
+  }
+  return null;
+ };
+ let filledForm=null;
+ const applyValue=(e,value)=>{
+  if(!e||!value)return false;
+  if(e.form&&new URL(e.form.action||location.href,location.href).origin.toLowerCase()!==login.Origin.toLowerCase())throw new Error('cross-origin form blocked');
+  const r=e.getBoundingClientRect();if(!r.width||!r.height)return false;
+  const proto=e instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(proto,'value').set.call(e,value);
+  e.dispatchEvent(new Event('input',{bubbles:true}));
+  e.dispatchEvent(new Event('change',{bubbles:true}));
+  if(e.form)filledForm=e.form;
+  return true;
+ };
+ const put=(selector,value)=>{if(!value)return false;return applyValue(queryVisible(selector),value);};
  let changed=false;
  changed=put(login.UsernameSelector||'input[autocomplete="username"],input[name="login"],input[name="username"],input[type="email"]',login.Username)||changed;
  changed=put(login.PasswordSelector||'input[type="password"]',login.Password)||changed;
- changed=put(login.OTPSelector||'input[autocomplete="one-time-code"],input[name="otp"],input[name="totp"]',login.OTP)||changed;
+ if(login.OTP){changed=applyValue(findOTP(),login.OTP)||changed;}
  // 提交按钮仍被挑战锁定（disabled）时不得点击：此时提交必然失败，只会白白消耗登录次数。
- if(changed){const submit=query(login.SubmitSelector||'button[type="submit"],input[type="submit"]');if(submit&&!submit.disabled&&submit.getAttribute('aria-disabled')!=='true')submit.click();}
+ if(changed){
+  const submitSelector=login.SubmitSelector||'button[type="submit"],input[type="submit"]';
+  const submit=(filledForm&&query(submitSelector,filledForm))||query(submitSelector);
+  if(submit&&!submit.disabled&&submit.getAttribute('aria-disabled')!=='true')submit.click();
+ }
  return changed;
 }`

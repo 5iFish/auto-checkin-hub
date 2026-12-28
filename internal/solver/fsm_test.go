@@ -814,3 +814,249 @@ func TestFSMNoProgressScrollLoopFeedsHintThenEarlyStopsAsPermanent(t *testing.T)
 		}
 	})
 }
+
+type fsmAuthStepSession struct {
+	*fsmTestSession
+	fills    []browser.LoginInput
+	onFill   func(*fsmAuthStepSession, browser.LoginInput) (bool, error)
+	curState browser.State
+}
+
+func (s *fsmAuthStepSession) Observe(context.Context, browser.Goal) (browser.State, error) {
+	return s.curState, nil
+}
+
+func (s *fsmAuthStepSession) FillLogin(_ context.Context, in browser.LoginInput) (bool, error) {
+	s.fills = append(s.fills, in)
+	if s.onFill != nil {
+		return s.onFill(s, in)
+	}
+	return true, nil
+}
+
+func TestFSMMultiStepOAuthGitHub2FAFlows(t *testing.T) {
+	const (
+		ghLoginURL    = "https://github.com/login"
+		gh2FAURL      = "https://github.com/sessions/two-factor/app"
+		ghPasskeyURL  = "https://github.com/sessions/two-factor/webauthn"
+		callbackURL   = "https://site.test/oauth/github"
+		callbackState = "st-expected"
+		totpSecret    = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" // Produces "287082" at time.Unix(59, 0)
+	)
+
+	t.Run("configured oauth_totp_secret auto-fills step 2 and completes with zero VLM calls", func(t *testing.T) {
+		sess := &fsmAuthStepSession{
+			fsmTestSession: &fsmTestSession{
+				cookies: []browser.Cookie{
+					{Name: "user_session", Value: "gh-ok", Domain: "github.com", Path: "/"},
+					{Name: "session", Value: "site-ok", Domain: "site.test", Path: "/"},
+				},
+			},
+			curState: browser.State{URL: ghLoginURL, DocumentStatus: http.StatusOK, Ready: true, LoginRequired: true},
+		}
+		sess.onFill = func(s *fsmAuthStepSession, in browser.LoginInput) (bool, error) {
+			if in.Password != "" {
+				s.curState = browser.State{URL: gh2FAURL, DocumentStatus: http.StatusOK, Ready: true, TOTPRequired: true}
+				return true, nil
+			}
+			if in.OTP != "287082" || in.Username != "" || in.Password != "" {
+				t.Errorf("unexpected step-2 TOTP fill input: %+v", in)
+			}
+			s.curState = browser.State{
+				URL:            callbackURL + "?state=" + callbackState + "&code=gh-code-123",
+				DocumentStatus: http.StatusOK,
+				Ready:          true,
+				PageObserved:   true,
+				Completed:      true,
+				Code:           "gh-code-123",
+			}
+			return true, nil
+		}
+		vision := &fsmTestVision{decisions: []llm.Decision{{Action: llm.ActionRetry}}}
+		s, err := New(Options{
+			Browser:       fsmTestFactory{session: sess},
+			Vision:        vision,
+			MaxSteps:      5,
+			PassiveChecks: 1,
+			PollInterval:  time.Millisecond,
+			Now:           func() time.Time { return time.Unix(59, 0) },
+			Sleep:         func(context.Context, time.Duration) error { return nil },
+			Resolve: func(context.Context, provider.ChallengeRequest) (Access, error) {
+				return Access{
+					AccountID:      2,
+					ProfileKey:     "account:2",
+					AllowedOrigins: []string{"https://site.test", "https://github.com"},
+					Goal:           browser.Goal{Kind: "oauth", SessionOrigin: "https://site.test", CallbackURL: callbackURL, OAuthState: callbackState},
+					Logins: []Login{{
+						Input:      browser.LoginInput{Origin: "https://github.com", Username: "gh-user", Password: "gh-password"},
+						TOTPSecret: totpSecret,
+					}},
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{
+			AccountID: 2,
+			Type:      provider.ChallengeOAuth,
+			URL:       ghLoginURL,
+		})
+		if err != nil {
+			t.Fatalf("expected OAuth 2FA auto-fill to succeed, got %v", err)
+		}
+		if res.Solution.Code != "gh-code-123" || len(sess.fills) != 2 || len(vision.attempts) != 0 {
+			t.Fatalf("unexpected result: code=%q fills=%d vlm=%d", res.Solution.Code, len(sess.fills), len(vision.attempts))
+		}
+	})
+
+	t.Run("missing oauth_totp_secret escalates immediately to ErrManualVerificationRequired and promotes resident", func(t *testing.T) {
+		sess := &fsmAuthStepSession{
+			fsmTestSession: &fsmTestSession{},
+			curState:       browser.State{URL: ghLoginURL, DocumentStatus: http.StatusOK, Ready: true, LoginRequired: true},
+		}
+		sess.onFill = func(s *fsmAuthStepSession, in browser.LoginInput) (bool, error) {
+			s.curState = browser.State{URL: gh2FAURL, DocumentStatus: http.StatusOK, Ready: true, TOTPRequired: true}
+			return true, nil
+		}
+		vision := &fsmTestVision{decisions: []llm.Decision{{Action: llm.ActionRetry}}}
+		s, err := New(Options{
+			Browser:       fsmTestFactory{session: sess},
+			Vision:        vision,
+			MaxSteps:      5,
+			PassiveChecks: 1,
+			PollInterval:  time.Millisecond,
+			Now:           func() time.Time { return time.Unix(59, 0) },
+			Sleep:         func(context.Context, time.Duration) error { return nil },
+			Resolve: func(context.Context, provider.ChallengeRequest) (Access, error) {
+				return Access{
+					AccountID:      2,
+					ProfileKey:     "account:2",
+					AllowedOrigins: []string{"https://site.test", "https://github.com"},
+					Goal:           browser.Goal{Kind: "oauth", SessionOrigin: "https://site.test", CallbackURL: callbackURL, OAuthState: callbackState},
+					Logins: []Login{{
+						Input:      browser.LoginInput{Origin: "https://github.com", Username: "gh-user", Password: "gh-password"},
+						TOTPSecret: "",
+					}},
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.SolveDetailed(context.Background(), provider.ChallengeRequest{
+			AccountID: 2,
+			Type:      provider.ChallengeOAuth,
+			URL:       ghLoginURL,
+		})
+		if !errors.Is(err, provider.ErrManualVerificationRequired) {
+			t.Fatalf("expected ErrManualVerificationRequired when oauth_totp_secret is missing, got %v", err)
+		}
+		var classified *ClassifiedError
+		if !errors.As(err, &classified) || classified.Category != "manual_verification_required" || !classified.NonRetryable() {
+			t.Fatalf("expected permanent manual_verification_required error, got %v", err)
+		}
+		if len(vision.attempts) != 0 {
+			t.Fatalf("must not call VLM on missing TOTP secret (would risk static_retry_loop), got %d VLM calls", len(vision.attempts))
+		}
+		if len(sess.fills) != 1 {
+			t.Fatalf("expected only password fill before TOTP manual escalation, got %d fills", len(sess.fills))
+		}
+		if len(sess.promotedStates) != 1 || !sess.promotedStates[0].TOTPRequired || sess.promotedStates[0].URL != gh2FAURL {
+			t.Fatalf("expected resident session promoted on 2FA page, got %+v", sess.promotedStates)
+		}
+	})
+
+	t.Run("same 30s TOTP step is never resubmitted and escalates to manual takeover", func(t *testing.T) {
+		sess := &fsmAuthStepSession{
+			fsmTestSession: &fsmTestSession{},
+			curState:       browser.State{URL: gh2FAURL, DocumentStatus: http.StatusOK, Ready: true, TOTPRequired: true},
+		}
+		sess.onFill = func(s *fsmAuthStepSession, in browser.LoginInput) (bool, error) {
+			// Page remains on /sessions/two-factor/app after TOTP submit (e.g. rejected or delayed).
+			return true, nil
+		}
+		vision := &fsmTestVision{decisions: []llm.Decision{{Action: llm.ActionRetry}}}
+		s, err := New(Options{
+			Browser:       fsmTestFactory{session: sess},
+			Vision:        vision,
+			MaxSteps:      5,
+			PassiveChecks: 1,
+			PollInterval:  time.Millisecond,
+			Now:           func() time.Time { return time.Unix(59, 0) },
+			Sleep:         func(context.Context, time.Duration) error { return nil },
+			Resolve: func(context.Context, provider.ChallengeRequest) (Access, error) {
+				return Access{
+					AccountID:      2,
+					ProfileKey:     "account:2",
+					AllowedOrigins: []string{"https://site.test", "https://github.com"},
+					Goal:           browser.Goal{Kind: "oauth", SessionOrigin: "https://site.test", CallbackURL: callbackURL, OAuthState: callbackState},
+					Logins: []Login{{
+						Input:      browser.LoginInput{Origin: "https://github.com", Username: "gh-user", Password: "gh-password"},
+						TOTPSecret: totpSecret,
+					}},
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.SolveDetailed(context.Background(), provider.ChallengeRequest{
+			AccountID: 2,
+			Type:      provider.ChallengeOAuth,
+			URL:       gh2FAURL,
+		})
+		if !errors.Is(err, provider.ErrManualVerificationRequired) {
+			t.Fatalf("expected ErrManualVerificationRequired after same-step TOTP remained on 2FA page, got %v", err)
+		}
+		if len(sess.fills) != 1 || len(vision.attempts) != 0 || len(sess.promotedStates) != 1 {
+			t.Fatalf("expected 1 TOTP fill, 0 VLM calls, 1 resident promotion; got fills=%d vlm=%d promoted=%d", len(sess.fills), len(vision.attempts), len(sess.promotedStates))
+		}
+	})
+
+	t.Run("unfillable passkey 2FA page escalates to manual takeover even when totp secret is set", func(t *testing.T) {
+		sess := &fsmAuthStepSession{
+			fsmTestSession: &fsmTestSession{},
+			curState:       browser.State{URL: ghPasskeyURL, DocumentStatus: http.StatusOK, Ready: true, TOTPRequired: true},
+		}
+		sess.onFill = func(s *fsmAuthStepSession, in browser.LoginInput) (bool, error) {
+			return false, nil
+		}
+		vision := &fsmTestVision{decisions: []llm.Decision{{Action: llm.ActionRetry}}}
+		s, err := New(Options{
+			Browser:       fsmTestFactory{session: sess},
+			Vision:        vision,
+			MaxSteps:      5,
+			PassiveChecks: 1,
+			PollInterval:  time.Millisecond,
+			Now:           func() time.Time { return time.Unix(59, 0) },
+			Sleep:         func(context.Context, time.Duration) error { return nil },
+			Resolve: func(context.Context, provider.ChallengeRequest) (Access, error) {
+				return Access{
+					AccountID:      2,
+					ProfileKey:     "account:2",
+					AllowedOrigins: []string{"https://site.test", "https://github.com"},
+					Goal:           browser.Goal{Kind: "oauth", SessionOrigin: "https://site.test", CallbackURL: callbackURL, OAuthState: callbackState},
+					Logins: []Login{{
+						Input:      browser.LoginInput{Origin: "https://github.com", Username: "gh-user", Password: "gh-password"},
+						TOTPSecret: totpSecret,
+					}},
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.SolveDetailed(context.Background(), provider.ChallengeRequest{
+			AccountID: 2,
+			Type:      provider.ChallengeOAuth,
+			URL:       ghPasskeyURL,
+		})
+		if !errors.Is(err, provider.ErrManualVerificationRequired) {
+			t.Fatalf("expected ErrManualVerificationRequired on unfillable passkey 2FA page, got %v", err)
+		}
+		if len(vision.attempts) != 0 || len(sess.promotedStates) != 1 {
+			t.Fatalf("expected 0 VLM calls and resident promotion, got vlm=%d promoted=%d", len(vision.attempts), len(sess.promotedStates))
+		}
+	})
+}

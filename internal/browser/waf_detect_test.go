@@ -358,3 +358,108 @@ const b=document.querySelector('button[type=submit]');if(b)b.disabled=false;
 		t.Fatalf("登录框应被识别: %+v", state)
 	}
 }
+
+func TestGitHubTwoFactorDetectionAndAutoFill(t *testing.T) {
+	bin, found := launcher.LookPath()
+	if !found {
+		t.Skip("没有系统 Chrome/Chromium/Edge")
+	}
+	var submittedOTP string
+	var wrongFormSubmitted bool
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		switch r.URL.Path {
+		case "/sessions/two-factor/app":
+			fmt.Fprint(w, `<!doctype html><html><head><title>Two-factor authentication · GitHub</title></head>
+<body>
+<form action="/wrong-form" method="post"><button type="submit">Sign out</button></form>
+<form action="/sessions/two-factor" method="post">
+  <input type="text" name="app_otp" id="app_totp" autocomplete="off" inputmode="numeric" placeholder="XXXXXX">
+  <button type="submit">Verify</button>
+</form>
+</body></html>`)
+		case "/wrong-form":
+			wrongFormSubmitted = true
+			fmt.Fprint(w, `<!doctype html><html><body>wrong</body></html>`)
+		case "/sessions/two-factor":
+			_ = r.ParseForm()
+			submittedOTP = r.Form.Get("app_otp")
+			http.Redirect(w, r, "/authorized", http.StatusFound)
+		case "/authorized":
+			fmt.Fprint(w, `<!doctype html><html><head><title>Authorized</title></head><body><div id="ok">Verified</div></body></html>`)
+		case "/sessions/two-factor/webauthn":
+			fmt.Fprint(w, `<!doctype html><html><head><title>Two-factor authentication · GitHub</title></head>
+<body><h1>Two-factor authentication</h1><button type="button">Use passkey</button></body></html>`)
+		case "/redeem":
+			fmt.Fprint(w, `<!doctype html><html><head><title>Redeem</title></head>
+<body><input id="rootpath" name="rootpath"><input id="redeem_code" name="redeem_code"></body></html>`)
+		default:
+			fmt.Fprint(w, `<!doctype html><html><body>ok</body></html>`)
+		}
+	}))
+	defer site.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	manager := NewManager(Config{DataDir: t.TempDir(), Binary: bin})
+	defer manager.Close()
+	session, err := manager.Open(ctx, OpenOptions{
+		ProfileKey:     "github-2fa-detect",
+		AllowedOrigins: []string{site.URL},
+		Goal:           Goal{Kind: "oauth"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	// 1) Ordinary inputs containing "otp" as a substring ("rootpath") or "redeem_code" must NOT trigger TOTPRequired.
+	if err := session.Navigate(ctx, site.URL+"/redeem"); err != nil {
+		t.Fatal(err)
+	}
+	redeemState, err := session.Observe(ctx, Goal{Kind: "browser_action"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if redeemState.TOTPRequired || redeemState.LoginRequired {
+		t.Fatalf("ordinary inputs falsely flagged as TOTP/Login: %+v", redeemState)
+	}
+
+	// 2) GitHub passkey / non-input 2FA route must still set TOTPRequired=true and FillLogin returns changed=false.
+	if err := session.Navigate(ctx, site.URL+"/sessions/two-factor/webauthn"); err != nil {
+		t.Fatal(err)
+	}
+	webauthnState, err := session.Observe(ctx, Goal{Kind: "oauth"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !webauthnState.TOTPRequired || webauthnState.LoginRequired {
+		t.Fatalf("passkey 2FA page must report TOTPRequired=true LoginRequired=false: %+v", webauthnState)
+	}
+	if changed, err := session.FillLogin(ctx, LoginInput{Origin: site.URL, OTP: "287082"}); err != nil || changed {
+		t.Fatalf("passkey page without OTP input should return changed=false, got changed=%v err=%v", changed, err)
+	}
+
+	// 3) GitHub /sessions/two-factor/app with name=app_otp id=app_totp autocomplete=off is detected and submitted on the right form.
+	if err := session.Navigate(ctx, site.URL+"/sessions/two-factor/app"); err != nil {
+		t.Fatal(err)
+	}
+	app2FAState, err := session.Observe(ctx, Goal{Kind: "oauth"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !app2FAState.TOTPRequired || app2FAState.LoginRequired {
+		t.Fatalf("GitHub /sessions/two-factor/app must report TOTPRequired=true LoginRequired=false: %+v", app2FAState)
+	}
+	changed, err := session.FillLogin(ctx, LoginInput{Origin: site.URL, OTP: "287082"})
+	if err != nil || !changed {
+		t.Fatalf("FillLogin failed on app_otp/#app_totp: changed=%v err=%v", changed, err)
+	}
+	waitState(t, ctx, session, Goal{Kind: "oauth", SuccessSelector: "#ok"}, func(s State) bool { return !s.TOTPRequired && s.Ready })
+	if wrongFormSubmitted {
+		t.Fatal("FillLogin clicked an unrelated submit button outside the 2FA form")
+	}
+	if submittedOTP != "287082" {
+		t.Fatalf("expected submitted app_otp=287082, got %q", submittedOTP)
+	}
+}

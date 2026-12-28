@@ -83,6 +83,8 @@ type dormantTakeover struct {
 	loginRequired bool
 	challenge     bool
 	targetURL     string
+	goalKind      string
+	sessionOrigin string
 	reason        string
 	evictedAt     time.Time
 }
@@ -521,6 +523,18 @@ func (m *Manager) recordDormantLocked(entry *persistentSession, reason string) {
 	if m.dormant == nil {
 		m.dormant = map[int64]*dormantTakeover{}
 	}
+	goalKind := entry.options.Goal.Kind
+	sessionOrigin := entry.options.Goal.SessionOrigin
+	if rod, ok := entry.session.(*rodSession); ok {
+		if current := rod.currentGoal(); current.Kind != "" || current.SessionOrigin != "" {
+			if current.Kind != "" {
+				goalKind = current.Kind
+			}
+			if current.SessionOrigin != "" {
+				sessionOrigin = current.SessionOrigin
+			}
+		}
+	}
 	profile := filepath.Base(entry.profilePath)
 	m.dormant[entry.accountID] = &dormantTakeover{
 		accountID:     entry.accountID,
@@ -528,6 +542,8 @@ func (m *Manager) recordDormantLocked(entry *persistentSession, reason string) {
 		loginRequired: entry.loginRequired,
 		challenge:     entry.challenge,
 		targetURL:     entry.targetURL,
+		goalKind:      goalKind,
+		sessionOrigin: sessionOrigin,
 		reason:        reason,
 		evictedAt:     m.currentTime(),
 	}
@@ -1009,6 +1025,15 @@ func (m *Manager) ResumeTakeover(ctx context.Context, options OpenOptions, cooki
 			return errors.New("账号浏览器正在执行签到")
 		}
 		if isSessionAlive(entry.session) && (entry.loginRequired || entry.challenge) && entry.proxyFingerprint == fingerprint && sameOrigins(entry.options.AllowedOrigins, options.AllowedOrigins) {
+			if entry.options.Goal.SessionOrigin == "" {
+				entry.options.Goal.SessionOrigin = options.Goal.SessionOrigin
+			}
+			if entry.options.Goal.Kind == "" {
+				entry.options.Goal.Kind = options.Goal.Kind
+			}
+			if rod, ok := entry.session.(*rodSession); ok {
+				rod.mergeMissingGoal(entry.options.Goal)
+			}
 			entry.lastActiveAt = m.currentTime()
 			m.mu.Unlock()
 			return nil
@@ -1032,6 +1057,16 @@ func (m *Manager) ResumeTakeover(ctx context.Context, options OpenOptions, cooki
 		if !loginRequired && !challenge {
 			challenge = true
 		}
+	}
+	if savedDormant != nil {
+		if savedDormant.goalKind != "" {
+			options.Goal.Kind = savedDormant.goalKind
+		}
+		if options.Goal.SessionOrigin == "" && savedDormant.sessionOrigin != "" {
+			options.Goal.SessionOrigin = savedDormant.sessionOrigin
+		}
+	} else if loginRequired && !challenge && (options.Goal.Kind == "" || isSecurityChallengeGoalKind(options.Goal.Kind)) {
+		options.Goal.Kind = "login"
 	}
 
 	session, err := m.Open(ctx, options)

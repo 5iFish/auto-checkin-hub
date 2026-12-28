@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"math"
+	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -401,8 +403,52 @@ func allowedTakeoverKey(key string) bool {
 	}
 }
 
+func (t *persistentTakeover) effectiveGoal() Goal {
+	var goal Goal
+	if t.session != nil {
+		goal = t.session.currentGoal()
+	}
+	if t.entry == nil {
+		return goal
+	}
+	var (
+		entryGoal          Goal
+		entryChallenge     bool
+		entryLoginRequired bool
+	)
+	if t.manager != nil {
+		t.manager.mu.Lock()
+		entryGoal = t.entry.options.Goal
+		entryChallenge = t.entry.challenge
+		entryLoginRequired = t.entry.loginRequired
+		t.manager.mu.Unlock()
+	} else {
+		entryGoal = t.entry.options.Goal
+		entryChallenge = t.entry.challenge
+		entryLoginRequired = t.entry.loginRequired
+	}
+	if goal.SessionOrigin == "" {
+		goal.SessionOrigin = entryGoal.SessionOrigin
+	}
+	if goal.Kind == "" {
+		goal.Kind = entryGoal.Kind
+	}
+	if goal.CallbackURL == "" {
+		goal.CallbackURL = entryGoal.CallbackURL
+	}
+	if goal.OAuthState == "" {
+		goal.OAuthState = entryGoal.OAuthState
+	}
+	if entryLoginRequired && isSecurityChallengeGoalKind(goal.Kind) {
+		goal.Kind = "login"
+	} else if goal.Kind == "" && entryChallenge && !entryLoginRequired {
+		goal.Kind = "waf"
+	}
+	return goal
+}
+
 func (t *persistentTakeover) LoginCleared(ctx context.Context) (bool, error) {
-	goal := t.session.currentGoal()
+	goal := t.effectiveGoal()
 	state, title, body, err := t.session.inspectTakeoverPage(ctx, goal)
 	if err != nil {
 		t.loginCandidate = ""
@@ -435,11 +481,31 @@ func (t *persistentTakeover) LoginCleared(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
+func isSecurityChallengeGoalKind(kind string) bool {
+	return kind == "waf" || kind == "turnstile"
+}
+
+func oauthCallbackMatched(rawURL string, goal Goal) bool {
+	if goal.Kind != "oauth" || goal.CallbackURL == "" || goal.OAuthState == "" {
+		return false
+	}
+	current, err := url.Parse(rawURL)
+	expected, expectedErr := url.Parse(goal.CallbackURL)
+	if err != nil || expectedErr != nil {
+		return false
+	}
+	if !strings.EqualFold(current.Scheme, expected.Scheme) || !strings.EqualFold(current.Host, expected.Host) || current.Path != expected.Path {
+		return false
+	}
+	values := current.Query()
+	return values.Get("state") == goal.OAuthState && values.Get("code") != "" && values.Get("error") == ""
+}
+
 func nextTakeoverLoginCandidate(state State, title, body string, goal Goal, previous string, samples int) (string, int, bool) {
 	if !positiveTakeoverLoginState(state, title, body, goal) {
 		return "", 0, false
 	}
-	digest := sha256.Sum256([]byte(state.URL + "\x00" + title + "\x00" + body))
+	digest := sha256.Sum256([]byte(strconv.Itoa(state.DocumentStatus) + "\x00" + state.URL + "\x00" + title + "\x00" + body))
 	candidate := hex.EncodeToString(digest[:])
 	if candidate != previous {
 		return candidate, 1, false
@@ -452,14 +518,24 @@ func positiveTakeoverLoginState(state State, title, body string, goal Goal) bool
 	if goal.SessionOrigin == "" || !AllowedURL(state.URL, []string{goal.SessionOrigin}) {
 		return false
 	}
-	if !state.Ready || state.DocumentStatus < 200 || state.DocumentStatus >= 300 || !state.PageObserved || state.LoginRequired || state.TOTPRequired || state.Challenge {
+	if !state.Ready || state.LoginRequired || state.TOTPRequired || state.Challenge {
 		return false
 	}
 	parsed, err := url.Parse(state.URL)
-	if err != nil || authenticationRoute(parsed.EscapedPath()+"/"+parsed.Fragment) {
+	if err != nil {
 		return false
 	}
-	return strings.TrimSpace(title) != "" && strings.TrimSpace(body) != ""
+	if !oauthCallbackMatched(state.URL, goal) && authenticationRoute(parsed.EscapedPath()+"/"+parsed.Fragment) {
+		return false
+	}
+	if state.DocumentStatus >= http.StatusOK && state.DocumentStatus < http.StatusMultipleChoices {
+		return state.PageObserved && strings.TrimSpace(body) != ""
+	}
+	if isSecurityChallengeGoalKind(goal.Kind) &&
+		(state.DocumentStatus == http.StatusUnauthorized || state.DocumentStatus == http.StatusForbidden) {
+		return true
+	}
+	return false
 }
 
 func authenticationRoute(raw string) bool {
