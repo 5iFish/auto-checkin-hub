@@ -256,6 +256,14 @@ func (s *Solver) SolveDetailed(ctx context.Context, request provider.ChallengeRe
 		if ctx.Err() != nil {
 			return Result{}, ctx.Err()
 		}
+		// 浏览器超时或本地启动失败不得在同一次求解内立即重拉新浏览器。
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return Result{}, err
+		}
+		var conn *connectionError
+		if errors.As(err, &conn) && conn.category == "browser_open_failed" {
+			return Result{}, err
+		}
 		// 审计失败不得悄悄重试并执行未审计动作。
 		var audit *auditError
 		if errors.As(err, &audit) {

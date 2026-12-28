@@ -34,6 +34,9 @@ type Config struct {
 	// Stealth 控制是否移除 Chromium 的 enable-automation 默认标记，并关闭
 	// AutomationControlled Blink feature；不改写浏览器原生 UA 或页面指纹。
 	Stealth bool
+	// DisableGPU 为低内存宿主机可选开关：为 true 时附加 --disable-gpu 与
+	// --disable-software-rasterizer；默认 false 以保留 CloakBrowser WebGL 伪装能力。
+	DisableGPU bool
 	// FingerprintPlatform 控制 CloakBrowser 的 --fingerprint-platform 参数注入。
 	// 空字符串按宿主机 OS 自动映射（Linux/Windows -> windows，macOS -> macos）；
 	// 设为 "off" 时完全关闭 --fingerprint* 参数注入，以便秒级回滚标准 Chromium。

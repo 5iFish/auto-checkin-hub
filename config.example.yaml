@@ -27,6 +27,7 @@ browser:
   bin: ""                    # 留空自动探测本机 Chromium/CloakBrowser（原生 go-rod CDP 单引擎）
   headful: false             # Linux 有头模式需要 xvfb-run，full 镜像已包含（1280x960x24）
   stealth: true
+  disable_gpu: false         # 低内存宿主机可设为 true（附加 --disable-gpu 与 --disable-software-rasterizer）；默认 false 保持 CloakBrowser WebGL 伪装
   fingerprint_platform: ""   # "" 自动映射（Linux/Windows -> windows，macOS -> macos）；设为 "off" 关闭 --fingerprint* 注入以回滚标准 Chromium
   resident_idle_ttl: 15m     # 阻塞常驻浏览器的空闲自动回收时长；0 表示关闭自动回收
 

@@ -58,8 +58,12 @@ type BrowserConfig struct {
 	DeprecatedAgentBrowserBin string `yaml:"agent_browser_bin,omitempty"`
 	// Deprecated and rejected when non-empty: remote shared CDP is no longer supported.
 	CDPURL  string `yaml:"cdp_url,omitempty"`
-	Headful bool   `yaml:"headful"`
-	Stealth bool   `yaml:"stealth"`
+	Headful bool `yaml:"headful"`
+	Stealth bool `yaml:"stealth"`
+	// DisableGPU appends --disable-gpu and --disable-software-rasterizer to
+	// Chromium launches to reduce memory pressure on low-RAM hosts.
+	// Defaults to false so standard hosts keep CloakBrowser WebGL spoofing intact.
+	DisableGPU bool `yaml:"disable_gpu"`
 	// FingerprintPlatform controls CloakBrowser --fingerprint-platform injection.
 	// Empty ("") auto-maps Linux/Windows -> "windows" and macOS -> "macos";
 	// "off" disables --fingerprint* flag injection for instant rollback to standard Chromium.
@@ -296,6 +300,9 @@ func (c *Config) applyEnvironment(lookup func(string) (string, bool)) error {
 		return err
 	}
 	if err := setBool("ACH_BROWSER_STEALTH", &c.Browser.Stealth); err != nil {
+		return err
+	}
+	if err := setBool("ACH_BROWSER_DISABLE_GPU", &c.Browser.DisableGPU); err != nil {
 		return err
 	}
 	if raw, ok := lookup("ACH_BROWSER_RESIDENT_IDLE_TTL"); ok && strings.TrimSpace(raw) != "" {

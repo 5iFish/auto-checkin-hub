@@ -368,3 +368,32 @@ func TestUnoptedInLoginWithLockedSubmitKeepsLegacyBehaviour(t *testing.T) {
 		t.Fatal("未授权账号保持原有本地登录流程")
 	}
 }
+
+// 浏览器本地启动失败（proxy 可达）在多代理池下也不得在同一次 Solve 内连续重拉浏览器，并暴露 browser_open_failed 分类。
+func TestBrowserOpenFailureStopsProxyLoopAndExposesCategory(t *testing.T) {
+	ctx := context.Background()
+	store, id := testStore(t)
+	if _, err := store.CreateProxy(ctx, storage.Proxy{Name: "p1", URL: reachableProxyURL(t), Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateProxy(ctx, storage.Proxy{Name: "p2", URL: reachableProxyURL(t), Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	var openCalls int
+	factory := &fakeFactory{make: func(int) (browser.Session, error) {
+		openCalls++
+		return nil, errors.New("启动浏览器超时")
+	}}
+	s := makeSolver(t, factory, nil, store, baseAccess(id, "browser_action"), func(o *Options) { o.MaxProxyAttempts = 2 })
+	_, err := s.Solve(ctx, provider.ChallengeRequest{AccountID: id, URL: "https://site.test/console"})
+	if err == nil {
+		t.Fatal("expected browser open failure")
+	}
+	if openCalls != 1 {
+		t.Fatalf("expected browser_open_failed to stop after 1 browser open, got %d", openCalls)
+	}
+	var categorized interface{ ErrorCategory() string }
+	if !errors.As(err, &categorized) || categorized.ErrorCategory() != "browser_open_failed" {
+		t.Fatalf("expected ErrorCategory() == browser_open_failed, got err=%v", err)
+	}
+}

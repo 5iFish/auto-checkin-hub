@@ -29,6 +29,11 @@ const (
 	forceBrowserExitWait    = 5 * time.Second
 )
 
+var (
+	gracefulBrowserCloseTimeout = 3 * time.Second
+	terminateBrowserProcessFn   = terminateBrowserProcess
+)
+
 type orphanProcessCloser struct {
 	pgid        int
 	userDataDir string
@@ -44,7 +49,7 @@ func (o *orphanProcessCloser) Close() error {
 	if o.closed {
 		return nil
 	}
-	if err := terminateBrowserProcess(o.pgid, o.userDataDir, 0, forceBrowserExitWait); err != nil {
+	if err := terminateBrowserProcessFn(o.pgid, o.userDataDir, 0, forceBrowserExitWait); err != nil {
 		return err
 	}
 	if o.xvfbTmpDir != "" {
@@ -126,7 +131,7 @@ func (m *Manager) openFresh(launchCtx context.Context, options OpenOptions) (Ses
 		}
 		var termErr error
 		if pgid > 0 {
-			termErr = terminateBrowserProcess(pgid, path, 0, forceBrowserExitWait)
+			termErr = terminateBrowserProcessFn(pgid, path, 0, forceBrowserExitWait)
 		}
 		if bridge != nil {
 			_ = bridge.Close()
@@ -218,6 +223,7 @@ func (m *Manager) openFresh(launchCtx context.Context, options OpenOptions) (Ses
 		UserDataDir:         path,
 		Headful:             m.config.Headful,
 		StealthMode:         m.config.Stealth,
+		DisableGPU:          m.config.DisableGPU,
 		FingerprintSeed:     fingerprintSeed,
 		FingerprintPlatform: fingerprintPlatform,
 		ProxyURL:            proxyURL,
@@ -1241,11 +1247,13 @@ func (s *rodSession) Close() error {
 	s.discardResidentStorageRestore()
 	s.opMu.Unlock()
 
+	gracefulCloseFailed := false
 	if !s.gracefulClosed {
 		s.gracefulClosed = true
 		if s.browser != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), gracefulBrowserCloseTimeout)
 			if closeErr := s.browser.Context(ctx).Close(); closeErr != nil {
+				gracefulCloseFailed = true
 				log.Printf("browser graceful_close_warning profile=%s reason=%v", filepath.Base(s.userDataDir), closeErr)
 			}
 			cancel()
@@ -1260,12 +1268,16 @@ func (s *rodSession) Close() error {
 		pgid = s.launcher.PID()
 	}
 	gracefulWait := gracefulBrowserExitWait
-	if s.forcedOnce {
+	if s.forcedOnce || gracefulCloseFailed {
+		// CDP 优雅关闭已超时或失效时不再额外空等，立即强杀整个进程组与残留 Profile 进程。
 		gracefulWait = 0
 	}
 	s.forcedOnce = true
-	if termErr := terminateBrowserProcess(pgid, s.userDataDir, gracefulWait, forceBrowserExitWait); termErr != nil {
+	if termErr := terminateBrowserProcessFn(pgid, s.userDataDir, gracefulWait, forceBrowserExitWait); termErr != nil {
 		return termErr
+	}
+	if gracefulCloseFailed && pgid > 0 {
+		log.Printf("browser forced_close_completed profile=%s pgid=%d", filepath.Base(s.userDataDir), pgid)
 	}
 
 	if s.bridge != nil && !s.bridgeClosed {
@@ -1288,6 +1300,7 @@ type launcherOptions struct {
 	UserDataDir         string
 	Headful             bool
 	StealthMode         bool
+	DisableGPU          bool
 	FingerprintSeed     int
 	FingerprintPlatform string
 	ProxyURL            string
@@ -1312,8 +1325,9 @@ func buildLauncher(ctx context.Context, opts launcherOptions) *launcher.Launcher
 	l.Set("disable-sync")
 	l.Set("metrics-recording-only")
 	// 低内存 1.6 GiB 宿主机收敛：限制 V8 堆、渲染进程数与磁盘/媒体缓存；
-	// 不再注入 --disable-software-rasterizer 或 --disable-gpu，并防御性移除
-	// --enable-unsafe-swiftshader，以确保 CloakBrowser C++ WebGL 补丁可用且不暴露 SwiftShader 字符串；
+	// 默认不注入 --disable-gpu / --disable-software-rasterizer，并防御性移除
+	// --enable-unsafe-swiftshader，以确保非低配机保持 CloakBrowser C++ WebGL 补丁可用且不暴露 SwiftShader；
+	// 仅在显式开启 ACH_BROWSER_DISABLE_GPU=true 时附加这两项以进一步压低低配机内存峰值；
 	// 保留 go-rod 默认的后台计时器不节流参数，避免 Cloudflare Turnstile 计时挑战在 Xvfb 窗口中被节流失败。
 	l.Set("js-flags", "--max-old-space-size=256")
 	l.Set("renderer-process-limit", "1")
@@ -1321,6 +1335,10 @@ func buildLauncher(ctx context.Context, opts launcherOptions) *launcher.Launcher
 	l.Set("disk-cache-size", "33554432")
 	l.Set("media-cache-size", "16777216")
 	l.Delete("enable-unsafe-swiftshader")
+	if opts.DisableGPU {
+		l.Set("disable-gpu")
+		l.Set("disable-software-rasterizer")
+	}
 	if opts.StealthMode {
 		l.Delete("enable-automation")
 		l.Set("disable-blink-features", "AutomationControlled")

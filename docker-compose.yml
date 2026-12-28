@@ -26,6 +26,8 @@ services:
       ACH_BROWSER_BIN: ${ACH_BROWSER_BIN:-/usr/bin/chromium}
       ACH_BROWSER_HEADFUL: ${ACH_BROWSER_HEADFUL:-false}
       ACH_BROWSER_STEALTH: ${ACH_BROWSER_STEALTH:-true}
+      # 低内存宿主机（如 1.6 GiB RAM）可设为 true，附加 --disable-gpu 与 --disable-software-rasterizer 以降低内存峰值；默认 false 保持 CloakBrowser WebGL 伪装能力不变
+      ACH_BROWSER_DISABLE_GPU: ${ACH_BROWSER_DISABLE_GPU:-false}
       # 留空按宿主机 OS 自动映射（Linux/Windows -> windows，macOS -> macos）；设为 off 关闭 --fingerprint* 参数注入以便秒级回滚标准 Chromium
       ACH_BROWSER_FINGERPRINT_PLATFORM: ${ACH_BROWSER_FINGERPRINT_PLATFORM:-}
       ACH_BROWSER_RESIDENT_IDLE_TTL: ${ACH_BROWSER_RESIDENT_IDLE_TTL:-15m}

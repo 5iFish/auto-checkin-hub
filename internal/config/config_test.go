@@ -173,6 +173,7 @@ func TestBooleanEnvironmentParsingAndFailFast(t *testing.T) {
 		{"ACH_BROWSER_SAVE_SCREENSHOTS", "invalid"},
 		{"ACH_BROWSER_HEADFUL", "yep"},
 		{"ACH_BROWSER_STEALTH", "nope"},
+		{"ACH_BROWSER_DISABLE_GPU", "maybe"},
 		{"ACH_SOLVER_TIMEOUT", "bad"},
 		{"ACH_SOLVER_VLM_TIMEOUT", "0"},
 		{"ACH_VLM_TIMEOUT", "-5s"},
@@ -287,7 +288,7 @@ func TestExampleConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.Browser.Stealth || cfg.Browser.Headful || cfg.Browser.ResidentIdleTTL != DefaultResidentIdleTTL || cfg.Solver != Default().Solver || cfg.Evidence != (EvidenceConfig{ChallengeTraceRetentionDays: 7, ChallengeTraceMaxRows: 300}) {
+	if !cfg.Browser.Stealth || cfg.Browser.Headful || cfg.Browser.DisableGPU || cfg.Browser.ResidentIdleTTL != DefaultResidentIdleTTL || cfg.Solver != Default().Solver || cfg.Evidence != (EvidenceConfig{ChallengeTraceRetentionDays: 7, ChallengeTraceMaxRows: 300}) {
 		t.Fatal("example does not match runtime defaults")
 	}
 	if cfg.Schedule.MinSpacingMinutes != 15 || cfg.Schedule.WAFMaxDailyRetries != 3 || cfg.Schedule.WAFRetryDelaysMinutes != [3]int{15, 30, 60} {
@@ -396,5 +397,62 @@ func TestBrowserFingerprintPlatformConfigAndEnv(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "ACH_BROWSER_FINGERPRINT_PLATFORM") {
 		t.Fatalf("expected invalid ACH_BROWSER_FINGERPRINT_PLATFORM error, got %v", err)
+	}
+}
+
+func TestBrowserDisableGPUConfigAndEnv(t *testing.T) {
+	// Default must be false so non-low-memory hosts keep CloakBrowser WebGL spoofing untouched.
+	cfg, err := LoadWithEnvironment("", func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Browser.DisableGPU {
+		t.Fatal("expected default Browser.DisableGPU to be false")
+	}
+
+	// YAML override: browser.disable_gpu: true.
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("browser:\n  disable_gpu: true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadWithEnvironment(path, func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Browser.DisableGPU {
+		t.Fatal("expected YAML browser.disable_gpu=true to enable DisableGPU")
+	}
+
+	// Env override: true/false variants override YAML.
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"1", true}, {"true", true}, {"TRUE", true}, {"yes", true}, {"on", true},
+		{"0", false}, {"false", false}, {"FALSE", false}, {"no", false}, {"off", false},
+	} {
+		cfg, err = LoadWithEnvironment(path, func(key string) (string, bool) {
+			if key == "ACH_BROWSER_DISABLE_GPU" {
+				return tc.raw, true
+			}
+			return "", false
+		})
+		if err != nil {
+			t.Fatalf("ACH_BROWSER_DISABLE_GPU=%q unexpected error: %v", tc.raw, err)
+		}
+		if cfg.Browser.DisableGPU != tc.want {
+			t.Fatalf("ACH_BROWSER_DISABLE_GPU=%q got %v, want %v", tc.raw, cfg.Browser.DisableGPU, tc.want)
+		}
+	}
+
+	// Invalid value must fail fast with variable name.
+	_, err = LoadWithEnvironment("", func(key string) (string, bool) {
+		if key == "ACH_BROWSER_DISABLE_GPU" {
+			return "auto", true
+		}
+		return "", false
+	})
+	if err == nil || !strings.Contains(err.Error(), "ACH_BROWSER_DISABLE_GPU") {
+		t.Fatalf("expected invalid ACH_BROWSER_DISABLE_GPU error, got %v", err)
 	}
 }

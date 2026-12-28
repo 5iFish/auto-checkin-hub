@@ -107,6 +107,7 @@ func run(configPath string) error {
 		Binary:              cfg.Browser.Binary,
 		Headful:             cfg.Browser.Headful,
 		Stealth:             cfg.Browser.Stealth,
+		DisableGPU:          cfg.Browser.DisableGPU,
 		FingerprintPlatform: cfg.Browser.FingerprintPlatform,
 		ResidentIdleTTL:     cfg.Browser.ResidentIdleTTL,
 		LoadResidentState: func(accountID int64) ([]byte, error) {

@@ -1,8 +1,10 @@
 package browser
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -168,6 +170,44 @@ func TestBuildLauncherFingerprintOffRollback(t *testing.T) {
 	}
 }
 
+func TestBuildLauncherDisableGPU(t *testing.T) {
+	for _, headful := range []bool{false, true} {
+		for _, disableGPU := range []bool{false, true} {
+			name := fmt.Sprintf("headful=%v/disable_gpu=%v", headful, disableGPU)
+			t.Run(name, func(t *testing.T) {
+				l := buildLauncher(context.Background(), launcherOptions{
+					Bin:                 "/usr/bin/chromium",
+					UserDataDir:         t.TempDir(),
+					Headful:             headful,
+					StealthMode:         true,
+					DisableGPU:          disableGPU,
+					FingerprintSeed:     54321,
+					FingerprintPlatform: "windows",
+				})
+				joined := strings.Join(l.FormatArgs(), " ")
+				hasDisableGPU := strings.Contains(joined, "--disable-gpu")
+				hasDisableSoftwareRasterizer := strings.Contains(joined, "--disable-software-rasterizer")
+				if hasDisableGPU != disableGPU || hasDisableSoftwareRasterizer != disableGPU {
+					t.Fatalf("disable_gpu=%v headful=%v: disable-gpu=%v disable-software-rasterizer=%v args=%s",
+						disableGPU, headful, hasDisableGPU, hasDisableSoftwareRasterizer, joined)
+				}
+				if strings.Contains(joined, "enable-unsafe-swiftshader") || strings.Contains(joined, "enable-automation") {
+					t.Fatalf("forbidden flags leaked into args: %s", joined)
+				}
+				for _, required := range []string{
+					"--disable-blink-features=AutomationControlled",
+					"--fingerprint=54321",
+					"--fingerprint-platform=windows",
+				} {
+					if !strings.Contains(joined, required) {
+						t.Fatalf("missing required stealth/fingerprint flag %q: %s", required, joined)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestPrepareProfileDirectoryEnforcesPrivatePermissions(t *testing.T) {
 	path := t.TempDir() + "/profiles/account"
 	if err := os.MkdirAll(path, 0755); err != nil {
@@ -268,5 +308,81 @@ func TestRodNavigateSubTimeoutProceedsWhenDocumentInteractive(t *testing.T) {
 	}
 	if !state.Ready || !strings.HasPrefix(state.URL, site.URL) {
 		t.Fatalf("unexpected state after interactive fallback: %+v", state)
+	}
+}
+
+func TestRodDisableGPUHeadlessSnapshotAndTakeover(t *testing.T) {
+	bin, found := launcher.LookPath()
+	if !found {
+		t.Skip("没有系统 Chrome/Chromium/Edge")
+	}
+
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprint(w, `<!doctype html><html><body style="margin:0;background:#1e3a8a;color:#fff;font-family:sans-serif">
+<div id="box" style="width:400px;height:120px;background:#f59e0b;margin:40px"></div>
+<input id="code" type="text" style="position:fixed;left:40px;top:200px;width:240px;height:36px"/>
+<button id="btn" style="position:fixed;left:40px;top:260px;width:160px;height:40px" onclick="document.body.dataset.clicked='yes'">立即签到</button>
+</body></html>`)
+	}))
+	defer site.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	m := NewManager(Config{
+		DataDir:    t.TempDir(),
+		Binary:     bin,
+		Stealth:    true,
+		DisableGPU: true,
+	})
+	defer m.Close()
+
+	session, err := m.Open(ctx, OpenOptions{
+		ProfileKey:     "disable-gpu-smoke",
+		AllowedOrigins: []string{site.URL},
+		Goal:           Goal{Kind: "browser_action"},
+	})
+	if err != nil {
+		t.Fatalf("Open with DisableGPU=true failed: %v", err)
+	}
+	defer session.Close()
+
+	if err := session.Navigate(ctx, site.URL); err != nil {
+		t.Fatalf("Navigate with DisableGPU=true failed: %v", err)
+	}
+	state, err := session.Observe(ctx, Goal{Kind: "browser_action"})
+	if err != nil || !state.Ready {
+		t.Fatalf("Observe with DisableGPU=true failed: state=%+v err=%v", state, err)
+	}
+
+	snap, err := session.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot (Page.captureScreenshot) with DisableGPU=true failed: %v", err)
+	}
+	img, err := png.Decode(bytes.NewReader(snap.Image))
+	if err != nil {
+		t.Fatalf("decode Snapshot PNG failed: %v", err)
+	}
+	bounds := img.Bounds()
+	if bounds.Dx() < 200 || bounds.Dy() < 200 {
+		t.Fatalf("unexpected screenshot bounds: %v", bounds)
+	}
+	// Verify rendered colors are non-uniform (not blank white/black).
+	c1 := img.At(10, 10)
+	c2 := img.At(100, 80)
+	if c1 == c2 {
+		t.Fatalf("expected non-blank rendered screenshot with distinct regions, got identical pixels %v", c1)
+	}
+
+	// Verify CDP mouse click works under DisableGPU=true.
+	rodSess := testRodSession(session)
+	pt := &persistentTakeover{session: rodSess}
+	if err := pt.Input(ctx, TakeoverInput{Type: "click", X: 100, Y: 280}); err != nil {
+		t.Fatalf("takeover click under DisableGPU=true failed: %v", err)
+	}
+	res, err := rodSess.page.Context(ctx).Eval(`() => document.body.dataset.clicked || ''`)
+	if err != nil || res.Value.Str() != "yes" {
+		t.Fatalf("expected CDP click to trigger button handler, got res=%v err=%v", res, err)
 	}
 }

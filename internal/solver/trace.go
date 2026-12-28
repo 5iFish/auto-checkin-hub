@@ -65,6 +65,13 @@ type connectionError struct {
 
 func (e *connectionError) Error() string { return e.message }
 
+func (e *connectionError) ErrorCategory() string {
+	if e == nil {
+		return ""
+	}
+	return e.category
+}
+
 func (e *connectionError) Unwrap() error { return e.cause }
 
 type auditError struct{ err error }

@@ -10,8 +10,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/5iFish/auto-checkin-hub/internal/browser"
 	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
@@ -610,7 +612,6 @@ func refreshChallengeRequest(req provider.ChallengeRequest, now time.Time, ttl t
 func (r *Runner) solveBrowserActionStep(rc *accountRunContext, initialReq provider.ChallengeRequest, buildReq func(context.Context) (provider.ChallengeRequest, error)) (provider.ChallengeSolution, recoveryOutcome) {
 	var lastErr error
 	var lastCategory string
-	timeoutRetries := 0
 	reqTTL := challengeRequestTTL(initialReq, r.now())
 	for retry := 0; retry <= maxRetries; retry++ {
 		rc.attempts++
@@ -666,12 +667,9 @@ func (r *Runner) solveBrowserActionStep(rc *accountRunContext, initialReq provid
 		if hasNonRetryableCause(solveErr) || rc.ctx().Err() != nil {
 			break
 		}
-		if isTimeoutError(solveErr) {
-			timeoutRetries++
-			if timeoutRetries > maxTimeoutRetries {
-				log.Printf("checkin timeout_retry_budget_exhausted job=%s account=%d attempts=%d duration_ms=%d", rc.jobID, rc.account.ID, rc.attempts, time.Since(rc.wallStart).Milliseconds())
-				break
-			}
+		if stop, reason := shouldStopBrowserRetry(solveErr); stop {
+			log.Printf("checkin browser_retry_aborted job=%s account=%d attempt=%d duration_ms=%d category=%s reason=%s", rc.jobID, rc.account.ID, rc.attempts, time.Since(rc.wallStart).Milliseconds(), lastCategory, reason)
+			break
 		}
 		if retry == maxRetries {
 			break
@@ -794,7 +792,6 @@ func runWithChallengeRecovery[T any](r *Runner, rc *accountRunContext, op func(c
 			solution, solveErr := r.solver.Solve(rc.ctx(), challenge)
 			rc.releaseBrowser()
 			if solveErr != nil {
-				timedOut = timedOut || isTimeoutError(solveErr)
 				if errors.Is(solveErr, provider.ErrManualVerificationRequired) {
 					audited := false
 					var auditState interface{ AuditRecorded() bool }
@@ -813,6 +810,10 @@ func runWithChallengeRecovery[T any](r *Runner, rc *accountRunContext, op func(c
 				log.Printf("checkin solve_failed job=%s account=%d attempt=%d duration_ms=%d category=%s", rc.jobID, rc.account.ID, rc.attempts, time.Since(solveStart).Milliseconds(), lastCategory)
 				lastErr = lastSolverErr
 				if hasNonRetryableCause(solveErr) {
+					break
+				}
+				if stop, reason := shouldStopBrowserRetry(solveErr); stop {
+					log.Printf("checkin browser_retry_aborted job=%s account=%d attempt=%d duration_ms=%d category=%s reason=%s", rc.jobID, rc.account.ID, rc.attempts, time.Since(rc.wallStart).Milliseconds(), lastCategory, reason)
 					break
 				}
 			} else {
@@ -1356,11 +1357,15 @@ func summarizeSolveError(err error) string {
 	}
 	var categorized interface{ ErrorCategory() string }
 	if errors.As(err, &categorized) && categorized.ErrorCategory() != "" {
+		cat := categorized.ErrorCategory()
 		msg := sanitizeErrorSnippet(err.Error())
 		if msg != "" {
-			return "challenge solver failed (" + msg + ")"
+			if strings.Contains(msg, cat) {
+				return "challenge solver failed (" + msg + ")"
+			}
+			return "challenge solver failed (" + cat + ": " + msg + ")"
 		}
-		return "challenge solver failed (" + categorized.ErrorCategory() + ")"
+		return "challenge solver failed (" + cat + ")"
 	}
 	msg := sanitizeErrorSnippet(err.Error())
 	if msg == "" {
@@ -1402,6 +1407,92 @@ func isTimeoutError(err error) bool {
 	}
 	lower := strings.ToLower(err.Error())
 	return strings.Contains(lower, "solver_timeout") || strings.Contains(lower, "vlm_timeout")
+}
+
+// shouldStopBrowserRetry prevents immediately spawning another Chromium instance
+// inside the same check-in job after a high-cost browser failure (timeout,
+// launch failure, process crash, or OOM). Normal transient errors remain retryable.
+func shouldStopBrowserRetry(err error) (bool, string) {
+	if err == nil {
+		return false, ""
+	}
+	if isTimeoutError(err) {
+		return true, "timeout"
+	}
+	if errors.Is(err, browser.ErrUnavailable) || errors.Is(err, browser.ErrEngineUnavailable) {
+		return true, "browser_unavailable"
+	}
+	if errors.Is(err, syscall.ENOMEM) {
+		return true, "browser_oom"
+	}
+	var categorized interface{ ErrorCategory() string }
+	if errors.As(err, &categorized) {
+		cat := strings.ToLower(strings.TrimSpace(categorized.ErrorCategory()))
+		switch cat {
+		case "browser_open_failed",
+			"browser_engine_unavailable",
+			"browser_target_binding_failed",
+			"browser_crash",
+			"browser_oom":
+			return true, cat
+		case "proxy_unreachable",
+			"browser_navigate_failed":
+			return false, ""
+		}
+	}
+	if isBrowserCrashOrLaunchError(err) {
+		return true, "browser_crash_or_launch_failed"
+	}
+	return false, ""
+}
+
+func isBrowserCrashOrLaunchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"启动浏览器失败",
+		"启动浏览器超时",
+		"连接浏览器失败",
+		"存在未退出的浏览器进程",
+		"关闭已有常驻浏览器失败",
+		"browser process did not exit",
+		"signal: killed",
+		"exit status 137",
+		"exit status 139",
+		"exit status 134",
+		"out of memory",
+		"cannot allocate memory",
+		"oom-kill",
+		"oom_kill",
+		"oom killed",
+		"browser_oom",
+		"target crashed",
+		"page crashed",
+		"browser crashed",
+		"chrome crashed",
+		"chromium crashed",
+		"renderer crashed",
+		"target closed",
+		"session closed",
+		"inspected target navigated or closed",
+		"use of closed network connection",
+		"websocket: close",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	if many, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range many.Unwrap() {
+			if isBrowserCrashOrLaunchError(child) {
+				return true
+			}
+		}
+		return false
+	}
+	return isBrowserCrashOrLaunchError(errors.Unwrap(err))
 }
 
 func classifyErrorLabel(err error) string {

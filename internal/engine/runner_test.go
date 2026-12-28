@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/5iFish/auto-checkin-hub/internal/browser"
 	"github.com/5iFish/auto-checkin-hub/internal/config"
 	"github.com/5iFish/auto-checkin-hub/internal/provider"
 	"github.com/5iFish/auto-checkin-hub/internal/storage"
@@ -235,10 +237,10 @@ func TestRunnerCapsRetriesOnSolverTimeout(t *testing.T) {
 	if finished.Status != JobFailed {
 		t.Fatalf("expected JobFailed, got %+v", finished)
 	}
-	// Initial attempt + at most maxTimeoutRetries (1) retry = 2 total attempts instead of 4.
-	if finished.Attempts != maxTimeoutRetries+1 || solverCalls.Load() != maxTimeoutRetries+1 {
-		t.Fatalf("expected timeout retries capped at %d total attempts, got attempts=%d solverCalls=%d providerCalls=%d",
-			maxTimeoutRetries+1, finished.Attempts, solverCalls.Load(), providerCalls.Load())
+	// Browser solver timeout must NOT relaunch Chromium for attempt=2 inside the same job.
+	if finished.Attempts != 1 || solverCalls.Load() != 1 || providerCalls.Load() != 1 {
+		t.Fatalf("expected solver timeout to abort browser retries after 1 attempt, got attempts=%d solverCalls=%d providerCalls=%d",
+			finished.Attempts, solverCalls.Load(), providerCalls.Load())
 	}
 	if !strings.Contains(finished.Error, "solver_timeout") {
 		t.Fatalf("expected solver_timeout in error summary, got %q", finished.Error)
@@ -247,6 +249,217 @@ func TestRunnerCapsRetriesOnSolverTimeout(t *testing.T) {
 	if err != nil || acc.Status != "failed" {
 		t.Fatalf("expected failed account status in DB, got acc=%+v err=%v", acc, err)
 	}
+}
+
+func TestRunnerAbortsBrowserRetryOnTimeoutAndCrashInBrowserActionMode(t *testing.T) {
+	cases := []struct {
+		name        string
+		solveErr    error
+		wantContain string
+	}{
+		{
+			name:        "context_deadline_exceeded",
+			solveErr:    context.DeadlineExceeded,
+			wantContain: "solver_timeout",
+		},
+		{
+			name:        "classified_vlm_timeout",
+			solveErr:    classifiedTestErr{category: "vlm_timeout", msg: "vision request timed out"},
+			wantContain: "vlm_timeout",
+		},
+		{
+			name:        "browser_open_failed",
+			solveErr:    classifiedTestErr{category: "browser_open_failed", msg: "启动浏览器超时"},
+			wantContain: "browser_open_failed",
+		},
+		{
+			name:        "browser_unavailable",
+			solveErr:    fmt.Errorf("open failed: %w", browser.ErrUnavailable),
+			wantContain: "未找到",
+		},
+		{
+			name:        "oom_killed",
+			solveErr:    errors.New("chromium exited with signal: killed (exit status 137)"),
+			wantContain: "signal: killed",
+		},
+		{
+			name:        "syscall_enomem",
+			solveErr:    fmt.Errorf("fork/exec chromium: %w", syscall.ENOMEM),
+			wantContain: "memory",
+		},
+		{
+			name:        "cdp_target_crashed",
+			solveErr:    errors.New("page observe failed: target crashed"),
+			wantContain: "target crashed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := testEngineStore(t)
+			ctx := context.Background()
+			id, err := store.CreateAccountWithOptions(ctx, storage.AccountInput{
+				Name: "browser-action-" + tc.name, SiteType: "sub2api", BaseURL: "https://site.test", Enabled: true,
+				AuthMode: "password", CheckInMode: "browser_action", CheckInAt: "09:00", Timezone: "UTC",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var solverCalls atomic.Int32
+			p := fakeBrowserCheckInProvider{
+				fakeProvider: fakeProvider{siteType: provider.SiteSub2API},
+				prepare: func(context.Context, provider.Session) (provider.ChallengeRequest, error) {
+					return provider.ChallengeRequest{
+						Site: provider.SiteSub2API, Type: provider.ChallengeUnknown,
+						URL: "https://site.test/dashboard", Metadata: map[string]string{"action": "browser_action"},
+					}, nil
+				},
+			}
+			solver := solverFunc(func(context.Context, provider.ChallengeRequest) (provider.ChallengeSolution, error) {
+				solverCalls.Add(1)
+				return provider.ChallengeSolution{}, tc.solveErr
+			})
+			r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{
+				ChallengeSolver: solver,
+				Sleeper:         noSleep,
+				Random:          noRandom,
+			})
+			defer r.Close()
+
+			job, err := r.Enqueue(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			finished := awaitJob(t, r, job.ID)
+			if finished.Status != JobFailed {
+				t.Fatalf("expected JobFailed, got %+v", finished)
+			}
+			// Attempt 1 is CaptureBrowserBaseline; attempt 2 is the single browser solve (no relaunch).
+			if finished.Attempts != 2 || solverCalls.Load() != 1 {
+				t.Fatalf("expected no browser relaunch on %s: attempts=%d solverCalls=%d", tc.name, finished.Attempts, solverCalls.Load())
+			}
+			if !strings.Contains(strings.ToLower(finished.Error), strings.ToLower(tc.wantContain)) {
+				t.Fatalf("expected error to contain %q, got %q", tc.wantContain, finished.Error)
+			}
+		})
+	}
+}
+
+func TestRunnerStillRetriesNormalTransientSolverErrors(t *testing.T) {
+	t.Run("browser_action transient error retries and succeeds", func(t *testing.T) {
+		store := testEngineStore(t)
+		ctx := context.Background()
+		id, err := store.CreateAccountWithOptions(ctx, storage.AccountInput{
+			Name: "browser-action-transient", SiteType: "sub2api", BaseURL: "https://site.test", Enabled: true,
+			AuthMode: "password", CheckInMode: "browser_action", CheckInAt: "09:00", Timezone: "UTC",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var solverCalls atomic.Int32
+		p := fakeBrowserCheckInProvider{
+			fakeProvider: fakeProvider{siteType: provider.SiteSub2API},
+			prepare: func(context.Context, provider.Session) (provider.ChallengeRequest, error) {
+				return provider.ChallengeRequest{
+					Site: provider.SiteSub2API, Type: provider.ChallengeUnknown,
+					URL: "https://site.test/dashboard", Metadata: map[string]string{"action": "browser_action"},
+				}, nil
+			},
+			finalize: func(context.Context, provider.Session, provider.ChallengeSolution) (provider.CheckInResult, error) {
+				return provider.CheckInResult{
+					Succeeded:     true,
+					Outcome:       provider.CheckInOutcomeSucceeded,
+					EvidenceLevel: provider.EvidenceNetwork,
+					Message:       "checked in on retry",
+				}, nil
+			},
+		}
+		solver := solverFunc(func(context.Context, provider.ChallengeRequest) (provider.ChallengeSolution, error) {
+			if solverCalls.Add(1) == 1 {
+				return provider.ChallengeSolution{}, classifiedTestErr{category: "origin_http_520", msg: "origin returned HTTP 520"}
+			}
+			return provider.ChallengeSolution{
+				ActionCompleted: true,
+				ActionExecuted:  true,
+				ActionOutcome:   provider.CheckInOutcomeSucceeded,
+				EvidenceLevel:   provider.EvidenceNetwork,
+			}, nil
+		})
+		r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{
+			ChallengeSolver: solver,
+			Sleeper:         noSleep,
+			Random:          noRandom,
+		})
+		defer r.Close()
+
+		job, err := r.Enqueue(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		finished := awaitJob(t, r, job.ID)
+		// Attempt 1 is CaptureBrowserBaseline; attempts 2 and 3 are the initial failed solve and its retry.
+		if finished.Status != JobSucceeded || finished.Attempts != 3 || solverCalls.Load() != 2 {
+			t.Fatalf("expected transient origin_http_520 to retry and succeed: job=%+v solverCalls=%d", finished, solverCalls.Load())
+		}
+	})
+
+	t.Run("challenge_recovery browser_open_failed aborts without relaunch", func(t *testing.T) {
+		store := testEngineStore(t)
+		id := addTestAccount(t, store)
+		var providerCalls, solverCalls atomic.Int32
+		p := fakeProvider{run: func(context.Context, provider.Session) (provider.CheckInResult, error) {
+			providerCalls.Add(1)
+			return provider.CheckInResult{}, typedTestChallenge{typeOf: provider.ChallengeOAuth}
+		}}
+		solver := solverFunc(func(context.Context, provider.ChallengeRequest) (provider.ChallengeSolution, error) {
+			solverCalls.Add(1)
+			return provider.ChallengeSolution{}, classifiedTestErr{category: "browser_open_failed", msg: "启动浏览器失败"}
+		})
+		r := NewRunner(store, provider.NewRegistry(p), RunnerOptions{
+			ChallengeSolver: solver,
+			Sleeper:         noSleep,
+			Random:          noRandom,
+		})
+		defer r.Close()
+
+		job, err := r.Enqueue(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		finished := awaitJob(t, r, job.ID)
+		if finished.Status != JobFailed || finished.Attempts != 1 || providerCalls.Load() != 1 || solverCalls.Load() != 1 {
+			t.Fatalf("expected browser_open_failed to stop after 1 attempt: job=%+v provider=%d solver=%d", finished, providerCalls.Load(), solverCalls.Load())
+		}
+		if !strings.Contains(finished.Error, "browser_open_failed") {
+			t.Fatalf("expected browser_open_failed in error, got %q", finished.Error)
+		}
+	})
+}
+
+type fakeBrowserCheckInProvider struct {
+	fakeProvider
+	prepare  func(context.Context, provider.Session) (provider.ChallengeRequest, error)
+	finalize func(context.Context, provider.Session, provider.ChallengeSolution) (provider.CheckInResult, error)
+}
+
+var _ provider.BrowserCheckInProvider = fakeBrowserCheckInProvider{}
+
+func (p fakeBrowserCheckInProvider) CaptureBrowserBaseline(context.Context, provider.Session) (*provider.BrowserActionBaseline, error) {
+	return &provider.BrowserActionBaseline{}, nil
+}
+
+func (p fakeBrowserCheckInProvider) BuildBrowserCheckInRequest(ctx context.Context, session provider.Session, _ *provider.BrowserActionBaseline) (provider.ChallengeRequest, error) {
+	if p.prepare != nil {
+		return p.prepare(ctx, session)
+	}
+	return provider.ChallengeRequest{}, nil
+}
+
+func (p fakeBrowserCheckInProvider) ReconcileBrowserCheckIn(ctx context.Context, session provider.Session, _ *provider.BrowserActionBaseline, solution provider.ChallengeSolution) (provider.CheckInResult, error) {
+	if p.finalize != nil {
+		return p.finalize(ctx, session, solution)
+	}
+	return provider.CheckInResult{Succeeded: true}, nil
 }
 
 type typedTestChallenge struct {

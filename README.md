@@ -163,6 +163,9 @@ OAuth 只支持同一标签页授权流程；硬件密钥、新窗口、多步�
 | `schedule.waf_max_daily_retries` | `ACH_SCHEDULE_WAF_MAX_DAILY_RETRIES` | `3`（账号时区当日上限） |
 | `browser.bin` | `ACH_BROWSER_BIN` | 自动探测本机浏览器（原生 go-rod CDP 单引擎） |
 | `browser.headful` / `browser.stealth` | `ACH_BROWSER_HEADFUL` / `ACH_BROWSER_STEALTH` | `false` / `true` |
+| `browser.disable_gpu` | `ACH_BROWSER_DISABLE_GPU` | `false`（低内存宿主机设为 `true` 附加 `--disable-gpu` 与 `--disable-software-rasterizer`，默认保持 WebGL 伪装） |
+| `browser.fingerprint_platform` | `ACH_BROWSER_FINGERPRINT_PLATFORM` | 空字符串自动映射；`off` 关闭 `--fingerprint*` 参数注入 |
+| `browser.resident_idle_ttl` | `ACH_BROWSER_RESIDENT_IDLE_TTL` | `15m`（`0` 关闭自动回收） |
 | `solver.timeout` / `solver.vlm_timeout` | `ACH_SOLVER_TIMEOUT` / `ACH_SOLVER_VLM_TIMEOUT`（兼容旧名 `ACH_VLM_TIMEOUT`） | `5m` / `90s`，环境变量也支持整数秒 |
 | `solver.vlm_max_tokens` | `ACH_SOLVER_VLM_MAX_TOKENS`（兼容旧名 `ACH_VLM_MAX_TOKENS`） | `2048`，范围 64–16384 |
 | `evidence.save_screenshots` | `ACH_EVIDENCE_SAVE_SCREENSHOTS`（兼容旧名 `ACH_BROWSER_SAVE_SCREENSHOTS`） | `false`，以控制台 `evidence_preferences` 为准 |

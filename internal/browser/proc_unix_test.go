@@ -3,6 +3,7 @@
 package browser
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/go-rod/rod"
+	"github.com/go-rod/rod/lib/cdp"
 )
 
 func TestTerminateBrowserProcessKillsDetachedGrandchildInSamePGID(t *testing.T) {
@@ -152,5 +156,82 @@ func TestEnvWithTempDirReplacesOrAppendsTMPDIR(t *testing.T) {
 	want2 := []string{"PATH=/usr/bin", "TMPDIR=/tmp/ach-xvfb-456"}
 	if !reflect.DeepEqual(got2, want2) {
 		t.Fatalf("append TMPDIR mismatch: got %v want %v", got2, want2)
+	}
+}
+
+type hangingCDPClient struct{}
+
+func (hangingCDPClient) Event() <-chan *cdp.Event { return nil }
+
+func (hangingCDPClient) Call(ctx context.Context, _, _ string, _ interface{}) ([]byte, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestRodSessionCloseEscalatesImmediatelyWhenGracefulCloseTimesOut(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh unavailable")
+	}
+
+	cmd := exec.Command(sh, "-c", "sleep 60 & echo $!")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start helper process: %v", err)
+	}
+	pgid := cmd.Process.Pid
+	defer func() { _ = syscall.Kill(-pgid, syscall.SIGKILL) }()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("wait leader exit: %v", err)
+	}
+	if err := syscall.Kill(-pgid, 0); err != nil {
+		t.Fatalf("expected process group %d alive: %v", pgid, err)
+	}
+
+	origGraceful := gracefulBrowserCloseTimeout
+	origTerminate := terminateBrowserProcessFn
+	gracefulBrowserCloseTimeout = 80 * time.Millisecond
+	var observedGracefulWait time.Duration = -1
+	var observedPGID int
+	terminateBrowserProcessFn = func(pid int, profileDir string, gracefulWait, forceWait time.Duration) error {
+		observedPGID = pid
+		observedGracefulWait = gracefulWait
+		return origTerminate(pid, profileDir, gracefulWait, forceWait)
+	}
+	t.Cleanup(func() {
+		gracefulBrowserCloseTimeout = origGraceful
+		terminateBrowserProcessFn = origTerminate
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Simulate an unresponsive CDP browser whose Browser.close blocks until gracefulBrowserCloseTimeout expires.
+	b := rod.New().Client(hangingCDPClient{})
+	session := &rodSession{
+		browser:     b,
+		cancel:      cancel,
+		pgid:        pgid,
+		userDataDir: filepath.Join(t.TempDir(), "profile-hung"),
+	}
+
+	start := time.Now()
+	if err := session.Close(); err != nil {
+		t.Fatalf("session.Close() failed: %v", err)
+	}
+	elapsed := time.Since(start)
+	if ctx.Err() == nil {
+		t.Fatal("expected session cancel func to be called")
+	}
+	if observedPGID != pgid {
+		t.Fatalf("terminateBrowserProcess pgid = %d, want %d", observedPGID, pgid)
+	}
+	if observedGracefulWait != 0 {
+		t.Fatalf("expected immediate SIGKILL escalation (gracefulWait=0) after graceful close error, got %s", observedGracefulWait)
+	}
+	if elapsed > 1200*time.Millisecond {
+		t.Fatalf("Close() waited too long after graceful close failure: %s", elapsed)
+	}
+	if err := syscall.Kill(-pgid, 0); err != syscall.ESRCH {
+		t.Fatalf("expected process group %d reaped (ESRCH), got %v", pgid, err)
 	}
 }
