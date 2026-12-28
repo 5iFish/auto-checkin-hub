@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -174,10 +176,31 @@ func TestPersistentProfileStorageAndNativeFingerprint(t *testing.T) {
 		_ = third.Close()
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(fingerprintBefore, thirdFingerprint) {
+	if err := validateNativeFingerprint(thirdFingerprint); err != nil {
 		_ = third.Close()
-		t.Fatalf("native browser persona unexpectedly varies between account profiles: first=%v second=%v", fingerprintBefore, thirdFingerprint)
+		t.Fatalf("second account fingerprint invalid: %v", err)
 	}
+	firstProfileDir, err := ProfilePath(dataDir, "account:openminds")
+	if err != nil {
+		_ = third.Close()
+		t.Fatal(err)
+	}
+	thirdProfileDir, err := ProfilePath(dataDir, "account:xingchi_zt")
+	if err != nil {
+		_ = third.Close()
+		t.Fatal(err)
+	}
+	seedFirst, err := os.ReadFile(filepath.Join(firstProfileDir, fingerprintSeedFile))
+	if err != nil {
+		_ = third.Close()
+		t.Fatalf("read first account fingerprint seed: %v", err)
+	}
+	seedThird, err := os.ReadFile(filepath.Join(thirdProfileDir, fingerprintSeedFile))
+	if err != nil {
+		_ = third.Close()
+		t.Fatalf("read second account fingerprint seed: %v", err)
+	}
+	t.Logf("per-account seeds: openminds=%s xingchi_zt=%s", strings.TrimSpace(string(seedFirst)), strings.TrimSpace(string(seedThird)))
 	if err := third.Close(); err != nil {
 		t.Fatalf("close isolated profile cleanly: %v", err)
 	}
@@ -263,10 +286,17 @@ func validateNativeFingerprint(fingerprint map[string]any) error {
 	}
 	screen, ok := fingerprint["screen"].(map[string]any)
 	window, windowOK := fingerprint["window"].(map[string]any)
+	screenWidth, screenWidthOK := screen["width"].(float64)
 	screenHeight, screenHeightOK := screen["height"].(float64)
+	outerWidth, outerWidthOK := window["outerWidth"].(float64)
+	outerHeight, outerHeightOK := window["outerHeight"].(float64)
+	innerWidth, innerWidthOK := window["innerWidth"].(float64)
 	innerHeight, innerHeightOK := window["innerHeight"].(float64)
-	if !ok || !windowOK || screen["width"] != window["innerWidth"] || !screenHeightOK || !innerHeightOK || screenHeight < innerHeight {
-		return fmt.Errorf("screen and viewport dimensions are inconsistent: screen=%v window=%v", fingerprint["screen"], fingerprint["window"])
+	if !ok || !windowOK || !screenWidthOK || !screenHeightOK || !outerWidthOK || !outerHeightOK || !innerWidthOK || !innerHeightOK ||
+		innerWidth != 1280 || innerHeight != 900 ||
+		screenWidth < outerWidth || outerWidth < innerWidth ||
+		screenHeight < outerHeight || outerHeight < innerHeight {
+		return fmt.Errorf("screen/outer/inner dimensions are inconsistent: screen=%v window=%v", fingerprint["screen"], fingerprint["window"])
 	}
 	if brands, ok := fingerprint["brands"].([]any); ok {
 		match := regexp.MustCompile(`Chrome/(\d+)`).FindStringSubmatch(ua)
@@ -289,8 +319,15 @@ func validateNativeFingerprint(fingerprint map[string]any) error {
 	if canvas, ok := fingerprint["canvas"].(string); ok && canvas == "" {
 		return fmt.Errorf("native canvas fingerprint is empty")
 	}
-	if webgl, ok := fingerprint["webgl"].(map[string]any); ok && (webgl["vendor"] == "" || webgl["renderer"] == "") {
-		return fmt.Errorf("native WebGL values are incomplete: %v", webgl)
+	if webgl, ok := fingerprint["webgl"].(map[string]any); ok {
+		vendor, _ := webgl["vendor"].(string)
+		renderer, _ := webgl["renderer"].(string)
+		if vendor == "" || renderer == "" {
+			return fmt.Errorf("native WebGL values are incomplete: %v", webgl)
+		}
+		if strings.Contains(strings.ToLower(vendor+" "+renderer), "swiftshader") {
+			return fmt.Errorf("WebGL leaked SwiftShader software renderer: %v", webgl)
+		}
 	}
 	return nil
 }

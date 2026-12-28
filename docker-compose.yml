@@ -22,10 +22,12 @@ services:
       ACH_SCHEDULE_CHECKIN_AT: ${ACH_SCHEDULE_CHECKIN_AT:-09:00}
       ACH_SCHEDULE_JITTER_MINUTES: ${ACH_SCHEDULE_JITTER_MINUTES:-10}
       ACH_SCHEDULE_TIMEZONE: ${ACH_SCHEDULE_TIMEZONE:-Asia/Shanghai}
-      # 推荐默认 full 目标使用本地专用 Chromium + 原生 go-rod CDP（常驻会话仅在登录/验证阻塞时自动原地提升）
+      # 推荐默认 full 目标使用内置 CloakBrowser（Chromium 146 反检测补丁版）+ 原生 go-rod CDP
       ACH_BROWSER_BIN: ${ACH_BROWSER_BIN:-/usr/bin/chromium}
       ACH_BROWSER_HEADFUL: ${ACH_BROWSER_HEADFUL:-false}
       ACH_BROWSER_STEALTH: ${ACH_BROWSER_STEALTH:-true}
+      # 留空按宿主机 OS 自动映射（Linux/Windows -> windows，macOS -> macos）；设为 off 关闭 --fingerprint* 参数注入以便秒级回滚标准 Chromium
+      ACH_BROWSER_FINGERPRINT_PLATFORM: ${ACH_BROWSER_FINGERPRINT_PLATFORM:-}
       ACH_BROWSER_RESIDENT_IDLE_TTL: ${ACH_BROWSER_RESIDENT_IDLE_TTL:-15m}
       # 交互总时限与单次模型请求限制
       ACH_SOLVER_TIMEOUT: ${ACH_SOLVER_TIMEOUT:-5m}

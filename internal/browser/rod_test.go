@@ -36,7 +36,14 @@ func testRodSession(session Session) *rodSession {
 
 func TestBuildLauncherHeadful(t *testing.T) {
 	for _, headful := range []bool{false, true} {
-		launch := buildLauncher(t.Context(), "/usr/bin/chromium", t.TempDir(), headful, true, "")
+		launch := buildLauncher(t.Context(), launcherOptions{
+			Bin:                 "/usr/bin/chromium",
+			UserDataDir:         t.TempDir(),
+			Headful:             headful,
+			StealthMode:         true,
+			FingerprintSeed:     42424,
+			FingerprintPlatform: "windows",
+		})
 		if launch.Has(flags.Headless) == headful {
 			t.Fatalf("headful=%v, unexpected Chromium flags %v", headful, launch.FormatArgs())
 		}
@@ -45,7 +52,7 @@ func TestBuildLauncherHeadful(t *testing.T) {
 			t.Fatalf("headful=%v, unexpected xvfb-run setting %q", headful, launch.Get(flags.XVFB))
 		}
 		if wantXVFB {
-			wantFlags := []string{"-a", "-s", "-screen 0 1280x720x24"}
+			wantFlags := []string{"-a", "-s", "-screen 0 1280x960x24"}
 			if got, ok := launch.GetFlags(flags.XVFB); !ok || !reflect.DeepEqual(got, wantFlags) {
 				t.Fatalf("headful=%v, unexpected xvfb-run args: ok=%t got %v want %v", headful, ok, got, wantFlags)
 			}
@@ -86,11 +93,19 @@ func TestHeadfulChromiumUnderXVFB(t *testing.T) {
 }
 
 func TestBuildLauncherDisablesComponentDownloadsAndPreservesStealth(t *testing.T) {
-	l := buildLauncher(context.Background(), "/usr/bin/chromium", t.TempDir(), false, true, "")
+	l := buildLauncher(context.Background(), launcherOptions{
+		Bin:                 "/usr/bin/chromium",
+		UserDataDir:         t.TempDir(),
+		Headful:             false,
+		StealthMode:         true,
+		FingerprintSeed:     54321,
+		FingerprintPlatform: "windows",
+	})
 	args := l.FormatArgs()
 	joined := strings.Join(args, " ")
 
 	for _, flag := range []string{
+		"--window-size=1296,960",
 		"--disable-component-update",
 		"--disable-background-networking",
 		"--no-first-run",
@@ -102,23 +117,54 @@ func TestBuildLauncherDisablesComponentDownloadsAndPreservesStealth(t *testing.T
 		"--disable-extensions",
 		"--disk-cache-size=33554432",
 		"--media-cache-size=16777216",
-		"--disable-gpu",
-		"--disable-software-rasterizer",
 		"--disable-background-timer-throttling",
 		"--disable-renderer-backgrounding",
 		"--disable-blink-features=AutomationControlled",
+		"--fingerprint=54321",
+		"--fingerprint-platform=windows",
 	} {
 		if !strings.Contains(joined, flag) {
 			t.Fatalf("launcher args missing expected flag %q: %s", flag, joined)
 		}
 	}
-	if strings.Contains(joined, "enable-automation") {
-		t.Fatalf("stealth mode must remove enable-automation flag: %s", joined)
+	for _, forbidden := range []string{
+		"enable-automation",
+		"enable-unsafe-swiftshader",
+		"--disable-software-rasterizer",
+		"--disable-gpu",
+	} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("launcher must not pass %q: %s", forbidden, joined)
+		}
 	}
 	for _, flag := range []string{"--user-agent", "--lang", "--accept-lang", "--timezone"} {
 		if strings.Contains(joined, flag) {
 			t.Fatalf("launcher must preserve Chromium's native fingerprint instead of setting %q: %s", flag, joined)
 		}
+	}
+}
+
+func TestBuildLauncherFingerprintOffRollback(t *testing.T) {
+	platform := resolveFingerprintPlatform("off", "linux")
+	if platform != "" {
+		t.Fatalf("expected off to resolve to empty platform, got %q", platform)
+	}
+	l := buildLauncher(context.Background(), launcherOptions{
+		Bin:                 "/usr/bin/chromium",
+		UserDataDir:         t.TempDir(),
+		Headful:             false,
+		StealthMode:         true,
+		FingerprintSeed:     0,
+		FingerprintPlatform: platform,
+	})
+	joined := strings.Join(l.FormatArgs(), " ")
+	for _, forbidden := range []string{"--fingerprint=", "--fingerprint-platform=", "enable-unsafe-swiftshader", "enable-automation"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("rollback mode (off) must omit %q: %s", forbidden, joined)
+		}
+	}
+	if !strings.Contains(joined, "--disable-blink-features=AutomationControlled") {
+		t.Fatalf("rollback mode must still preserve stealth flag: %s", joined)
 	}
 }
 

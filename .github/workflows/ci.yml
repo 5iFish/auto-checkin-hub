@@ -43,7 +43,7 @@ jobs:
           tags: auto-checkin-hub:${{ matrix.target }}
           cache-from: type=gha,scope=${{ matrix.target }}
           cache-to: type=gha,mode=max,scope=${{ matrix.target }}
-      - name: 验证 full 镜像内 Chromium 可执行
+      - name: 验证 full 镜像内 CloakBrowser 可执行（非 root 10001:10001）
         if: matrix.target == 'full'
         run: |
           docker run --rm --entrypoint /usr/bin/chromium auto-checkin-hub:full --version

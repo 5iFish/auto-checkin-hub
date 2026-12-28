@@ -45,8 +45,9 @@ func TestLoadRejectsUnknownFieldsAndInvalidValues(t *testing.T) {
 		"tokens":            "solver:\n  vlm_max_tokens: 16385\n",
 		"retention":         "evidence:\n  challenge_trace_retention_days: 0\n",
 		"rows":              "evidence:\n  challenge_trace_max_rows: -1\n",
-		"cdp_url":           "browser:\n  cdp_url: http://localhost:9222\n",
-		"resident_idle_ttl": "browser:\n  resident_idle_ttl: -1m\n",
+		"cdp_url":              "browser:\n  cdp_url: http://localhost:9222\n",
+		"fingerprint_platform": "browser:\n  fingerprint_platform: solaris\n",
+		"resident_idle_ttl":    "browser:\n  resident_idle_ttl: -1m\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")
@@ -340,5 +341,60 @@ func TestScheduleSpacingAndWAFRetryConfiguration(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected %s=%q to fail fast", tc.key, tc.val)
 		}
+	}
+}
+
+func TestBrowserFingerprintPlatformConfigAndEnv(t *testing.T) {
+	cfg, err := LoadWithEnvironment("", func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Browser.FingerprintPlatform != "" {
+		t.Fatalf("expected empty default fingerprint_platform, got %q", cfg.Browser.FingerprintPlatform)
+	}
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("browser:\n  fingerprint_platform: ' MacOS '\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadWithEnvironment(path, func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Browser.FingerprintPlatform != "macos" {
+		t.Fatalf("expected normalized macos from YAML, got %q", cfg.Browser.FingerprintPlatform)
+	}
+
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"OFF", "off"},
+		{" windows ", "windows"},
+		{"Linux", "linux"},
+		{"", ""},
+	} {
+		cfg, err = LoadWithEnvironment(path, func(key string) (string, bool) {
+			if key == "ACH_BROWSER_FINGERPRINT_PLATFORM" {
+				return tc.raw, true
+			}
+			return "", false
+		})
+		if err != nil {
+			t.Fatalf("env=%q unexpected error: %v", tc.raw, err)
+		}
+		if cfg.Browser.FingerprintPlatform != tc.want {
+			t.Fatalf("env=%q got %q, want %q", tc.raw, cfg.Browser.FingerprintPlatform, tc.want)
+		}
+	}
+
+	_, err = LoadWithEnvironment("", func(key string) (string, bool) {
+		if key == "ACH_BROWSER_FINGERPRINT_PLATFORM" {
+			return "android", true
+		}
+		return "", false
+	})
+	if err == nil || !strings.Contains(err.Error(), "ACH_BROWSER_FINGERPRINT_PLATFORM") {
+		t.Fatalf("expected invalid ACH_BROWSER_FINGERPRINT_PLATFORM error, got %v", err)
 	}
 }
