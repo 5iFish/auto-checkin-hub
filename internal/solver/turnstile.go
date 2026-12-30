@@ -86,11 +86,13 @@ func challengeCleared(state browser.State) bool {
 		!state.Challenge && !state.LoginRequired && !state.TOTPRequired
 }
 
-// A plain authorization response can be handed back without any visual interaction.
-// A successful page still requires the account's existing auto-verification opt-in.
-func canCollectChallenge(kind string, autoVerify bool, state browser.State) bool {
-	return isSecurityChallengeGoal(kind) && challengeCleared(state) &&
-		(autoVerify || state.DocumentStatus == http.StatusUnauthorized || state.DocumentStatus == http.StatusForbidden)
+// A cleared challenge may return any positively observed non-challenge page. This
+// only hands cookies back to the provider; it is not business-success evidence.
+// The caller entered this solver through a provider-issued challenge, so manual
+// clearance does not need the separate auto_verify opt-in used for autonomous
+// visual interaction.
+func canCollectChallenge(kind string, _ bool, state browser.State) bool {
+	return isSecurityChallengeGoal(kind) && challengeCleared(state)
 }
 
 // handleTurnstileWaiting waits in bounded increments up to defaultChallengeWaitTimeout

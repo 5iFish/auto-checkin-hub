@@ -133,8 +133,8 @@ func TestChallengeResponseDoesNotMarkProxyUnhealthy(t *testing.T) {
 	session := &fakeSession{state: browser.State{URL: "https://site.test/", Ready: true, DocumentStatus: http.StatusOK, PageObserved: true}}
 	factory := &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}
 	s := makeSolver(t, factory, nil, store, baseAccess(id, "waf"), nil)
-	if _, err := s.Solve(ctx, provider.ChallengeRequest{AccountID: id, Type: provider.ChallengeWAF, URL: "https://site.test/"}); !errors.Is(err, provider.ErrManualVerificationRequired) {
-		t.Fatalf("expected manual verification, got %v", err)
+	if _, err := s.Solve(ctx, provider.ChallengeRequest{AccountID: id, Type: provider.ChallengeWAF, URL: "https://site.test/"}); err != nil {
+		t.Fatalf("cleared WAF response should hand off cookies, got %v", err)
 	}
 	proxy, err := store.GetProxy(ctx, proxyID)
 	if err != nil || proxy.FailureCount != 0 || !proxy.Healthy {
