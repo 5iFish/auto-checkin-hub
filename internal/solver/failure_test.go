@@ -396,7 +396,7 @@ func TestSecurityChallengeObserveErrorsArePreserved(t *testing.T) {
 				state  browser.State
 				manual bool
 			}{
-				{name: "page observed", state: browser.State{PageObserved: true}, manual: true},
+				{name: "page observed", state: browser.State{PageObserved: true}, manual: false},
 				{name: "login required", state: browser.State{LoginRequired: true}, manual: true},
 				{name: "totp required", state: browser.State{TOTPRequired: true}, manual: true},
 				{name: "unconfirmed", state: browser.State{}, manual: false},
@@ -415,9 +415,13 @@ func TestSecurityChallengeObserveErrorsArePreserved(t *testing.T) {
 					}
 					s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, nil, nil, baseAccess(0, goalKind), func(o *Options) { o.MaxSteps = 1 })
 					_, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test/", Type: provider.ChallengeWAF})
-					if recovered.manual {
+					if recovered.state.PageObserved {
+						if err != nil {
+							t.Fatalf("cleared page should hand off cookies, got %v", err)
+						}
+					} else if recovered.manual {
 						if !errors.Is(err, provider.ErrManualVerificationRequired) {
-							t.Fatalf("recovered state should require manual verification, got %v", err)
+							t.Fatalf("blocked state should require manual verification, got %v", err)
 						}
 					} else if err == nil || errors.Is(err, provider.ErrManualVerificationRequired) || err.Error() != "安全挑战状态未能确认" {
 						t.Fatalf("unconfirmed security state should use explicit fallback, got %v", err)
@@ -426,12 +430,12 @@ func TestSecurityChallengeObserveErrorsArePreserved(t *testing.T) {
 			}
 		}
 	})
-	t.Run("passive observed page requires manual verification", func(t *testing.T) {
+	t.Run("passive observed page hands off cookies only", func(t *testing.T) {
 		session := &fakeSession{state: browser.State{URL: "https://site.test/", Ready: true, DocumentStatus: http.StatusOK, PageObserved: true}}
 		s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, nil, nil, baseAccess(0, "waf"), nil)
-		_, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test/", Type: provider.ChallengeWAF})
-		if !errors.Is(err, provider.ErrManualVerificationRequired) {
-			t.Fatalf("passive observed page should require manual verification, got %v", err)
+		result, err := s.Solve(context.Background(), provider.ChallengeRequest{URL: "https://site.test/", Type: provider.ChallengeWAF})
+		if err != nil || result.ActionCompleted || result.ActionOutcome != "" {
+			t.Fatalf("clear page should only hand off cookies, result=%+v err=%v", result, err)
 		}
 	})
 	t.Run("final classified challenge", func(t *testing.T) {
@@ -643,8 +647,8 @@ func TestVLMTransientRetriesClassifiedTraceTimeoutAndHTTP5xxReload(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sTurnstile.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeWAF, URL: "https://site.test"}); !errors.Is(err, provider.ErrManualVerificationRequired) {
-		t.Fatalf("WAF verification should stop for manual handling: %v (checks=%d)", err, checks)
+	if _, err := sTurnstile.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeWAF, URL: "https://site.test"}); err != nil {
+		t.Fatalf("WAF verification should hand off cookies after passive clearance: %v (checks=%d)", err, checks)
 	}
 	if checks != 10 || neverVision.calls != 0 {
 		t.Fatalf("WAF handling should wait passively and never interact with the challenge page: checks=%d vlmCalls=%d", checks, neverVision.calls)

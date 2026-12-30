@@ -121,7 +121,7 @@ func TestWAFGoalClearsOnHTTP401InPassivePhase(t *testing.T) {
 			Ready:          true,
 			DocumentStatus: http.StatusUnauthorized,
 		},
-		cookies: []browser.Cookie{{Name: "acw_sc__v2", Value: "waf-cleared-cookie", Domain: "site.test", Path: "/"}},
+		cookies: []browser.Cookie{{Name: "cf_clearance", Value: "waf-cleared-cookie", Domain: "site.test", Path: "/"}},
 	}
 	vlmCalls := 0
 	vision := &scriptedVision{fn: func(int) (llm.Decision, string, error) {
@@ -144,7 +144,7 @@ func TestWAFGoalClearsOnHTTP401InPassivePhase(t *testing.T) {
 	if vlmCalls != 0 {
 		t.Fatalf("expected 0 VLM calls when WAF already cleared with 401, got %d", vlmCalls)
 	}
-	if sol.Cookies["session"] != "site-cookie" || len(persisted.Cookies) != 1 || persisted.Cookies[0].Name != "acw_sc__v2" {
+	if sol.Cookies["session"] != "site-cookie" || len(persisted.Cookies) != 1 || persisted.Cookies[0].Name != "cf_clearance" {
 		t.Fatalf("expected harvested cookies, got sol=%+v persisted=%+v", sol.Cookies, persisted.Cookies)
 	}
 	traces, err := store.ListChallengeTraces(context.Background(), accountID, time.Time{}, 10)
@@ -157,7 +157,7 @@ func TestWAFGoalClearsOnHTTP401AfterAction(t *testing.T) {
 	store, accountID := testStore(t)
 	sliderDragged := false
 	session := &fakeSession{
-		cookies: []browser.Cookie{{Name: "acw_sc__v2", Value: "after-slider", Domain: "site.test", Path: "/"}},
+		cookies: []browser.Cookie{{Name: "cf_clearance", Value: "after-slider", Domain: "site.test", Path: "/"}},
 		observe: func(f *fakeSession) browser.State {
 			if sliderDragged {
 				return browser.State{
@@ -230,6 +230,28 @@ func TestSecurityGoalPlainAuthorizationResponseNeedsNoVision(t *testing.T) {
 	}
 	if canCollectChallenge("browser_action", true, browser.State{DocumentStatus: 401, Ready: true}) {
 		t.Fatal("authorization response must not confirm business actions")
+	}
+}
+
+func TestManualWAFClearanceOnHTTP200HandsOffCookiesWithoutClaimingSuccess(t *testing.T) {
+	session := &fakeSession{state: browser.State{
+		URL: "https://site.test/api/user/self", Ready: true, PageObserved: true, DocumentStatus: http.StatusOK,
+	}, cookies: []browser.Cookie{{Name: "cf_clearance", Value: "waf-cleared", Domain: "site.test", Path: "/"}}}
+	s := makeSolver(t, &fakeFactory{make: func(int) (browser.Session, error) { return session, nil }}, nil, nil, baseAccess(0, string(provider.ChallengeWAF)), nil)
+	sol, err := s.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeWAF, URL: "https://site.test/api/user/self"})
+	if err != nil || len(sol.CookieJar) != 1 || sol.CookieJar[0].Name != "cf_clearance" || sol.CookieJar[0].Value != "waf-cleared" || sol.ActionCompleted || sol.ActionExecuted || sol.ActionOutcome != "" {
+		t.Fatalf("manual clearance should hand off cookies only, solution=%+v err=%v", sol, err)
+	}
+}
+
+func TestWAFGoalDoesNotCollectHTTP200WithActiveOrUnobservedChallenge(t *testing.T) {
+	for _, state := range []browser.State{
+		{URL: "https://site.test/api/user/self", Ready: true, PageObserved: true, Challenge: true, DocumentStatus: http.StatusOK},
+		{URL: "https://site.test/api/user/self", Ready: true, DocumentStatus: http.StatusOK},
+	} {
+		if canCollectChallenge("waf", false, state) {
+			t.Fatalf("active or unobserved page must not clear challenge: %+v", state)
+		}
 	}
 }
 

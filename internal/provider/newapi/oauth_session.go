@@ -133,6 +133,78 @@ func applyOAuthOutcome(session provider.Session, outcome oauthLoginOutcome) {
 	}
 }
 
+func withoutOAuthCode(ctx context.Context) context.Context {
+	solution, ok := provider.ChallengeFromContext(ctx)
+	if !ok {
+		return ctx
+	}
+	// Code is a one-shot OAuth credential, but a site-scoped WAF cookie may be
+	// needed for the independent /self identity verification that follows.
+	solution.Code = ""
+	solution.Cookies = nil
+	solution.Headers = nil
+	solution.Token = ""
+	return provider.ContextWithChallenge(ctx, solution)
+}
+
+func oauthWAFCookies(solution provider.ChallengeSolution, rawURL string) map[string]string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Hostname() == "" {
+		return nil
+	}
+	allowedName := func(name string) bool {
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "cf_clearance", "acw_sc__v2", "acw_tc":
+			return true
+		default:
+			return false
+		}
+	}
+	out := map[string]string{}
+	for _, cookie := range solution.CookieJar {
+		name := strings.TrimSpace(cookie.Name)
+		domain := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(cookie.Domain)), ".")
+		host := strings.ToLower(parsed.Hostname())
+		if !allowedName(name) || domain == "" || (host != domain && !strings.HasSuffix(host, "."+domain)) ||
+			(cookie.Secure && parsed.Scheme != "https") || strings.ContainsAny(cookie.Value, ";\r\n") {
+			continue
+		}
+		path := cookie.Path
+		if path == "" {
+			path = "/"
+		}
+		pathMatches := parsed.EscapedPath() == path || strings.HasPrefix(parsed.EscapedPath(), strings.TrimRight(path, "/")+"/")
+		if !pathMatches {
+			continue
+		}
+		if !cookie.Expires.IsZero() && !cookie.Expires.After(time.Now()) {
+			continue
+		}
+		out[name] = cookie.Value
+	}
+	return out
+}
+
+func mergeCookieStrings(existing string, additions map[string]string) string {
+	values := map[string]string{}
+	for _, cookie := range (&http.Request{Header: http.Header{"Cookie": []string{existing}}}).Cookies() {
+		values[cookie.Name] = cookie.Value
+	}
+	for name, value := range additions {
+		if name != "" && !strings.ContainsAny(name, ";=\r\n \t") && !strings.ContainsAny(value, ";\r\n") {
+			values[name] = value
+		}
+	}
+	if len(values) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(values))
+	for name, value := range values {
+		parts = append(parts, name+"="+value)
+	}
+	return strings.Join(parts, "; ")
+}
+
 // Do not publish the candidate credentials or runtime state to the CAS snapshot
 // until /self independently confirms the identity. Even failed operations flush snapshots.
 func (p *Provider) oauthProfile(ctx context.Context, session provider.Session) (wireUser, error) {
@@ -152,7 +224,7 @@ func (p *Provider) oauthProfile(ctx context.Context, session provider.Session) (
 	trial.Runtime = &trialRuntime
 	applyOAuthOutcome(trial, outcome)
 	// The browser solution transports the state for the exchange only.
-	user, err := p.readSelf(withoutOAuthSolution(ctx), trial)
+	user, err := p.readSelf(withoutOAuthCode(ctx), trial)
 	if err != nil {
 		return wireUser{}, err
 	}
