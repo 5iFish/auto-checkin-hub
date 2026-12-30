@@ -89,6 +89,47 @@ func TestOAuthCookieLoginChecksLiveAllowanceAndReusesSession(t *testing.T) {
 	}
 }
 
+func TestOAuthWAFJarSurvivesStatusCallbackAndSelfNavigation(t *testing.T) {
+	seen := map[string]string{}
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen[r.URL.Path] = r.Header.Get("Cookie")
+		switch r.URL.Path {
+		case "/api/status":
+			fmt.Fprint(w, envelopeJSON(map[string]any{"github_oauth": true, "github_client_id": "client"}))
+		case "/api/oauth/github":
+			if r.URL.Query().Get("state") != "saved" || r.URL.Query().Get("code") != "once" {
+				t.Fatalf("OAuth callback lost state: %s", r.URL.RawQuery)
+			}
+			http.SetCookie(w, &http.Cookie{Name: "session", Value: "site", Path: "/", HttpOnly: true})
+			fmt.Fprint(w, envelopeJSON(map[string]any{"id": 31, "username": "site-user", "quota": 100}))
+		case "/api/user/self":
+			fmt.Fprint(w, envelopeJSON(map[string]any{"id": 31, "username": "site-user", "quota": 100}))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer site.Close()
+
+	ctx, session := oauthBrowserSession(site.URL)
+	session.Credentials = provider.Credentials{}
+	ctx = provider.ContextWithChallenge(ctx, provider.ChallengeSolution{
+		Code: "once", Cookies: map[string]string{"session": "pending"},
+		CookieJar: []provider.ChallengeCookie{{Name: "cf_clearance", Value: "clear", Domain: "127.0.0.1", Path: "/"}},
+	})
+	profile, err := New(site.Client()).oauthProfile(ctx, session)
+	if err != nil || profile.ID != 31 {
+		t.Fatalf("OAuth profile failed after WAF clearance, profile=%+v err=%v", profile, err)
+	}
+	for _, path := range []string{"/api/status", "/api/oauth/github", "/api/user/self"} {
+		if !strings.Contains(seen[path], "cf_clearance=clear") {
+			t.Fatalf("WAF clearance missing from %s: %q", path, seen[path])
+		}
+	}
+	if strings.Contains(seen["/api/user/self"], "pending") || !strings.Contains(seen["/api/user/self"], "session=site") {
+		t.Fatalf("/self mixed untrusted OAuth cookies: %q", seen["/api/user/self"])
+	}
+}
+
 func TestOAuthCookieLoginRejectsUnverifiedSession(t *testing.T) {
 	const user = `{"id":31,"username":"user","quota":100}`
 	const valid = `session=auth; Path=/`
@@ -233,24 +274,25 @@ func TestOAuthWAFHandoffIsSameSiteAndAllowlisted(t *testing.T) {
 		{Name: "acw_tc", Value: "aliyun", Domain: "other.example", Path: "/", Secure: true},
 		{Name: "acw_tc", Value: "wrong-path", Domain: "site.example", Path: "/other", Secure: true},
 	}}
-	got := oauthWAFCookies(solution, "https://site.example/api/oauth/github")
+	got := oauthWAFCookies(solution, "https://site.example/api/user/self")
 	if len(got) != 1 || got["cf_clearance"] != "clear" {
 		t.Fatalf("OAuth WAF handoff was not narrowly scoped: %#v", got)
 	}
-	if merged := mergeCookieStrings("session=verified", got); !strings.Contains(merged, "session=verified") || !strings.Contains(merged, "cf_clearance=clear") {
+	merged := mergeCookieStrings("session=verified", got)
+	if !strings.Contains(merged, "session=verified") || !strings.Contains(merged, "cf_clearance=clear") {
 		t.Fatalf("verified OAuth session and WAF cookie should coexist: %q", merged)
 	}
 }
 
-func TestOAuthCodeIsRemovedWhileWAFCookieJarSurvivesProfileVerification(t *testing.T) {
+func TestOAuthSolutionStripsOneShotFieldsButKeepsWAFJar(t *testing.T) {
 	cookie := provider.ChallengeCookie{Name: "cf_clearance", Value: "clear", Domain: "site.example", Path: "/"}
 	ctx := provider.ContextWithChallenge(context.Background(), provider.ChallengeSolution{
 		Code: "one-time-code", Cookies: map[string]string{"session": "unsafe"}, Headers: map[string]string{"X-Other": "unsafe"},
-		Token: "one-time-token", CookieJar: []provider.ChallengeCookie{cookie},
+		Token: "turnstile-token", CookieJar: []provider.ChallengeCookie{cookie},
 	})
-	solution, ok := provider.ChallengeFromContext(withoutOAuthCode(ctx))
+	solution, ok := provider.ChallengeFromContext(withoutOAuthSolution(ctx))
 	if !ok || solution.Code != "" || len(solution.Cookies) != 0 || len(solution.Headers) != 0 || solution.Token != "" || len(solution.CookieJar) != 1 || solution.CookieJar[0] != cookie {
-		t.Fatalf("one-time OAuth code leaked or WAF cookie handoff lost: %+v", solution)
+		t.Fatalf("one-shot OAuth fields leaked or WAF CookieJar handoff lost: %+v", solution)
 	}
 }
 
@@ -266,9 +308,9 @@ func TestOAuthAuthorizedRequestCarriesOnlyScopedWAFCookies(t *testing.T) {
 	s.Account.Config.OAuthProvider = "github"
 	s.Account.Config.UserID = "31"
 	s.Runtime.OAuthSession, _ = json.Marshal(oauthSession{AccountID: s.Account.ID, BaseURL: site.URL, Provider: "github", UserID: "31", Username: "user", Cookie: "session=verified"})
-	ctx := provider.ContextWithChallenge(context.Background(), provider.ChallengeSolution{Code: "one-time-code", CookieJar: []provider.ChallengeCookie{
-		{Name: "cf_clearance", Value: "clear", Domain: "127.0.0.1", Path: "/", Secure: false},
-		{Name: "session", Value: "untrusted", Domain: "127.0.0.1", Path: "/", Secure: false},
+	ctx := provider.ContextWithChallenge(context.Background(), provider.ChallengeSolution{Code: "one-time-code", Cookies: map[string]string{"session": "untrusted"}, CookieJar: []provider.ChallengeCookie{
+		{Name: "cf_clearance", Value: "clear", Domain: "127.0.0.1", Path: "/"},
+		{Name: "session", Value: "untrusted", Domain: "127.0.0.1", Path: "/"},
 		{Name: "cf_clearance", Value: "foreign", Domain: "other.example", Path: "/"},
 	}})
 	if _, err := New(site.Client()).readSelf(ctx, s); err != nil {

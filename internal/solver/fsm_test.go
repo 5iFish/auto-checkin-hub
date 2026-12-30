@@ -254,6 +254,47 @@ func TestFSM401ChallengeClearanceReturnsCookiesWithoutAutoVerify(t *testing.T) {
 	}
 }
 
+func TestFSM200ChallengeClearanceReturnsCookiesWithoutAutoVerify(t *testing.T) {
+	target := "https://example.com/api/status"
+	sess := &fsmTestSession{
+		states: []browser.State{
+			{URL: target, Ready: true, PageObserved: true, DocumentStatus: http.StatusOK},
+		},
+		cookies: []browser.Cookie{{Name: "acw_sc__v2", Value: "waf-ok", Domain: "example.com", Path: "/"}},
+	}
+	s, err := New(Options{
+		Browser:                fsmTestFactory{session: sess},
+		Vision:                 nil,
+		MaxSteps:               3,
+		PassiveChecks:          1,
+		TurnstilePassiveChecks: 1,
+		PollInterval:           time.Millisecond,
+		Sleep:                  func(context.Context, time.Duration) error { return nil },
+		Resolve: func(context.Context, provider.ChallengeRequest) (Access, error) {
+			return Access{
+				AccountID:      12,
+				ProfileKey:     "acct:12",
+				AllowedOrigins: []string{"https://example.com"},
+				AutoVerify:     false,
+				Goal:           browser.Goal{Kind: string(provider.ChallengeWAF)},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	res, err := s.SolveDetailed(context.Background(), provider.ChallengeRequest{
+		Type: provider.ChallengeWAF,
+		URL:  target,
+	})
+	if err != nil {
+		t.Fatalf("expected 200 clearance to return cookies cleanly, got %v", err)
+	}
+	if res.Solution.Cookies["acw_sc__v2"] != "waf-ok" {
+		t.Fatalf("expected acw_sc__v2 cookie returned, got %+v", res.Solution.Cookies)
+	}
+}
+
 func TestFSMStaticRetryLoopEarlyStopsAsPermanent(t *testing.T) {
 	target := "https://example.com/checkin"
 	sess := &fsmTestSession{

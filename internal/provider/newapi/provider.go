@@ -811,8 +811,8 @@ func (p *Provider) authorizedRequest(ctx context.Context, session provider.Sessi
 		}
 		solution, _ := provider.ChallengeFromContext(ctx)
 		ctx = withoutOAuthSolution(ctx)
-		// Keep the authenticated site session isolated; pass only explicitly
-		// recognized, same-site WAF clearance cookies from the browser handoff.
+		// Keep the verified site session isolated; pass only explicitly recognized,
+		// same-site WAF clearance cookies from the browser handoff.
 		requestURL := strings.TrimRight(session.Account.BaseURL, "/") + path
 		cookie := mergeCookieStrings(saved.Cookie, oauthWAFCookies(solution, requestURL))
 		return p.client.request(withCredentials(ctx, nil), session.Account.BaseURL, method, path, "", userID, body, cookie, nil)
@@ -1018,7 +1018,8 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (oa
 	if cookie == "" && !hasPassword && !(solved && solution.Code != "") {
 		return oauthLoginOutcome{}, errors.New("third-party OAuth cookie or credentials are missing")
 	}
-	statusData, _, err := p.client.request(ctx, session.Account.BaseURL, http.MethodGet, "/api/status", "", "", nil, "", nil)
+	statusCookie := mergeCookieStrings("", oauthWAFCookies(solution, strings.TrimRight(session.Account.BaseURL, "/")+"/api/status"))
+	statusData, _, err := p.client.request(ctx, session.Account.BaseURL, http.MethodGet, "/api/status", "", "", nil, statusCookie, nil)
 	if err != nil {
 		return oauthLoginOutcome{}, err
 	}
@@ -1054,6 +1055,9 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (oa
 	rawSiteClient.Jar = siteJar
 	siteClient := provider.ApplyProxyTransport(ctx, &rawSiteClient)
 	siteURL, _ := url.Parse(session.Account.BaseURL)
+	for name, value := range oauthWAFCookies(solution, session.Account.BaseURL+"/") {
+		siteJar.SetCookies(siteURL, []*http.Cookie{{Name: name, Value: value, Path: "/"}})
+	}
 	if solution.Code != "" {
 		for _, ck := range (&http.Request{Header: http.Header{"Cookie": []string{savedSiteCookie}}}).Cookies() {
 			ck.Path = "/"
@@ -1062,8 +1066,7 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (oa
 		// Only root/session cookies already verified by the OAuth callback may
 		// accompany authentication. Challenge clearance is handled separately below.
 		for name, value := range oauthWAFCookies(solution, session.Account.BaseURL+"/api/oauth/"+providerName) {
-			ck := &http.Cookie{Name: name, Value: value, Path: "/"}
-			siteJar.SetCookies(siteURL, []*http.Cookie{ck})
+			siteJar.SetCookies(siteURL, []*http.Cookie{{Name: name, Value: value, Path: "/"}})
 		}
 	}
 	state := savedState

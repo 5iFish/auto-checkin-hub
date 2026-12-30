@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -60,10 +61,86 @@ func savedOAuthSession(session provider.Session) (oauthSession, bool) {
 }
 
 func withoutOAuthSolution(ctx context.Context) context.Context {
-	if solution, _ := provider.ChallengeFromContext(ctx); solution.Code != "" {
-		return provider.ContextWithChallenge(ctx, provider.ChallengeSolution{})
+	solution, ok := provider.ChallengeFromContext(ctx)
+	if !ok {
+		return ctx
 	}
-	return ctx
+	// OAuth code, challenge headers, plain cookie maps and tokens are one-shot
+	// credentials. Preserve only the scoped CookieJar so a subsequent site
+	// identity check can carry an independently harvested WAF clearance.
+	solution.Code = ""
+	solution.Cookies = nil
+	solution.Headers = nil
+	solution.Token = ""
+	return provider.ContextWithChallenge(ctx, solution)
+}
+
+func oauthWAFCookies(solution provider.ChallengeSolution, rawURL string) map[string]string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Hostname() == "" {
+		return nil
+	}
+	host := strings.ToLower(parsed.Hostname())
+	allowedName := func(name string) bool {
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "cf_clearance", "acw_sc__v2", "acw_tc":
+			return true
+		default:
+			return false
+		}
+	}
+	out := map[string]string{}
+	for _, cookie := range solution.CookieJar {
+		name := strings.TrimSpace(cookie.Name)
+		domain := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(cookie.Domain)), ".")
+		if !allowedName(name) || domain == "" || (host != domain && !strings.HasSuffix(host, "."+domain)) ||
+			(cookie.Secure && parsed.Scheme != "https") || strings.ContainsAny(cookie.Value, ";\r\n") {
+			continue
+		}
+		path := cookie.Path
+		if path == "" {
+			path = "/"
+		}
+		requestPath := parsed.EscapedPath()
+		if requestPath == "" {
+			requestPath = "/"
+		}
+		pathMatches := requestPath == path ||
+			strings.HasPrefix(requestPath, strings.TrimRight(path, "/")+"/")
+		if !pathMatches {
+			continue
+		}
+		if !cookie.Expires.IsZero() && !cookie.Expires.After(time.Now()) {
+			continue
+		}
+		out[name] = cookie.Value
+	}
+	return out
+}
+
+func mergeCookieStrings(existing string, additions map[string]string) string {
+	values := map[string]string{}
+	for _, cookie := range (&http.Request{Header: http.Header{"Cookie": []string{existing}}}).Cookies() {
+		values[cookie.Name] = cookie.Value
+	}
+	for name, value := range additions {
+		if name != "" && !strings.ContainsAny(name, ";=\r\n \t") && !strings.ContainsAny(value, ";\r\n") {
+			values[name] = value
+		}
+	}
+	if len(values) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(values))
+	for name := range values {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		parts = append(parts, name+"="+values[name])
+	}
+	return strings.Join(parts, "; ")
 }
 
 // Some NewAPI forks return the user itself and Set-Cookie: session instead
@@ -133,78 +210,6 @@ func applyOAuthOutcome(session provider.Session, outcome oauthLoginOutcome) {
 	}
 }
 
-func withoutOAuthCode(ctx context.Context) context.Context {
-	solution, ok := provider.ChallengeFromContext(ctx)
-	if !ok {
-		return ctx
-	}
-	// Code is a one-shot OAuth credential, but a site-scoped WAF cookie may be
-	// needed for the independent /self identity verification that follows.
-	solution.Code = ""
-	solution.Cookies = nil
-	solution.Headers = nil
-	solution.Token = ""
-	return provider.ContextWithChallenge(ctx, solution)
-}
-
-func oauthWAFCookies(solution provider.ChallengeSolution, rawURL string) map[string]string {
-	parsed, err := url.Parse(rawURL)
-	if err != nil || parsed.Hostname() == "" {
-		return nil
-	}
-	allowedName := func(name string) bool {
-		switch strings.ToLower(strings.TrimSpace(name)) {
-		case "cf_clearance", "acw_sc__v2", "acw_tc":
-			return true
-		default:
-			return false
-		}
-	}
-	out := map[string]string{}
-	for _, cookie := range solution.CookieJar {
-		name := strings.TrimSpace(cookie.Name)
-		domain := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(cookie.Domain)), ".")
-		host := strings.ToLower(parsed.Hostname())
-		if !allowedName(name) || domain == "" || (host != domain && !strings.HasSuffix(host, "."+domain)) ||
-			(cookie.Secure && parsed.Scheme != "https") || strings.ContainsAny(cookie.Value, ";\r\n") {
-			continue
-		}
-		path := cookie.Path
-		if path == "" {
-			path = "/"
-		}
-		pathMatches := parsed.EscapedPath() == path || strings.HasPrefix(parsed.EscapedPath(), strings.TrimRight(path, "/")+"/")
-		if !pathMatches {
-			continue
-		}
-		if !cookie.Expires.IsZero() && !cookie.Expires.After(time.Now()) {
-			continue
-		}
-		out[name] = cookie.Value
-	}
-	return out
-}
-
-func mergeCookieStrings(existing string, additions map[string]string) string {
-	values := map[string]string{}
-	for _, cookie := range (&http.Request{Header: http.Header{"Cookie": []string{existing}}}).Cookies() {
-		values[cookie.Name] = cookie.Value
-	}
-	for name, value := range additions {
-		if name != "" && !strings.ContainsAny(name, ";=\r\n \t") && !strings.ContainsAny(value, ";\r\n") {
-			values[name] = value
-		}
-	}
-	if len(values) == 0 {
-		return ""
-	}
-	parts := make([]string, 0, len(values))
-	for name, value := range values {
-		parts = append(parts, name+"="+value)
-	}
-	return strings.Join(parts, "; ")
-}
-
 // Do not publish the candidate credentials or runtime state to the CAS snapshot
 // until /self independently confirms the identity. Even failed operations flush snapshots.
 func (p *Provider) oauthProfile(ctx context.Context, session provider.Session) (wireUser, error) {
@@ -223,8 +228,9 @@ func (p *Provider) oauthProfile(ctx context.Context, session provider.Session) (
 	}
 	trial.Runtime = &trialRuntime
 	applyOAuthOutcome(trial, outcome)
-	// The browser solution transports the state for the exchange only.
-	user, err := p.readSelf(withoutOAuthCode(ctx), trial)
+	// The browser solution transports the state for the exchange only, except for
+	// a narrowly scoped WAF CookieJar needed by the independent /self check.
+	user, err := p.readSelf(withoutOAuthSolution(ctx), trial)
 	if err != nil {
 		return wireUser{}, err
 	}

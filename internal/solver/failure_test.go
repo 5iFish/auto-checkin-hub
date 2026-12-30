@@ -648,7 +648,7 @@ func TestVLMTransientRetriesClassifiedTraceTimeoutAndHTTP5xxReload(t *testing.T)
 		t.Fatal(err)
 	}
 	if _, err := sTurnstile.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeWAF, URL: "https://site.test"}); err != nil {
-		t.Fatalf("WAF verification should hand off cookies after passive clearance: %v (checks=%d)", err, checks)
+		t.Fatalf("cleared WAF response should hand off cookies: %v (checks=%d)", err, checks)
 	}
 	if checks != 10 || neverVision.calls != 0 {
 		t.Fatalf("WAF handling should wait passively and never interact with the challenge page: checks=%d vlmCalls=%d", checks, neverVision.calls)
