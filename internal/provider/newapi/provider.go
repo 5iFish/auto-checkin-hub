@@ -809,9 +809,13 @@ func (p *Provider) authorizedRequest(ctx context.Context, session provider.Sessi
 		if !ok || saved.UserID != userID {
 			return nil, nil, errors.New("missing or expired NewAPI OAuth site session")
 		}
+		solution, _ := provider.ChallengeFromContext(ctx)
 		ctx = withoutOAuthSolution(ctx)
-		// No bearer or pending browser cookie may authenticate this request.
-		return p.client.request(withCredentials(ctx, nil), session.Account.BaseURL, method, path, "", userID, body, saved.Cookie, nil)
+		// Keep the authenticated site session isolated; pass only explicitly
+		// recognized, same-site WAF clearance cookies from the browser handoff.
+		requestURL := strings.TrimRight(session.Account.BaseURL, "/") + path
+		cookie := mergeCookieStrings(saved.Cookie, oauthWAFCookies(solution, requestURL))
+		return p.client.request(withCredentials(ctx, nil), session.Account.BaseURL, method, path, "", userID, body, cookie, nil)
 	}
 	ctx = withCredentials(ctx, session.Credentials)
 	request := func() (json.RawMessage, *http.Response, error) {
@@ -1055,11 +1059,11 @@ func (p *Provider) oauthLogin(ctx context.Context, session provider.Session) (oa
 			ck.Path = "/"
 			siteJar.SetCookies(siteURL, []*http.Cookie{ck})
 		}
-		for name, value := range solution.Cookies {
+		// Only root/session cookies already verified by the OAuth callback may
+		// accompany authentication. Challenge clearance is handled separately below.
+		for name, value := range oauthWAFCookies(solution, session.Account.BaseURL+"/api/oauth/"+providerName) {
 			ck := &http.Cookie{Name: name, Value: value, Path: "/"}
-			if ck.Valid() == nil {
-				siteJar.SetCookies(siteURL, []*http.Cookie{ck})
-			}
+			siteJar.SetCookies(siteURL, []*http.Cookie{ck})
 		}
 	}
 	state := savedState

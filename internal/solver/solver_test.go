@@ -155,11 +155,11 @@ func TestL2PassThroughNoVisionAndAudit(t *testing.T) {
 	vision := visionServer(t, func(w http.ResponseWriter, r *http.Request) { calls.Add(1); answer(w, `{"action":"failed"}`) })
 	s := makeSolver(t, factory, vision, store, baseAccess(id, "waf"), nil)
 	result, err := s.Solve(context.Background(), provider.ChallengeRequest{Type: provider.ChallengeWAF, URL: "https://site.test"})
-	if !errors.Is(err, provider.ErrManualVerificationRequired) || result.ActionCompleted || result.ActionOutcome != "" || (result.EvidenceLevel != "" && result.EvidenceLevel != provider.EvidenceNone) || calls.Load() != 0 || !session.closed || len(factory.opens) != 1 {
-		t.Fatalf("a clean WAF page must remain pending, result=%+v err=%v manual=%v calls=%d closed=%v opens=%d", result, err, errors.Is(err, provider.ErrManualVerificationRequired), calls.Load(), session.closed, len(factory.opens))
+	if err != nil || result.ActionCompleted || result.ActionOutcome != "" || (result.EvidenceLevel != "" && result.EvidenceLevel != provider.EvidenceNone) || calls.Load() != 0 || !session.closed || len(factory.opens) != 1 {
+		t.Fatalf("a clear WAF page should only hand off cookies, result=%+v err=%v calls=%d closed=%v opens=%d", result, err, calls.Load(), session.closed, len(factory.opens))
 	}
 	traces, err := store.ListChallengeTraces(context.Background(), id, time.Time{}, 100)
-	if err != nil || len(traces) != 1 || traces[0].Status != "manual_verification_required" || traces[0].Metadata["business_confirmation"] != "pending_manual_verification" {
+	if err != nil || len(traces) != 1 || traces[0].Status != "challenge_cleared" || traces[0].Metadata["business_confirmation"] != "pending" {
 		t.Fatalf("%+v %v", traces, err)
 	}
 }
